@@ -21,6 +21,9 @@ from modules.utils import clean_archive_basename, natural_path_key
 
 BSDTAR_GLOB_RE = re.compile(r"([\\\[\]\*\?])")
 _LOCAL_HDR_SIG = b"PK\x03\x04"
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_CRITICAL_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND"}
+_PNG_KEEP_CHUNKS = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"acTL", b"fcTL", b"fdAT"}
 
 
 @dataclass(frozen=True)
@@ -245,18 +248,19 @@ def _read_cli_archive_entry(path: str, entry: str, tool: str) -> bytes:
     return proc.stdout if proc.returncode == 0 else b""
 
 
-def _decode_image_bytes(
-    data: bytes, ext: str, max_size: tuple[int, int] | None = None
+def _read_qimage_buffer(
+    data: bytes, ext: str = "", max_size: tuple[int, int] | None = None
 ) -> tuple[QtGui.QImage, bool]:
-    """Returns (QImage, is_animated). Optionally downscales during decode."""
-    if not data:
-        return QtGui.QImage(), False
     ba = QtCore.QByteArray(data)
     buf = QtCore.QBuffer(ba)
     buf.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
     reader = QtGui.QImageReader(buf)
+    reader.setDecideFormatFromContent(True)
     reader.setAutoTransform(True)
-    is_anim = (ext == ".gif") or (reader.supportsAnimation() and reader.imageCount() != 1)
+    fmt = bytes(reader.format()).lower()
+    is_anim = (fmt == b"gif" or (not fmt and ext == ".gif")) or (
+        reader.supportsAnimation() and reader.imageCount() != 1
+    )
     if max_size is not None:
         sz = reader.size()
         if sz.isValid() and sz.width() > 0 and sz.height() > 0:
@@ -268,6 +272,121 @@ def _decode_image_bytes(
     img = reader.read()
     buf.close()
     return img, is_anim
+
+
+def _sanitize_png_chunks(data: bytes) -> bytes | None:
+    """Strips non-essential / non-standard PNG chunks (e.g. invalid 'tinf') in memory."""
+    if not data.startswith(_PNG_SIG):
+        return None
+    out = bytearray(_PNG_SIG)
+    pos = 8
+    n = len(data)
+    dropped = False
+    while pos + 8 <= n:
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        end = pos + 12 + length
+        if end > n:
+            return None
+        if ctype in _PNG_KEEP_CHUNKS:
+            out.extend(data[pos:end])
+            if ctype == b"IEND":
+                break
+        else:
+            dropped = True
+        pos = end
+    return bytes(out) if (dropped or len(out) != n) else None
+
+
+def _decode_image_via_ffmpeg(data: bytes, max_size: tuple[int, int] | None = None) -> QtGui.QImage:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not data:
+        return QtGui.QImage()
+    with contextlib.suppress(Exception):
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ],
+            input=data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            img, _ = _read_qimage_buffer(proc.stdout, max_size=max_size)
+            return img
+    return QtGui.QImage()
+
+
+def _is_valid_png_chunk_type(ctype: bytes) -> bool:
+    if len(ctype) != 4 or not (65 <= ctype[2] <= 90):
+        return False
+    if not all((65 <= b <= 90) or (97 <= b <= 122) for b in ctype):
+        return False
+    return ctype[0] > 90 or ctype in _PNG_CRITICAL_CHUNKS
+
+
+def _strip_invalid_png_chunks(data: bytes) -> bytes | None:
+    """Pre-strips spec-invalid PNG chunk types (e.g. 'tinf') before libpng sees them."""
+    if not data.startswith(_PNG_SIG):
+        return None
+    pos = 8
+    n = len(data)
+    out: bytearray | None = None
+    while pos + 8 <= n:
+        length, ctype = struct.unpack_from(">I4s", data, pos)
+        end = pos + 12 + length
+        if end > n:
+            return None
+        if _is_valid_png_chunk_type(ctype):
+            if out is not None:
+                out.extend(data[pos:end])
+            if ctype == b"IEND":
+                break
+        elif out is None:
+            out = bytearray(data[:pos])
+        pos = end
+    return bytes(out) if out is not None else None
+
+
+def _decode_image_bytes(
+    data: bytes, ext: str, max_size: tuple[int, int] | None = None
+) -> tuple[QtGui.QImage, bool]:
+    """Returns (QImage, is_animated). Optionally downscales during decode."""
+    if not data:
+        return QtGui.QImage(), False
+
+    src_data = data
+    if data.startswith(_PNG_SIG):
+        precleaned = _strip_invalid_png_chunks(data)
+        if precleaned is not None:
+            src_data = precleaned
+
+    img, is_anim = _read_qimage_buffer(src_data, ext=ext, max_size=max_size)
+    if not img.isNull():
+        return img, is_anim
+
+    if src_data.startswith(_PNG_SIG):
+        cleaned = _sanitize_png_chunks(src_data)
+        if cleaned:
+            img, is_anim = _read_qimage_buffer(cleaned, ext=ext, max_size=max_size)
+            if not img.isNull():
+                return img, is_anim
+
+    fb_img = _decode_image_via_ffmpeg(data, max_size=max_size)
+    return fb_img, is_anim
 
 
 def _extract_video_preview_frame(video_path: str) -> QtGui.QImage:
