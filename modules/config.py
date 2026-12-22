@@ -140,6 +140,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "thumb_size": 180,
         "show_info_pane": True,
         "show_hover_thumb": True,
+        "remember_sort": True,
+        "remember_filters": True,
+        "remember_search_history": False,
+        "last_sort": "Posted (Newest)",
+        "last_category": "All Categories",
+        "last_include_tags": [],
+        "last_exclude_tags": [],
+        "search_history": [],
     },
     "viewer": {
         "default_layout": "single",
@@ -160,6 +168,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "toggle_fav": "F",
         "toggle_hide": "H",
         "close_viewer": "Ctrl+W",
+        "quit_app": "Ctrl+Q",
     },
 }
 

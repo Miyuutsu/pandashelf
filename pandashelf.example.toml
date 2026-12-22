@@ -85,6 +85,14 @@ view_mode = "list"
 thumb_size = 180
 show_info_pane = true
 show_hover_thumb = true
+remember_sort = true
+remember_filters = true
+remember_search_history = false
+last_sort = "Posted (Newest)"
+last_category = "All Categories"
+last_include_tags = []
+last_exclude_tags = []
+search_history = []
 
 [viewer]
 default_layout = "single"
@@ -105,3 +113,5 @@ zoom_reset = "0"
 toggle_fav = "F"
 toggle_hide = "H"
 close_viewer = "Ctrl+W"
+close_viewer = "Ctrl+W"
+quit_app = "Ctrl+Q"

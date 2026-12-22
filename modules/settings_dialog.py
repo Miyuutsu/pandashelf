@@ -16,7 +16,7 @@ class SettingsDialog(QtWidgets.QDialog):
         ("plugins_dir", "Plugins Directory", True),
         ("files_db", "Portable Manifest (files.sqlite)", False),
         ("files_jsonl", "JSONL Manifest (files.jsonl / .gz)", False),
-        ("master_db", "Master EH SQLite DB (optional)", False),
+        ("eh_db", "EH Reference DB (eh_database.sqlite)", False),
         ("torrent_cache", "Torrent Index Cache (optional)", False),
         ("downloads_audit_csv", "Downloads Audit CSV (optional)", False),
     ]
@@ -33,6 +33,7 @@ class SettingsDialog(QtWidgets.QDialog):
         ("toggle_fav", "Toggle Favorite"),
         ("toggle_hide", "Toggle Hide"),
         ("close_viewer", "Close Viewer"),
+        ("quit_app", "Quit Application"),
     ]
 
     def __init__(self, config: dict[str, Any], config_path: str, parent=None):
@@ -98,6 +99,30 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_remember = QtWidgets.QCheckBox("Remember last-read page per gallery")
         self.chk_remember.setChecked(bool(view_cfg["remember_last_page"]))
         form_b.addRow(self.chk_remember)
+
+        self.chk_remember_sort = QtWidgets.QCheckBox("Remember last sort order")
+        self.chk_remember_sort.setChecked(bool(ui_cfg.get("remember_sort", True)))
+        form_b.addRow(self.chk_remember_sort)
+
+        self.chk_remember_filters = QtWidgets.QCheckBox(
+            "Remember last selected category and tag filters"
+        )
+        self.chk_remember_filters.setChecked(bool(ui_cfg.get("remember_filters", True)))
+        form_b.addRow(self.chk_remember_filters)
+
+        self._clear_search_history = False
+        hist_row = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(hist_row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        self.chk_search_history = QtWidgets.QCheckBox("Save search box history (autocomplete)")
+        self.chk_search_history.setChecked(bool(ui_cfg.get("remember_search_history", False)))
+        hl.addWidget(self.chk_search_history, stretch=1)
+        self.btn_clear_history = QtWidgets.QPushButton("Clear History")
+        self.btn_clear_history.setEnabled(bool(ui_cfg.get("search_history")))
+        self.btn_clear_history.clicked.connect(self._mark_clear_history)
+        hl.addWidget(self.btn_clear_history)
+        form_b.addRow(hist_row)
 
         tabs.addTab(tab_gen, "General & Viewer")
 
@@ -196,6 +221,11 @@ class SettingsDialog(QtWidgets.QDialog):
         if chosen:
             target.setText(chosen)
 
+    def _mark_clear_history(self) -> None:
+        self._clear_search_history = True
+        self.btn_clear_history.setEnabled(False)
+        self.btn_clear_history.setText("History Cleared")
+
     def _reset_key_defaults(self) -> None:
         for k, _ in self.KEY_FIELDS:
             self.key_edits[k].setKeySequence(QtGui.QKeySequence(DEFAULT_CONFIG["keys"][k]))
@@ -204,6 +234,11 @@ class SettingsDialog(QtWidgets.QDialog):
         out: dict[str, Any] = json.loads(json.dumps(self._orig))
         out["ui"]["open_mode"] = "tab" if self.cmb_open.currentIndex() == 0 else "window"
         out["ui"]["single_click_open"] = self.chk_single.isChecked()
+        out["ui"]["remember_sort"] = self.chk_remember_sort.isChecked()
+        out["ui"]["remember_filters"] = self.chk_remember_filters.isChecked()
+        out["ui"]["remember_search_history"] = self.chk_search_history.isChecked()
+        if self._clear_search_history:
+            out["ui"]["search_history"] = []
         out["viewer"]["default_layout"] = ("single", "double", "vertical")[
             self.cmb_layout.currentIndex()
         ]

@@ -81,6 +81,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._viewer_tabs: dict[str, ViewerWidget] = {}
         self._viewer_windows: dict[str, ViewerWindow] = {}
         self._tab_fullscreen_active = False
+        self._state_restored = False
 
         self.setWindowTitle("pandashelf — Tag Browser & Reader")
         self.resize(1540, 920)
@@ -120,11 +121,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_ui()
         self._setup_shortcuts()
+        self._sync_search_completer()
 
         cnt = self.conn.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
         if cnt == 0:
             self.start_rescan(force_full=False)
         else:
+            self._restore_browse_state()
             self.refresh_results()
 
     def _abs_item_path(self, rel_path: str) -> str:
@@ -157,6 +160,12 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._search_timer.start)
+        self.search_input.returnPressed.connect(self._on_search_submitted)
+        self._search_history_model = QtCore.QStringListModel(self)
+        self._search_completer = QtWidgets.QCompleter(self._search_history_model, self)
+        self._search_completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+        self._search_completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+        self.search_input.setCompleter(self._search_completer)
         top_bar.addWidget(self.search_input, stretch=4)
 
         self.cat_combo = QtWidgets.QComboBox()
@@ -172,7 +181,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 "Misc",
             ]
         )
-        self.cat_combo.currentIndexChanged.connect(self.refresh_results)
+        self.cat_combo.currentIndexChanged.connect(self._on_category_changed)
         top_bar.addWidget(self.cat_combo)
 
         self.sort_combo = QtWidgets.QComboBox()
@@ -187,7 +196,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 "Random",
             ]
         )
-        self.sort_combo.currentIndexChanged.connect(self.refresh_results)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         top_bar.addWidget(self.sort_combo)
 
         self.chk_fav_only = QtWidgets.QCheckBox("★ Favs")
@@ -477,6 +486,157 @@ class MainWindow(QtWidgets.QMainWindow):
         sc_tag = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+T"), self)
         sc_tag.activated.connect(self._focus_tag_filter)
 
+        quit_seq = str(self.config.get("keys", {}).get("quit_app", "Ctrl+Q") or "")
+        self._sc_quit = QtGui.QShortcut(QtGui.QKeySequence(quit_seq), self)
+        self._sc_quit.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
+        self._sc_quit.activated.connect(self.close)
+
+    # ---- Saved Browse State & Search History ----
+    @staticmethod
+    def _sanitize_str_list(raw: Any, max_items: int = 0) -> list[str]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, str):
+                continue
+            s = entry.strip()
+            if s and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+                if max_items > 0 and len(cleaned) >= max_items:
+                    break
+        return cleaned
+
+    def _existing_tags_in_db(self, tags: set[str]) -> set[str]:
+        if not tags:
+            return set()
+        valid: set[str] = set()
+        tlist = list(tags)
+        for i in range(0, len(tlist), 900):
+            chunk = tlist[i : i + 900]
+            qm = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT DISTINCT full_tag FROM item_tags WHERE full_tag IN ({qm});",
+                chunk,
+            ).fetchall()
+            valid.update(str(r[0]) for r in rows)
+        return valid
+
+    def _restore_browse_state(self) -> None:
+        self._state_restored = True
+        ui_cfg = self.config["ui"]
+        dirty = False
+
+        self._sync_category_dropdown()
+
+        if ui_cfg.get("remember_sort", True):
+            saved_sort = ui_cfg.get("last_sort")
+            s_idx = self.sort_combo.findText(saved_sort) if isinstance(saved_sort, str) else -1
+            self.sort_combo.blockSignals(True)
+            if s_idx >= 0:
+                self.sort_combo.setCurrentIndex(s_idx)
+            else:
+                self.sort_combo.setCurrentIndex(0)
+                ui_cfg["last_sort"] = self.sort_combo.currentText()
+                dirty = True
+            self.sort_combo.blockSignals(False)
+
+        if ui_cfg.get("remember_filters", True):
+            saved_cat = ui_cfg.get("last_category")
+            c_idx = self.cat_combo.findText(saved_cat) if isinstance(saved_cat, str) else -1
+            self.cat_combo.blockSignals(True)
+            if c_idx >= 0:
+                self.cat_combo.setCurrentIndex(c_idx)
+            else:
+                self.cat_combo.setCurrentIndex(0)
+                ui_cfg["last_category"] = "All Categories"
+                dirty = True
+            self.cat_combo.blockSignals(False)
+
+            raw_inc = set(self._sanitize_str_list(ui_cfg.get("last_include_tags")))
+            raw_exc = set(self._sanitize_str_list(ui_cfg.get("last_exclude_tags"))) - raw_inc
+            valid = self._existing_tags_in_db(raw_inc | raw_exc)
+            self.include_tags = raw_inc & valid
+            self.exclude_tags = raw_exc & valid
+
+            clean_inc = sorted(self.include_tags)
+            clean_exc = sorted(self.exclude_tags)
+            if (
+                ui_cfg.get("last_include_tags") != clean_inc
+                or ui_cfg.get("last_exclude_tags") != clean_exc
+            ):
+                ui_cfg["last_include_tags"] = clean_inc
+                ui_cfg["last_exclude_tags"] = clean_exc
+                dirty = True
+            self._rebuild_active_chips()
+
+        if dirty:
+            self._config_save_timer.start()
+
+    def _prune_invalid_active_filters(self) -> None:
+        if not (self.include_tags or self.exclude_tags):
+            return
+        valid = self._existing_tags_in_db(self.include_tags | self.exclude_tags)
+        new_inc = self.include_tags & valid
+        new_exc = self.exclude_tags & valid
+        if new_inc != self.include_tags or new_exc != self.exclude_tags:
+            self.include_tags = new_inc
+            self.exclude_tags = new_exc
+            self._rebuild_active_chips()
+            self._persist_filter_state()
+
+    def _persist_filter_state(self) -> None:
+        ui_cfg = self.config["ui"]
+        if not ui_cfg.get("remember_filters", True):
+            return
+        ui_cfg["last_category"] = self.cat_combo.currentText()
+        ui_cfg["last_include_tags"] = sorted(self.include_tags)
+        ui_cfg["last_exclude_tags"] = sorted(self.exclude_tags)
+        self._config_save_timer.start()
+
+    def _on_sort_changed(self, _idx: int) -> None:
+        if self.config["ui"].get("remember_sort", True):
+            self.config["ui"]["last_sort"] = self.sort_combo.currentText()
+            self._config_save_timer.start()
+        self.refresh_results()
+
+    def _on_category_changed(self, _idx: int) -> None:
+        self._persist_filter_state()
+        self.refresh_results()
+
+    def _sync_search_completer(self) -> None:
+        ui_cfg = self.config["ui"]
+        cleaned = self._sanitize_str_list(ui_cfg.get("search_history"), max_items=50)
+        if ui_cfg.get("search_history") != cleaned:
+            ui_cfg["search_history"] = cleaned
+        if ui_cfg.get("remember_search_history", False):
+            self._search_history_model.setStringList(cleaned)
+        else:
+            self._search_history_model.setStringList([])
+
+    def _record_search_history(self, query: str) -> None:
+        ui_cfg = self.config["ui"]
+        if not ui_cfg.get("remember_search_history", False):
+            return
+        q = query.strip()
+        if not q:
+            return
+        hist = [
+            h for h in self._sanitize_str_list(ui_cfg.get("search_history"), max_items=50) if h != q
+        ]
+        hist.insert(0, q)
+        hist = hist[:50]
+        ui_cfg["search_history"] = hist
+        self._search_history_model.setStringList(hist)
+        self._config_save_timer.start()
+
+    def _on_search_submitted(self) -> None:
+        self._search_timer.stop()
+        self._record_search_history(self.search_input.text())
+        self.refresh_results()
+
     def _focus_search(self) -> None:
         self.tabs.setCurrentIndex(0)
         self.search_input.setFocus()
@@ -558,10 +718,28 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _open_settings(self) -> None:
         old_paths = dict(self.config["paths"])
-        dlg = SettingsDialog(self.config, self.config_path, self)
-        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+        self._sc_quit.setEnabled(False)
+        try:
+            dlg = SettingsDialog(self.config, self.config_path, self)
+            accepted = dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        finally:
+            self._sc_quit.setEnabled(True)
+
+        if accepted:
             self.config = dlg.get_config()
+            ui_cfg = self.config["ui"]
+            if ui_cfg.get("remember_sort", True):
+                ui_cfg["last_sort"] = self.sort_combo.currentText()
+            if ui_cfg.get("remember_filters", True):
+                ui_cfg["last_category"] = self.cat_combo.currentText()
+                ui_cfg["last_include_tags"] = sorted(self.include_tags)
+                ui_cfg["last_exclude_tags"] = sorted(self.exclude_tags)
+
+            quit_seq = str(self.config.get("keys", {}).get("quit_app", "Ctrl+Q") or "")
+            self._sc_quit.setKey(QtGui.QKeySequence(quit_seq))
+            self._sync_search_completer()
             self._save_current_config()
+
             for v in list(self._viewer_tabs.values()):
                 v.settings = self.config
             for w in list(self._viewer_windows.values()):
@@ -594,6 +772,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_rescan_done(self, msg: str) -> None:
         self.btn_rescan.setEnabled(True)
         self.thumb_mgr.clear_failed()
+        if not self._state_restored:
+            self._restore_browse_state()
+        else:
+            self._prune_invalid_active_filters()
         self.refresh_results()
         self.status_bar.showMessage(msg, 12000)
 
@@ -609,6 +791,7 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.exclude_tags.discard(full_tag)
             self.include_tags.add(full_tag)
+        self._persist_filter_state()
         self._rebuild_active_chips()
         self.refresh_results()
 
@@ -618,12 +801,14 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.include_tags.discard(full_tag)
             self.exclude_tags.add(full_tag)
+        self._persist_filter_state()
         self._rebuild_active_chips()
         self.refresh_results()
 
     def clear_all_tags(self) -> None:
         self.include_tags.clear()
         self.exclude_tags.clear()
+        self._persist_filter_state()
         self._rebuild_active_chips()
         self.refresh_results()
 
@@ -813,6 +998,8 @@ class MainWindow(QtWidgets.QMainWindow):
         idx = self.cat_combo.findText(cur_sel)
         self.cat_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.cat_combo.blockSignals(False)
+        if idx < 0 and cur_sel != "All Categories":
+            self._persist_filter_state()
 
     def refresh_facets_only(self) -> None:
         ns = self.ns_combo.currentText()
@@ -1057,6 +1244,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- Opening Viewers ----
     def open_gallery_item(self, item: dict[str, Any], mode_override: str | None = None) -> None:
+        if self.search_input.text().strip():
+            self._record_search_history(self.search_input.text())
         mode = mode_override or self.config["ui"].get("open_mode", "tab")
         rel = item["rel_path"]
         abs_p = self._abs_item_path(rel)
