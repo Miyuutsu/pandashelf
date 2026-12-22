@@ -401,6 +401,29 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
     )
 
 
+def make_library_rel_path(abs_path: str, paths: AppPaths) -> str:
+    """Returns a portable 'Completed/<subpath>' key even when completed_dir is outside base_dir."""
+    norm_abs = os.path.abspath(abs_path)
+    for root in (os.path.abspath(paths.completed_dir), os.path.realpath(paths.completed_dir)):
+        try:
+            rel = os.path.relpath(norm_abs, root).replace("\\", "/")
+            if rel != ".." and not rel.startswith("../"):
+                return f"Completed/{rel}" if rel != "." else "Completed"
+        except ValueError:
+            continue
+    return os.path.relpath(norm_abs, paths.base_dir).replace("\\", "/")
+
+
+def resolve_library_path(paths: AppPaths, rel_path: str) -> str:
+    """Resolves a stored 'Completed/...' (or base_dir-relative) path back to an absolute path."""
+    norm = str(rel_path or "").replace("\\", "/")
+    if norm == "Completed":
+        return paths.completed_dir
+    if norm.startswith("Completed/"):
+        return os.path.normpath(os.path.join(paths.completed_dir, norm[len("Completed/") :]))
+    return os.path.normpath(os.path.join(paths.base_dir, norm))
+
+
 def key_event_matches(event: Any, seq_str: str | None) -> bool:
     if not seq_str:
         return False

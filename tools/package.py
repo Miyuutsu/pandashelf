@@ -13,7 +13,14 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
-from modules.config import ARCHIVE_EXTS, IMAGE_EXTS, VIDEO_EXTS, ZIP_EXTS, AppPaths
+from modules.config import (
+    ARCHIVE_EXTS,
+    IMAGE_EXTS,
+    VIDEO_EXTS,
+    ZIP_EXTS,
+    AppPaths,
+    make_library_rel_path,
+)
 from modules.providers import (
     DiskItem,
     MetadataRecord,
@@ -286,19 +293,8 @@ def _pack_dir_to_cbz(
     return media_count
 
 
-def _stage_zip_append(src_real: str, tmp_cbz: str, xml_bytes: bytes, *, force: bool) -> None:
-    """Copies src_real to tmp_cbz and appends (or replaces if force) ComicInfo.xml without duplicating."""
-    has_xml = _has_comicinfo(src_real)
-    if not has_xml:
-        shutil.copy2(src_real, tmp_cbz)
-        with zipfile.ZipFile(tmp_cbz, "a", allowZip64=True) as zf:
-            zf.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
-        return
-    if not force:
-        shutil.copy2(src_real, tmp_cbz)
-        return
-
-    # Force-replace existing ComicInfo.xml by streaming raw members into new zip
+def _stage_zip_replace_xml(src_real: str, tmp_cbz: str, xml_bytes: bytes) -> None:
+    """Rewrites src_real to tmp_cbz replacing any existing ComicInfo.xml."""
     with (
         zipfile.ZipFile(src_real, "r") as zin,
         zipfile.ZipFile(tmp_cbz, "w", allowZip64=True) as zout,
@@ -314,9 +310,35 @@ def _stage_zip_append(src_real: str, tmp_cbz: str, xml_bytes: bytes, *, force: b
         zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
 
 
-def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any]]:
+def _append_comicinfo_inplace(src_real: str, xml_bytes: bytes) -> None:
+    """Appends ComicInfo.xml directly to the ZIP tail with central-directory rollback on error."""
+    orig_size = os.path.getsize(src_real)
+    with zipfile.ZipFile(src_real, "r") as zf:
+        start_dir = getattr(zf, "start_dir", None)
+    if not isinstance(start_dir, int) or not (0 <= start_dir <= orig_size):
+        raise RuntimeError("Could not determine ZIP central-directory offset")
+
+    with open(src_real, "rb") as f:
+        f.seek(start_dir)
+        saved_tail = f.read()
+
+    try:
+        with zipfile.ZipFile(src_real, "a", allowZip64=True) as zf:
+            zf.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        ok_v, err_v = _verify_cbz(src_real, check_crc=False)
+        if not ok_v:
+            raise RuntimeError(f"verify failed: {err_v}")
+    except Exception:
+        with contextlib.suppress(OSError), open(src_real, "r+b") as f:
+            f.seek(start_dir)
+            f.write(saved_tail)
+            f.truncate(orig_size)
+        raise
+
+
+def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    with os.scandir(completed_dir) as top:
+    with os.scandir(paths.completed_dir) as top:
         for entry in top:
             if entry.name.startswith(".") or entry.name.endswith((".aria2", ".tmp")):
                 continue
@@ -336,7 +358,7 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                                     is_d = p.is_dir()
                                 except OSError:
                                     continue
-                                rel = os.path.relpath(p.path, base_dir).replace("\\", "/")
+                                rel = make_library_rel_path(p.path, paths)
                                 items.append(
                                     {
                                         "rel_path": rel,
@@ -354,7 +376,7 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                 is_d = entry.is_dir()
             except OSError:
                 continue
-            rel = os.path.relpath(entry.path, base_dir).replace("\\", "/")
+            rel = make_library_rel_path(entry.path, paths)
             items.append(
                 {
                     "rel_path": rel,
@@ -402,9 +424,8 @@ def _classify_item(abs_path: str, is_dir: bool) -> tuple[str, list[str]]:
 
 
 def _resolve_metadata_batch(
-    paths: AppPaths, config: dict[str, Any], disk_items: list[DiskItem]
+    providers: list[Any], config: dict[str, Any], disk_items: list[DiskItem]
 ) -> dict[str, MetadataRecord]:
-    providers = load_providers(paths, config)
     records: dict[str, MetadataRecord] = {}
     stop_on_first = bool(config.get("providers", {}).get("stop_on_first_match", True))
     unmatched = list(disk_items)
@@ -413,23 +434,68 @@ def _resolve_metadata_batch(
         targets = unmatched if stop_on_first else disk_items
         if not targets:
             break
+        print(f"    -> {prov.name} ({len(targets):,} items)...", end="\r", flush=True)
+        matched_here = 0
         try:
             prov.prepare(targets)
             still: list[DiskItem] = []
-            for it in targets:
+            for idx, it in enumerate(targets, 1):
                 rec = prov.resolve(it)
                 if rec and rec.has_data():
+                    matched_here += 1
                     if it.rel_path in records:
                         merge_records(records[it.rel_path], rec)
                     else:
                         records[it.rel_path] = rec
                 elif stop_on_first:
                     still.append(it)
+                if idx % 250 == 0 or idx == len(targets):
+                    print(
+                        f"    -> {prov.name}: {idx:,}/{len(targets):,} (matched {matched_here:,})   ",
+                        end="\r",
+                        flush=True,
+                    )
             if stop_on_first:
                 unmatched = still
         finally:
             prov.close()
+        rem = len(unmatched) if stop_on_first else 0
+        print(
+            f"    -> {prov.name}: matched {matched_here:,}/{len(targets):,}"
+            + (f" ({rem:,} remaining)" if stop_on_first else "")
+            + "          "
+        )
     return records
+
+
+def _check_replace_target(orig_path: str, real_src: str, real_dst: str) -> tuple[bool, str]:
+    """Validates that replacing/renaming to real_dst will not overwrite an unrelated file or symlink."""
+    same_target = os.path.abspath(real_src) == os.path.abspath(real_dst)
+    if not same_target and os.path.lexists(real_dst):
+        raise FileExistsError(f"Refusing to overwrite existing destination: {real_dst}")
+
+    new_link = ""
+    if os.path.islink(orig_path):
+        new_link = os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
+        if new_link != orig_path and os.path.lexists(new_link):
+            raise FileExistsError(f"Refusing to overwrite existing symlink: {new_link}")
+    return same_target, new_link
+
+
+def _finalize_inplace_rename(orig_path: str, real_src: str, real_dst: str) -> str:
+    """Renames real_src -> real_dst in place and updates symlink if orig_path was a symlink."""
+    same_target, new_link = _check_replace_target(orig_path, real_src, real_dst)
+    if not same_target:
+        os.rename(real_src, real_dst)
+
+    if os.path.islink(orig_path):
+        if new_link != orig_path:
+            os.symlink(real_dst, new_link)
+            os.remove(orig_path)
+            return new_link
+        return orig_path
+
+    return os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
 
 
 def _finalize_atomic_replace(
@@ -440,16 +506,7 @@ def _finalize_atomic_replace(
     and updates individual file symlink if orig_path itself was a symlink.
     Returns the new logical path.
     """
-    same_target = os.path.abspath(real_src) == os.path.abspath(real_dst)
-    if not same_target and os.path.lexists(real_dst):
-        raise FileExistsError(f"Refusing to overwrite existing destination: {real_dst}")
-
-    new_link = ""
-    if os.path.islink(orig_path):
-        new_link = os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
-        if new_link != orig_path and os.path.lexists(new_link):
-            raise FileExistsError(f"Refusing to overwrite existing symlink: {new_link}")
-
+    same_target, new_link = _check_replace_target(orig_path, real_src, real_dst)
     os.replace(tmp_cbz, real_dst)
     if not same_target:
         if is_orig_dir:
@@ -466,6 +523,46 @@ def _finalize_atomic_replace(
         return orig_path
 
     return os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
+
+
+def _package_zip_file(
+    orig_path: str,
+    real_src: str,
+    real_dst: str,
+    tmp_cbz: str,
+    xml_bytes: bytes,
+    *,
+    zip_mode: str,
+    repack_comp: int,
+    verify_crc: bool,
+    force: bool,
+) -> str:
+    """Packages a .zip/.cbz via fast in-place tail append (default) or full repack."""
+    _check_replace_target(orig_path, real_src, real_dst)
+
+    if zip_mode == "repack":
+        _repack_zip(real_src, tmp_cbz, xml_bytes, compression=repack_comp)
+        ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+        if not ok_v:
+            raise RuntimeError(f"verify failed: {err_v}")
+        return _finalize_atomic_replace(orig_path, real_src, tmp_cbz, real_dst, is_orig_dir=False)
+
+    has_xml = _has_comicinfo(real_src)
+    if not has_xml:
+        _append_comicinfo_inplace(real_src, xml_bytes)
+        return _finalize_inplace_rename(orig_path, real_src, real_dst)
+    if not force:
+        ok_v, err_v = _verify_cbz(real_src, check_crc=False)
+        if not ok_v:
+            raise RuntimeError(f"verify failed: {err_v}")
+        return _finalize_inplace_rename(orig_path, real_src, real_dst)
+
+    # Force-replace existing ComicInfo.xml via staged rewrite
+    _stage_zip_replace_xml(real_src, tmp_cbz, xml_bytes)
+    ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+    if not ok_v:
+        raise RuntimeError(f"verify failed: {err_v}")
+    return _finalize_atomic_replace(orig_path, real_src, tmp_cbz, real_dst, is_orig_dir=False)
 
 
 def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
@@ -493,7 +590,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     }
 
     print(f"[*] Scanning {paths.completed_dir}...")
-    raw_items = _discover_completed(paths.completed_dir, paths.base_dir)
+    raw_items = _discover_completed(paths)
 
     worklist: list[tuple[dict[str, Any], str, list[str]]] = []
     skipped_pkg = 0
@@ -527,14 +624,24 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         pconn.close()
         return
 
-    # Resolve metadata in one batch via configured plugins
-    want_fp = bool(config.get("providers", {}).get("compute_fingerprints", True))
+    # Load providers and run fast DB/manifest lookups before per-archive disk probes
+    providers = load_providers(paths, config)
+    stop_on_first = bool(config.get("providers", {}).get("stop_on_first_match", True))
+    if stop_on_first:
+        fast_providers = {"files_sqlite", "files_jsonl", "eh_sqlite"}
+        providers.sort(key=lambda p: 0 if p.name in fast_providers else 1)
+
+    need_fp = bool(config.get("providers", {}).get("compute_fingerprints", True)) and any(
+        p.name in ("files_sqlite", "files_jsonl") for p in providers
+    )
     disk_objs = []
-    for it, _, _ in worklist:
-        if want_fp:
+    for idx, (it, _, _) in enumerate(worklist, 1):
+        if need_fp:
             fp, sz = compute_fingerprint(it["abs_path"], it["is_dir"])
             if sz > 0:
                 it["size_bytes"] = sz
+            if idx % 250 == 0 or idx == len(worklist):
+                print(f"    Fingerprinting {idx:,}/{len(worklist):,}...", end="\r", flush=True)
         else:
             fp = ""
             if it["is_dir"]:
@@ -551,8 +658,10 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 collision_gid=it["collision_gid"],
             )
         )
+    if need_fp:
+        print()
     print("[*] Resolving metadata via configured providers...")
-    meta_map = _resolve_metadata_batch(paths, config, disk_objs)
+    meta_map = _resolve_metadata_batch(providers, config, disk_objs)
 
     if args.dry_run:
         matched_meta = sum(1 for it, _, _ in worklist if it["rel_path"] in meta_map)
@@ -643,10 +752,17 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                                     count=vol_count,
                                     page_count_override=vol_pages,
                                 )
-                                if zip_mode == "repack":
-                                    _repack_zip(sub_real, tmp_cbz, xml_b, compression=repack_comp)
-                                else:
-                                    _stage_zip_append(sub_real, tmp_cbz, xml_b, force=args.force)
+                                _package_zip_file(
+                                    sub_p,
+                                    sub_real,
+                                    sub_dst,
+                                    tmp_cbz,
+                                    xml_b,
+                                    zip_mode=zip_mode,
+                                    repack_comp=repack_comp,
+                                    verify_crc=verify_crc,
+                                    force=args.force,
+                                )
                             else:
                                 with tempfile.TemporaryDirectory(
                                     prefix="ps_pkg_", dir=scratch_root
@@ -664,12 +780,12 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                                         page_count_override=vol_pages,
                                     )
                                     _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
-                            ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-                            if not ok_v:
-                                raise RuntimeError(f"verify failed: {err_v}")
-                            _finalize_atomic_replace(
-                                sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False
-                            )
+                                ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+                                if not ok_v:
+                                    raise RuntimeError(f"verify failed: {err_v}")
+                                _finalize_atomic_replace(
+                                    sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False
+                                )
                         finally:
                             if os.path.exists(tmp_cbz):
                                 with contextlib.suppress(OSError):
@@ -700,35 +816,45 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         xml_b = build_comicinfo_xml(
                             rec, fallback_title=stem, page_count_override=pg
                         )
-                        if zip_mode == "repack":
-                            _repack_zip(real_src, tmp_cbz, xml_b, compression=repack_comp)
-                        else:
-                            _stage_zip_append(real_src, tmp_cbz, xml_b, force=args.force)
-                    elif kind == "archive":
-                        with tempfile.TemporaryDirectory(prefix="ps_pkg_", dir=scratch_root) as td:
-                            ok_ex, err_ex = _extract_archive_to_dir(real_src, td)
-                            if not ok_ex:
-                                raise RuntimeError(f"extract failed: {err_ex}")
-                            pg = _count_dir_media(td) or rec.page_count
+                        new_logical = _package_zip_file(
+                            abs_p,
+                            real_src,
+                            real_dst,
+                            tmp_cbz,
+                            xml_b,
+                            zip_mode=zip_mode,
+                            repack_comp=repack_comp,
+                            verify_crc=verify_crc,
+                            force=args.force,
+                        )
+                    else:
+                        if kind == "archive":
+                            with tempfile.TemporaryDirectory(
+                                prefix="ps_pkg_", dir=scratch_root
+                            ) as td:
+                                ok_ex, err_ex = _extract_archive_to_dir(real_src, td)
+                                if not ok_ex:
+                                    raise RuntimeError(f"extract failed: {err_ex}")
+                                pg = _count_dir_media(td) or rec.page_count
+                                xml_b = build_comicinfo_xml(
+                                    rec, fallback_title=stem, page_count_override=pg
+                                )
+                                _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
+                        elif kind == "dir_flat":
+                            pg = _count_dir_media(real_src) or rec.page_count
                             xml_b = build_comicinfo_xml(
                                 rec, fallback_title=stem, page_count_override=pg
                             )
-                            _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
-                    elif kind == "dir_flat":
-                        pg = _count_dir_media(real_src) or rec.page_count
-                        xml_b = build_comicinfo_xml(
-                            rec, fallback_title=stem, page_count_override=pg
+                            _pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
+
+                        ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+                        if not ok_v:
+                            raise RuntimeError(f"verify failed: {err_v}")
+
+                        new_logical = _finalize_atomic_replace(
+                            abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=it["is_dir"]
                         )
-                        _pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
-
-                    ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-                    if not ok_v:
-                        raise RuntimeError(f"verify failed: {err_v}")
-
-                    new_logical = _finalize_atomic_replace(
-                        abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=it["is_dir"]
-                    )
-                    new_rel = os.path.relpath(new_logical, paths.base_dir).replace("\\", "/")
+                    new_rel = make_library_rel_path(new_logical, paths)
                     new_fp, new_sz = compute_fingerprint(new_logical, False)
                     if new_rel != rel:
                         lconn.execute("DELETE FROM acquired WHERE final_path = ?;", (new_rel,))

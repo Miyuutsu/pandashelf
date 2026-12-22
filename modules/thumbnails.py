@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict
 
 from modules.archives import GallerySource
-from modules.config import AppPaths
+from modules.config import AppPaths, resolve_library_path
 from modules.database import init_local_db
 from modules.qt_compat import QtCore, QtGui, Signal
 
@@ -89,7 +89,7 @@ def run_cli_pregen(paths: AppPaths, workers: int, force: bool) -> None:
         if not force and os.path.isfile(cpath):
             already += 1
             continue
-        abs_p = os.path.normpath(os.path.join(paths.base_dir, rel))
+        abs_p = resolve_library_path(paths, rel)
         tasks.append((abs_p, cpath, force))
 
     total = len(rows)
@@ -254,10 +254,10 @@ class ThumbPregenThread(QtCore.QThread):
     thumb_created = Signal(int, str)  # item_id, rel_path
     finished_msg = Signal(str)
 
-    def __init__(self, base_dir: str, thumb_cache_dir: str, items_list: list[tuple[int, str]]):
+    def __init__(self, paths: AppPaths, items_list: list[tuple[int, str]]):
         super().__init__()
-        self.base_dir = base_dir
-        self.thumb_cache_dir = thumb_cache_dir
+        self.paths = paths
+        self.thumb_cache_dir = paths.thumb_cache_dir
         self.items_list = items_list
         self._cancel = threading.Event()
 
@@ -272,7 +272,7 @@ class ThumbPregenThread(QtCore.QThread):
             if os.path.isfile(cpath):
                 skipped += 1
             else:
-                abs_p = os.path.normpath(os.path.join(self.base_dir, rel))
+                abs_p = resolve_library_path(self.paths, rel)
                 pending.append((item_id, rel, abs_p, cpath))
 
         if not pending:

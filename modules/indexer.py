@@ -5,7 +5,7 @@ import os
 import threading
 from typing import Any
 
-from modules.config import AppPaths
+from modules.config import AppPaths, make_library_rel_path
 from modules.database import init_local_db
 from modules.providers import (
     DiskItem,
@@ -65,9 +65,7 @@ class IndexerThread(QtCore.QThread):
                                         is_d = payload.is_dir()
                                     except OSError:
                                         continue
-                                    rel = os.path.relpath(
-                                        payload.path, self.paths.base_dir
-                                    ).replace("\\", "/")
+                                    rel = make_library_rel_path(payload.path, self.paths)
                                     disk_entries.append(
                                         (
                                             rel,
@@ -84,7 +82,7 @@ class IndexerThread(QtCore.QThread):
                     is_d = entry.is_dir()
                 except OSError:
                     continue
-                rel = os.path.relpath(entry.path, self.paths.base_dir).replace("\\", "/")
+                rel = make_library_rel_path(entry.path, self.paths)
                 disk_entries.append((rel, entry.path, entry.name, is_d, st.st_mtime_ns, None))
 
         return disk_entries

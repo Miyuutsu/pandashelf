@@ -8,7 +8,14 @@ import shlex
 from typing import Any
 from urllib.parse import urlparse
 
-from modules.config import DEFAULT_CONFIG, NS_COLORS, NS_ORDER, resolve_paths, save_config
+from modules.config import (
+    DEFAULT_CONFIG,
+    NS_COLORS,
+    NS_ORDER,
+    resolve_library_path,
+    resolve_paths,
+    save_config,
+)
 from modules.database import init_local_db
 from modules.indexer import IndexerThread
 from modules.qt_compat import QtCore, QtGui, QtWidgets
@@ -131,7 +138,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh_results()
 
     def _abs_item_path(self, rel_path: str) -> str:
-        return os.path.normpath(os.path.join(self.paths.base_dir, rel_path))
+        return resolve_library_path(self.paths, rel_path)
 
     def _get_keys(self) -> dict[str, Any]:
         return self.config.get("keys", DEFAULT_CONFIG["keys"])
@@ -349,9 +356,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.thumb_view.setSpacing(6)
         self.thumb_view.setMouseTracking(True)
         self.thumb_view.viewport().setMouseTracking(True)
-        self.thumb_delegate = ThumbItemDelegate(
-            self.thumb_mgr, self.paths.base_dir, self.thumb_view
-        )
+        self.thumb_delegate = ThumbItemDelegate(self.thumb_mgr, self.paths, self.thumb_view)
         self.thumb_delegate.set_card_width(int(ui_cfg.get("thumb_size", 180)))
         self.thumb_view.setItemDelegate(self.thumb_delegate)
         self.thumb_view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
@@ -705,9 +710,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_bar.showMessage(
             f"Starting thumbnail pre-generation for {len(items_list):,} items..."
         )
-        self.pregen_thread = ThumbPregenThread(
-            self.paths.base_dir, self.paths.thumb_cache_dir, items_list
-        )
+        self.pregen_thread = ThumbPregenThread(self.paths, items_list)
         self.pregen_thread.progress.connect(self.status_bar.showMessage)
         self.pregen_thread.thumb_created.connect(self._on_thumb_ready)
         self.pregen_thread.finished_msg.connect(self._on_pregen_done)

@@ -9,7 +9,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
-from modules.config import AppPaths
+from modules.config import AppPaths, make_library_rel_path
 from modules.database import open_master_ro
 from modules.providers import compute_fingerprint
 from modules.state_db import init_ledger_db, init_pipeline_db, upsert_ledger_record
@@ -134,7 +134,7 @@ def promote_single_item(
     if verified:
         is_dir = os.path.isdir(dst_path)
         fp = compute_fingerprint(dst_path, is_dir)[0] if compute_fp else ""
-        rel_final = os.path.relpath(dst_path, paths.base_dir).replace("\\", "/")
+        rel_final = make_library_rel_path(dst_path, paths)
         upsert_ledger_record(
             lconn,
             {

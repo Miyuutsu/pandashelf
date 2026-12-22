@@ -1,5 +1,6 @@
 """SQLite database initialization, non-destructive migrations, and read-only DB helpers."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -8,7 +9,27 @@ from pathlib import Path
 
 def open_master_ro(db_path: str) -> sqlite3.Connection:
     abs_path = os.path.abspath(db_path)
-    uri = Path(abs_path).as_uri() + "?mode=ro"
+    wal_exists = os.path.exists(abs_path + "-wal")
+    shm_exists = os.path.exists(abs_path + "-shm")
+
+    # Opening writable DBs RW with query_only=ON blocks all SQL writes while
+    # allowing SQLite to safely read live WAL frames and unlink -wal/-shm on close().
+    if os.access(abs_path, os.W_OK) and os.access(os.path.dirname(abs_path) or ".", os.W_OK):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(abs_path, timeout=30.0)
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;")
+            return conn
+        except sqlite3.OperationalError:
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+
+    # Fallback for read-only files/mounts: use immutable=1 only if no live WAL/SHM exists
+    suffix = "?mode=ro" if (wal_exists or shm_exists) else "?mode=ro&immutable=1"
+    uri = Path(abs_path).as_uri() + suffix
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 5000;")

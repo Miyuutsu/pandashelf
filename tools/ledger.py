@@ -9,7 +9,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
-from modules.config import AppPaths
+from modules.config import AppPaths, make_library_rel_path, resolve_library_path
 from modules.database import open_master_ro
 from modules.providers import compute_fingerprint
 from modules.state_db import (
@@ -38,10 +38,10 @@ def _count_files_and_size(abs_path: str, is_dir: bool) -> tuple[int, int]:
     return total_size, total_files
 
 
-def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any]]:
+def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
     """Discovers all gallery payloads in Completed/ and Completed/_collisions/gid_*/."""
     items: list[dict[str, Any]] = []
-    with os.scandir(completed_dir) as top_iter:
+    with os.scandir(paths.completed_dir) as top_iter:
         for entry in top_iter:
             if entry.name.startswith(".") or entry.name.endswith(".aria2"):
                 continue
@@ -61,7 +61,7 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                                     is_d = payload.is_dir()
                                 except OSError:
                                     continue
-                                rel = os.path.relpath(payload.path, base_dir).replace("\\", "/")
+                                rel = make_library_rel_path(payload.path, paths)
                                 items.append(
                                     {
                                         "rel_path": rel,
@@ -80,7 +80,7 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                 is_d = entry.is_dir()
             except OSError:
                 continue
-            rel = os.path.relpath(entry.path, base_dir).replace("\\", "/")
+            rel = make_library_rel_path(entry.path, paths)
             items.append(
                 {
                     "rel_path": rel,
@@ -181,7 +181,7 @@ def _seed_ledger(paths: AppPaths, args: Any) -> None:
 
     t0 = time.monotonic()
     print(f"[*] Scanning {paths.completed_dir} (read-only)...")
-    items = _discover_completed(paths.completed_dir, paths.base_dir)
+    items = _discover_completed(paths)
     print(f"    Found {len(items):,} items on disk.")
     if not items:
         return
@@ -423,7 +423,7 @@ def _verify_ledger(paths: AppPaths) -> None:
     present = 0
     missing: list[str] = []
     for _, rel_path, _, _, _ in rows:
-        abs_p = os.path.normpath(os.path.join(paths.base_dir, rel_path))
+        abs_p = resolve_library_path(paths, rel_path)
         if os.path.exists(abs_p):
             present += 1
         else:
