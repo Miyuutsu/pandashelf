@@ -325,6 +325,40 @@ def _add_db_merge_parser(subparsers) -> None:
     )
 
 
+def _add_package_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "package",
+        help="Per-file atomic ComicInfo.xml + .cbz packager for Kavita compatibility",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--only-types",
+        default="",
+        help="Comma-separated kinds to process: zip,archive,dir_flat,dir_multi (Default: all)",
+    )
+    p.add_argument("--limit", type=int, default=0, help="Max items to package this run (Default: 0 = unlimited)")
+    p.add_argument("--force", action="store_true", help="Re-embed ComicInfo.xml even if already packaged")
+    p.add_argument("--no-verify-crc", action="store_true", help="Skip full CRC testzip() verification")
+    p.add_argument("--verbose", action="store_true", help="Print output path and size for each packaged item")
+    p.add_argument("--dry-run", action="store_true", help="Preview items to package without modifying files")
+
+
+def _add_export_manifest_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "export-manifest",
+        help="Export local_library.sqlite to portable files.sqlite, files.jsonl, or files.jsonl.gz",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--format",
+        choices=["sqlite", "jsonl", "jsonl.gz"],
+        default="sqlite",
+        help="Output manifest format (Default: sqlite)",
+    )
+    p.add_argument("-o", "--out", default=None, help="Output file path (Defaults to config files_db / files_jsonl)")
+    p.add_argument("--fresh", action="store_true", help="With sqlite format, recreate output DB from scratch")
+
+
 def _apply_toml_defaults(subparsers, config_data: dict[str, Any]) -> None:
     global_defaults = config_data.get("defaults", {})
     if not isinstance(global_defaults, dict):
@@ -448,6 +482,8 @@ def setup_parser():
     _add_cleanup_parser(subparsers)
     _add_check_alive_parser(subparsers)
     _add_db_merge_parser(subparsers)
+    _add_package_parser(subparsers)
+    _add_export_manifest_parser(subparsers)
     _add_pregen_thumbs_parser(subparsers)
 
     cfg_path = find_config_path(_extract_explicit_config(sys.argv[1:]))
@@ -498,6 +534,14 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
         from tools.db_merge import run_db_merge
 
         run_db_merge(paths, config, args)
+    elif args.command == "package":
+        from tools.package import run_package
+
+        run_package(paths, config, args)
+    elif args.command == "export-manifest":
+        from tools.export_manifest import run_export_manifest
+
+        run_export_manifest(paths, config, args)
     elif args.command == "pregen-thumbs":
         from modules.thumbnails import run_cli_pregen
 
