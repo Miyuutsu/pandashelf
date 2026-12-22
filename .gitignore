@@ -1,0 +1,17 @@
+# Local machine config
+pandashelf.toml
+pandashelf.json
+
+# Local data, DBs, and caches
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.thumb_cache/
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
+uv.lock

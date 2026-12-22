@@ -1,0 +1,51 @@
+# Copy this file to pandashelf.toml (or pandashelf.json) and customize for your machine.
+# No external master database is required; missing optional files are skipped automatically.
+
+[paths]
+base_dir = "./data"
+completed_dir = "Completed"
+local_db = "local_library.sqlite"
+thumb_cache_dir = ".thumb_cache"
+# Resolves relative to the pandashelf repo directory (or use an absolute path)
+plugins_dir = "plugins"
+# Portable manifest files (optional; place in base_dir or specify absolute paths)
+files_db = "files.sqlite"
+files_jsonl = "files.jsonl"
+# Optional E-Hentai SQLite plugin paths (leave "" if unused)
+master_db = ""
+torrent_cache = ""
+downloads_audit_csv = ""
+
+[providers]
+# Priority order for plugins inside plugins_dir
+enabled = ["files_sqlite", "files_jsonl", "comicinfo", "sidecar", "eh_sqlite"]
+stop_on_first_match = true
+compute_fingerprints = true
+
+[ui]
+open_mode = "tab"
+single_click_open = true
+view_mode = "list"
+thumb_size = 180
+show_info_pane = true
+show_hover_thumb = true
+
+[viewer]
+default_layout = "single"
+default_fit = "fit_window"
+default_rtl = false
+default_solo_cover = true
+remember_last_page = true
+
+[keys]
+prev_page = "Left"
+prev_page_alt = "Down"
+next_page = "Right"
+next_page_alt = "Up"
+fullscreen = "F11"
+zoom_in = "="
+zoom_out = "-"
+zoom_reset = "0"
+toggle_fav = "F"
+toggle_hide = "H"
+close_viewer = "Ctrl+W"

@@ -1,0 +1,180 @@
+"""Kavita / Anansi v2.1 ComicInfo.xml embedded metadata provider."""
+
+import contextlib
+import os
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import UTC, datetime
+
+from modules.archives import _list_cli_archive_with_fallback, _read_cli_archive_entry
+from modules.config import ARCHIVE_EXTS, ZIP_EXTS
+from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+
+CREATOR_ROLE_MAP = {
+    "Writer": "artist",
+    "Penciller": "artist",
+    "Inker": "artist",
+    "Colorist": "artist",
+    "Letterer": "artist",
+    "CoverArtist": "artist",
+    "Publisher": "group",
+    "Imprint": "group",
+    "Translator": "translator",
+    "Editor": "editor",
+}
+
+
+def _split_csv(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _read_comicinfo_bytes(item: DiskItem) -> bytes:
+    if item.is_dir:
+        with contextlib.suppress(OSError), os.scandir(item.abs_path) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.lower() == "comicinfo.xml":
+                    with open(entry.path, "rb") as f:
+                        return f.read()
+        return b""
+
+    ext = os.path.splitext(item.abs_path)[1].lower()
+    if ext in ZIP_EXTS or zipfile.is_zipfile(item.abs_path):
+        with contextlib.suppress(Exception), zipfile.ZipFile(item.abs_path, "r") as zf:
+            cands = [
+                nm
+                for nm in zf.namelist()
+                if nm.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml"
+            ]
+            if cands:
+                # Prefer root-level ComicInfo.xml
+                cands.sort(key=lambda s: s.count("/"))
+                return zf.read(cands[0])
+        return b""
+
+    if ext in ARCHIVE_EXTS:
+        tool, names, _ = _list_cli_archive_with_fallback(item.abs_path, ext)
+        if tool and names:
+            cands = [
+                nm
+                for nm in names
+                if nm.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml"
+            ]
+            if cands:
+                cands.sort(key=lambda s: s.replace("\\", "/").count("/"))
+                return _read_cli_archive_entry(item.abs_path, cands[0], tool)
+    return b""
+
+
+def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError:
+        return None
+
+    # Strip any XML namespace prefixes for clean tag lookups
+    fields: dict[str, str] = {}
+    for child in root:
+        tag = child.tag.rsplit("}", 1)[-1]
+        text = (child.text or "").strip()
+        if text:
+            fields[tag] = text
+
+    if not fields:
+        return None
+
+    series = fields.get("Series", "")
+    title = fields.get("Title", "") or series
+    alt_title = fields.get("LocalizedSeries", "")
+    if alt_title == title:
+        alt_title = ""
+
+    tags: set[tuple[str, str]] = set()
+    for xml_tag, ns in CREATOR_ROLE_MAP.items():
+        if xml_tag in fields:
+            tags.update(normalize_tag_list(_split_csv(fields[xml_tag]), default_ns=ns))
+
+    for xml_tag, ns in (
+        ("Characters", "character"),
+        ("Genre", "genre"),
+        ("StoryArc", "parody"),
+        ("SeriesGroup", "series"),
+        ("Teams", "group"),
+    ):
+        if xml_tag in fields:
+            tags.update(normalize_tag_list(_split_csv(fields[xml_tag]), default_ns=ns))
+
+    if "Tags" in fields:
+        tags.update(normalize_tag_list(_split_csv(fields["Tags"]), default_ns="other"))
+
+    lang_iso = fields.get("LanguageISO", "")
+    if lang_iso:
+        tags.add(("language", lang_iso.lower()))
+
+    genres = _split_csv(fields.get("Genre"))
+    manga_flag = fields.get("Manga", "")
+    rtl: bool | None = None
+    if manga_flag == "YesAndRightToLeft":
+        rtl = True
+    elif manga_flag == "No":
+        rtl = False
+
+    category = genres[0] if genres else ("Manga" if manga_flag.startswith("Yes") else "")
+
+    posted = 0
+    if "Year" in fields:
+        with contextlib.suppress(ValueError):
+            yr = int(fields["Year"])
+            mo = int(fields.get("Month", "1"))
+            dy = int(fields.get("Day", "1"))
+            posted = int(
+                datetime(yr, max(1, min(12, mo)), max(1, min(28, dy)), tzinfo=UTC).timestamp()
+            )
+
+    rating = 0.0
+    if "CommunityRating" in fields:
+        with contextlib.suppress(ValueError):
+            rating = float(fields["CommunityRating"])
+
+    page_count = 0
+    if "PageCount" in fields:
+        with contextlib.suppress(ValueError):
+            page_count = int(fields["PageCount"])
+
+    urls = [u for u in fields.get("Web", "").split() if u.startswith(("http://", "https://"))]
+    extra: dict[str, str] = {}
+    for k in ("SeriesSort", "GTIN", "Format", "ScanInformation"):
+        if k in fields:
+            extra[k] = fields[k]
+
+    rec = MetadataRecord(
+        source="comicinfo",
+        title=title,
+        alt_title=alt_title,
+        series=series if series != title else "",
+        volume=fields.get("Volume", ""),
+        number=fields.get("Number", ""),
+        category=category,
+        summary=fields.get("Summary", ""),
+        language_iso=lang_iso,
+        rtl=rtl,
+        posted=posted,
+        rating=rating,
+        page_count=page_count,
+        age_rating=fields.get("AgeRating", ""),
+        urls=urls,
+        tags=tags,
+        extra=extra,
+    )
+    return rec if rec.has_data() else None
+
+
+class Provider(MetadataProvider):
+    name = "comicinfo"
+
+    def resolve(self, item: DiskItem) -> MetadataRecord | None:
+        raw = _read_comicinfo_bytes(item)
+        if not raw:
+            return None
+        return parse_comicinfo_xml(raw)

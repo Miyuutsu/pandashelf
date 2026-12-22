@@ -1,0 +1,306 @@
+"""Portable source-agnostic files.sqlite metadata provider and schema helpers."""
+
+import contextlib
+import json
+import os
+import sqlite3
+from typing import Any
+
+from modules.database import open_master_ro
+from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+
+
+def init_files_db(db_path: str) -> sqlite3.Connection:
+    """Creates or opens a portable files.sqlite manifest database for writing."""
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT UNIQUE,
+            filename TEXT DEFAULT '',
+            fingerprint TEXT DEFAULT '',
+            source TEXT DEFAULT '',
+            source_id TEXT DEFAULT '',
+            title TEXT DEFAULT '',
+            alt_title TEXT DEFAULT '',
+            series TEXT DEFAULT '',
+            volume TEXT DEFAULT '',
+            number TEXT DEFAULT '',
+            category TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            language_iso TEXT DEFAULT '',
+            rtl INTEGER,
+            posted INTEGER DEFAULT 0,
+            rating REAL DEFAULT 0.0,
+            page_count INTEGER DEFAULT 0,
+            age_rating TEXT DEFAULT '',
+            urls_json TEXT DEFAULT '[]',
+            extra_json TEXT DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS tags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ns TEXT NOT NULL,
+            tag TEXT NOT NULL,
+            full_tag TEXT UNIQUE NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS entry_tags (
+            entry_id INTEGER NOT NULL,
+            tag_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_id, tag_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_entries_path ON entries(path);
+        CREATE INDEX IF NOT EXISTS idx_entries_filename ON entries(filename);
+        CREATE INDEX IF NOT EXISTS idx_entries_fp ON entries(fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_entry_tags_entry ON entry_tags(entry_id);
+    """)
+    conn.commit()
+    return conn
+
+
+def upsert_entry(conn: sqlite3.Connection, rec: dict[str, Any]) -> int:
+    """Inserts or updates one manifest entry + normalized tags in files.sqlite."""
+    raw_path = str(rec.get("path") or "").replace("\\", "/").strip()
+    filename = str(rec.get("filename") or (os.path.basename(raw_path) if raw_path else "")).strip()
+    fp = str(rec.get("fingerprint") or "").strip()
+    path_key = raw_path or None
+
+    rtl_raw = rec.get("rtl")
+    rtl_val = None if rtl_raw is None else (1 if rtl_raw else 0)
+
+    urls = rec.get("urls") or []
+    if isinstance(urls, str):
+        urls = [u for u in urls.split() if u]
+    extra = rec.get("extra") if isinstance(rec.get("extra"), dict) else {}
+
+    title = str(rec.get("title") or "")
+    alt_title = str(
+        rec.get("alt_title") or rec.get("localized_series") or rec.get("title_jpn") or ""
+    )
+    series = str(rec.get("series") or "")
+    if series == title:
+        series = ""
+
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO entries (
+            path, filename, fingerprint, source, source_id,
+            title, alt_title, series, volume, number,
+            category, summary, language_iso, rtl, posted,
+            rating, page_count, age_rating, urls_json, extra_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+            filename = excluded.filename,
+            fingerprint = excluded.fingerprint,
+            source = excluded.source,
+            source_id = excluded.source_id,
+            title = excluded.title,
+            alt_title = excluded.alt_title,
+            series = excluded.series,
+            volume = excluded.volume,
+            number = excluded.number,
+            category = excluded.category,
+            summary = excluded.summary,
+            language_iso = excluded.language_iso,
+            rtl = excluded.rtl,
+            posted = excluded.posted,
+            rating = excluded.rating,
+            page_count = excluded.page_count,
+            age_rating = excluded.age_rating,
+            urls_json = excluded.urls_json,
+            extra_json = excluded.extra_json
+        """,
+        (
+            path_key,
+            filename,
+            fp,
+            str(rec.get("source") or ""),
+            str(rec.get("source_id") or ""),
+            title,
+            alt_title,
+            series,
+            str(rec.get("volume") or ""),
+            str(rec.get("number") or ""),
+            str(rec.get("category") or ""),
+            str(rec.get("summary") or ""),
+            str(rec.get("language_iso") or ""),
+            rtl_val,
+            int(rec.get("posted") or 0),
+            float(rec.get("rating") or 0.0),
+            int(rec.get("page_count") or 0),
+            str(rec.get("age_rating") or ""),
+            json.dumps(urls, ensure_ascii=False),
+            json.dumps(extra, ensure_ascii=False),
+        ),
+    )
+
+    if path_key:
+        entry_id = cur.execute("SELECT id FROM entries WHERE path = ?;", (path_key,)).fetchone()[0]
+    else:
+        entry_id = int(cur.lastrowid or 0)
+
+    tag_pairs = normalize_tag_list(rec.get("tags"))
+    creators = rec.get("creators")
+    if isinstance(creators, dict):
+        for role, names in creators.items():
+            tag_pairs.update(normalize_tag_list(names, default_ns=str(role).lower()))
+    tag_pairs.update(normalize_tag_list(rec.get("characters"), default_ns="character"))
+    tag_pairs.update(normalize_tag_list(rec.get("parodies"), default_ns="parody"))
+
+    cur.execute("DELETE FROM entry_tags WHERE entry_id = ?;", (entry_id,))
+    for ns, val in tag_pairs:
+        full = f"{ns}:{val}"
+        cur.execute(
+            "INSERT OR IGNORE INTO tags (ns, tag, full_tag) VALUES (?, ?, ?);", (ns, val, full)
+        )
+        tid = cur.execute("SELECT id FROM tags WHERE full_tag = ?;", (full,)).fetchone()[0]
+        cur.execute(
+            "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?, ?);", (entry_id, tid)
+        )
+    return entry_id
+
+
+class Provider(MetadataProvider):
+    name = "files_sqlite"
+
+    def __init__(self, paths, config):
+        super().__init__(paths, config)
+        self._by_path: dict[str, MetadataRecord] = {}
+        self._by_fp: dict[str, MetadataRecord] = {}
+        self._by_name: dict[str, MetadataRecord] = {}
+
+    def is_available(self) -> bool:
+        return bool(self.paths.files_db) and os.path.isfile(self.paths.files_db)
+
+    def prepare(self, items: list[DiskItem]) -> None:
+        self._by_path.clear()
+        self._by_fp.clear()
+        self._by_name.clear()
+        if not items or not self.is_available():
+            return
+
+        conn = open_master_ro(self.paths.files_db)
+        cur = conn.cursor()
+
+        cols = (
+            "id",
+            "path",
+            "filename",
+            "fingerprint",
+            "source",
+            "source_id",
+            "title",
+            "alt_title",
+            "series",
+            "volume",
+            "number",
+            "category",
+            "summary",
+            "language_iso",
+            "rtl",
+            "posted",
+            "rating",
+            "page_count",
+            "age_rating",
+            "urls_json",
+            "extra_json",
+        )
+        col_sql = ", ".join(cols)
+        rows_by_id: dict[int, dict[str, Any]] = {}
+
+        def fetch_by(field_name: str, values: list[str]) -> None:
+            uniq = list({v for v in values if v})
+            for i in range(0, len(uniq), 900):
+                chunk = uniq[i : i + 900]
+                qm = ",".join("?" for _ in chunk)
+                for row in cur.execute(
+                    f"SELECT {col_sql} FROM entries WHERE {field_name} IN ({qm});", chunk
+                ):
+                    d = dict(zip(cols, row, strict=True))
+                    rows_by_id[d["id"]] = d
+
+        fetch_by("path", [it.rel_path.replace("\\", "/") for it in items])
+        fetch_by("fingerprint", [it.fingerprint for it in items if it.fingerprint])
+        fetch_by("filename", [it.name for it in items])
+
+        if not rows_by_id:
+            conn.close()
+            return
+
+        tags_by_entry: dict[int, set[tuple[str, str]]] = {eid: set() for eid in rows_by_id}
+        eids = list(rows_by_id.keys())
+        for i in range(0, len(eids), 900):
+            chunk = eids[i : i + 900]
+            qm = ",".join("?" for _ in chunk)
+            for eid, ns, val in cur.execute(
+                f"""
+                SELECT et.entry_id, t.ns, t.tag
+                FROM entry_tags et
+                JOIN tags t ON t.id = et.tag_id
+                WHERE et.entry_id IN ({qm});
+                """,
+                chunk,
+            ):
+                tags_by_entry[eid].add((ns, val))
+
+        conn.close()
+
+        for eid, d in rows_by_id.items():
+            urls: list[str] = []
+            with contextlib.suppress(Exception):
+                parsed_u = json.loads(d["urls_json"] or "[]")
+                if isinstance(parsed_u, list):
+                    urls = [str(u) for u in parsed_u if u]
+
+            extra: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                parsed_e = json.loads(d["extra_json"] or "{}")
+                if isinstance(parsed_e, dict):
+                    extra = parsed_e
+
+            rtl_val = None if d["rtl"] is None else bool(d["rtl"])
+            rec = MetadataRecord(
+                source=d["source"] or "",
+                source_id=d["source_id"] or "",
+                title=d["title"] or "",
+                alt_title=d["alt_title"] or "",
+                series=d["series"] or "",
+                volume=d["volume"] or "",
+                number=d["number"] or "",
+                category=d["category"] or "",
+                summary=d["summary"] or "",
+                language_iso=d["language_iso"] or "",
+                rtl=rtl_val,
+                posted=int(d["posted"] or 0),
+                rating=float(d["rating"] or 0.0),
+                page_count=int(d["page_count"] or 0),
+                age_rating=d["age_rating"] or "",
+                urls=urls,
+                tags=tags_by_entry.get(eid, set()),
+                extra=extra,
+            )
+
+            if d["path"]:
+                self._by_path[str(d["path"]).replace("\\", "/")] = rec
+            if d["fingerprint"]:
+                self._by_fp[str(d["fingerprint"])] = rec
+            if d["filename"]:
+                self._by_name.setdefault(str(d["filename"]), rec)
+
+    def resolve(self, item: DiskItem) -> MetadataRecord | None:
+        rel_norm = item.rel_path.replace("\\", "/")
+        if rel_norm in self._by_path:
+            return self._by_path[rel_norm]
+        if item.fingerprint and item.fingerprint in self._by_fp:
+            return self._by_fp[item.fingerprint]
+        return self._by_name.get(item.name)
+
+    def close(self) -> None:
+        self._by_path.clear()
+        self._by_fp.clear()
+        self._by_name.clear()
