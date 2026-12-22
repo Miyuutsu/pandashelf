@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from modules.config import AppPaths
+from modules.config import TAG_COLS, AppPaths
 from modules.database import open_master_ro
 from modules.state_db import init_pipeline_db, parse_torrent_bytes, parse_torrent_file
 from tools.filters import GalleryFilter, collect_gallery_tags
@@ -41,9 +41,12 @@ def index_torrent_pools(paths: AppPaths, workers: int = 4, quiet: bool = False) 
             for entry in it:
                 if not entry.is_file() or not entry.name.endswith(".torrent"):
                     continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
                 abs_p = os.path.abspath(entry.path)
                 active_paths[abs_p] = pool_prio
-                st = entry.stat()
                 prev = cached.get(abs_p)
                 if prev != (st.st_mtime_ns, st.st_size):
                     to_parse.append((abs_p, pool_prio))
@@ -205,14 +208,16 @@ def _fetch_missing_torrents(paths: AppPaths, config: dict[str, Any], args: Any) 
     }
     pconn.close()
 
-    # Skip already-acquired hashes in ledger.sqlite
+    # Skip already-acquired hashes and GIDs in ledger.sqlite
     acquired_hashes: set[str] = set()
+    acquired_gids: set[int] = set()
     if os.path.isfile(paths.ledger_db):
         lconn = open_master_ro(paths.ledger_db)
-        acquired_hashes = {
-            r[0].lower()
-            for r in lconn.execute("SELECT info_hash FROM acquired WHERE info_hash != '';")
-        }
+        for src, sid, ih in lconn.execute("SELECT source, source_id, info_hash FROM acquired;"):
+            if ih:
+                acquired_hashes.add(str(ih).lower())
+            if src == "ehentai" and sid and str(sid).isdigit():
+                acquired_gids.add(int(sid))
         lconn.close()
 
     mconn = open_master_ro(paths.eh_db)
@@ -220,23 +225,7 @@ def _fetch_missing_torrents(paths: AppPaths, config: dict[str, Any], args: Any) 
 
     gfilter = GalleryFilter(config.get("filters"))
     avail_cols = {r[1] for r in mcur.execute("PRAGMA table_info(gallery);")}
-    tag_cols = [
-        c
-        for c in (
-            "artist",
-            "group",
-            "parody",
-            "character",
-            "female",
-            "male",
-            "language",
-            "mixed",
-            "other",
-            "cosplayer",
-            "rest",
-        )
-        if c in avail_cols
-    ]
+    tag_cols = [c for c in TAG_COLS if c in avail_cols]
     sel_cols = [
         c
         for c in ("gid", "category", "expunged", "removed", "replaced", "current_gid", *tag_cols)
@@ -250,7 +239,7 @@ def _fetch_missing_torrents(paths: AppPaths, config: dict[str, Any], args: Any) 
     for gid, thash, tname, added, exp in mcur.execute(
         "SELECT gid, hash, name, added, expunged FROM torrent WHERE hash IS NOT NULL AND hash != '';"
     ):
-        if exp:
+        if exp or int(gid) in acquired_gids:
             continue
         h = str(thash).strip().lower()
         if len(h) != 40 or h in have_hashes or h in acquired_hashes:
@@ -311,10 +300,13 @@ def _fetch_missing_torrents(paths: AppPaths, config: dict[str, Any], args: Any) 
             try:
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     raw = resp.read()
-                if parse_torrent_bytes(raw):
+                parsed = parse_torrent_bytes(raw)
+                if parsed and parsed["info_hash"] == thash:
                     out_p = os.path.join(dest_dir, f"{thash}.torrent")
-                    with open(out_p, "wb") as f:
+                    tmp_p = f"{out_p}.tmp.{os.getpid()}"
+                    with open(tmp_p, "wb") as f:
                         f.write(raw)
+                    os.replace(tmp_p, out_p)
                     ok += 1
                 else:
                     fail += 1

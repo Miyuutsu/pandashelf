@@ -56,14 +56,18 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                             for payload in pay_iter:
                                 if payload.name.startswith(".") or payload.name.endswith(".aria2"):
                                     continue
-                                st = payload.stat()
+                                try:
+                                    st = payload.stat()
+                                    is_d = payload.is_dir()
+                                except OSError:
+                                    continue
                                 rel = os.path.relpath(payload.path, base_dir).replace("\\", "/")
                                 items.append(
                                     {
                                         "rel_path": rel,
                                         "abs_path": payload.path,
                                         "name": payload.name,
-                                        "is_dir": payload.is_dir(),
+                                        "is_dir": is_d,
                                         "mtime_ns": st.st_mtime_ns,
                                         "stat_size": st.st_size,
                                         "collision_gid": egid,
@@ -71,14 +75,18 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                                 )
                 continue
 
-            st = entry.stat()
+            try:
+                st = entry.stat()
+                is_d = entry.is_dir()
+            except OSError:
+                continue
             rel = os.path.relpath(entry.path, base_dir).replace("\\", "/")
             items.append(
                 {
                     "rel_path": rel,
                     "abs_path": entry.path,
                     "name": entry.name,
-                    "is_dir": entry.is_dir(),
+                    "is_dir": is_d,
                     "mtime_ns": st.st_mtime_ns,
                     "stat_size": st.st_size,
                     "collision_gid": None,
@@ -224,8 +232,10 @@ def _seed_ledger(paths: AppPaths, args: Any) -> None:
             size_bytes = get_path_size(it["abs_path"])
 
         if it["is_dir"]:
-            if size_bytes == 0:
-                size_bytes, file_count = _count_files_and_size(it["abs_path"], True)
+            if size_bytes == 0 or file_count == 0:
+                dir_sz, file_count = _count_files_and_size(it["abs_path"], True)
+                if size_bytes == 0:
+                    size_bytes = dir_sz
         else:
             file_count = 1
             if size_bytes == 0:

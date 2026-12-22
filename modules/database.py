@@ -3,24 +3,29 @@
 import json
 import os
 import sqlite3
+from pathlib import Path
 
 
 def open_master_ro(db_path: str) -> sqlite3.Connection:
     abs_path = os.path.abspath(db_path)
+    uri = Path(abs_path).as_uri() + "?mode=ro"
     try:
-        conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;")
         return conn
     except sqlite3.OperationalError:
-        conn = sqlite3.connect(abs_path)
+        conn = sqlite3.connect(abs_path, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("PRAGMA query_only = ON;")
         return conn
 
 
 def init_local_db(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA temp_store = MEMORY;")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS items (

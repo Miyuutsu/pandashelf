@@ -290,7 +290,8 @@ class ThumbPregenThread(QtCore.QThread):
             res = generate_cover_thumbnail(entry[2], entry[3])
             return entry[0], entry[1], res
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
             futures = [ex.submit(work, e) for e in pending]
             for fut in concurrent.futures.as_completed(futures):
                 if self._cancel.is_set():
@@ -311,6 +312,8 @@ class ThumbPregenThread(QtCore.QThread):
                         f"Pre-generating thumbnails: {done:,}/{total:,} "
                         f"(ok={ok:,}, fail={failed:,}, {rate:.1f}/s, ETA {eta}s)"
                     )
+        finally:
+            ex.shutdown(wait=True, cancel_futures=self._cancel.is_set())
 
         state = "Stopped" if self._cancel.is_set() else "Complete"
         self.finished_msg.emit(

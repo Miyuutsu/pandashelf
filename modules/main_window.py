@@ -8,7 +8,7 @@ import shlex
 from typing import Any
 from urllib.parse import urlparse
 
-from modules.config import NS_COLORS, NS_ORDER, resolve_paths, save_config
+from modules.config import DEFAULT_CONFIG, NS_COLORS, NS_ORDER, resolve_paths, save_config
 from modules.database import init_local_db
 from modules.indexer import IndexerThread
 from modules.qt_compat import QtCore, QtGui, QtWidgets
@@ -132,6 +132,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _abs_item_path(self, rel_path: str) -> str:
         return os.path.normpath(os.path.join(self.paths.base_dir, rel_path))
+
+    def _get_keys(self) -> dict[str, Any]:
+        return self.config.get("keys", DEFAULT_CONFIG["keys"])
 
     def _build_ui(self) -> None:
         ui_cfg = self.config["ui"]
@@ -307,7 +310,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.model = ResultsTableModel()
         self.view_stack = QtWidgets.QStackedWidget()
 
-        self.table = LibraryTableView()
+        self.table = LibraryTableView(self._get_keys)
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
@@ -335,7 +338,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.table.setColumnWidth(col, width)
         self.view_stack.addWidget(self.table)
 
-        self.thumb_view = LibraryThumbView()
+        self.thumb_view = LibraryThumbView(self._get_keys)
         self.thumb_view.setModel(self.model)
         self.thumb_view.setModelColumn(1)
         self.thumb_view.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
@@ -785,15 +788,20 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.warning(self, "Scan Error", err)
 
     # ---- Tag Filters ----
+    def _refresh_after_tag_change(self) -> None:
+        self._persist_filter_state()
+        self._rebuild_active_chips()
+        self.refresh_results()
+        if self._info_item and self.info_panel.isVisible():
+            self._populate_info_pane(self._info_item)
+
     def toggle_include_tag(self, full_tag: str) -> None:
         if full_tag in self.include_tags:
             self.include_tags.remove(full_tag)
         else:
             self.exclude_tags.discard(full_tag)
             self.include_tags.add(full_tag)
-        self._persist_filter_state()
-        self._rebuild_active_chips()
-        self.refresh_results()
+        self._refresh_after_tag_change()
 
     def toggle_exclude_tag(self, full_tag: str) -> None:
         if full_tag in self.exclude_tags:
@@ -801,16 +809,12 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.include_tags.discard(full_tag)
             self.exclude_tags.add(full_tag)
-        self._persist_filter_state()
-        self._rebuild_active_chips()
-        self.refresh_results()
+        self._refresh_after_tag_change()
 
     def clear_all_tags(self) -> None:
         self.include_tags.clear()
         self.exclude_tags.clear()
-        self._persist_filter_state()
-        self._rebuild_active_chips()
-        self.refresh_results()
+        self._refresh_after_tag_change()
 
     def _clear_layout(self, layout: QtWidgets.QLayout) -> None:
         while layout.count():
@@ -886,7 +890,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if term.lower().startswith("source:"):
                 expr = "lower(i.source) LIKE ?"
                 tparams: list[Any] = [f"%{term[7:].lower()}%"]
-            elif term.isdigit():
+            elif term.isdigit() and len(term) <= 18:
                 expr = "(i.source_id = ? OR i.gid = ? OR lower(i.title) LIKE ? OR lower(i.name) LIKE ?)"
                 tparams = [term, int(term), like, like]
             elif ":" in term:
@@ -969,6 +973,7 @@ class MainWindow(QtWidgets.QMainWindow):
         cur.execute("DELETE FROM _matched;")
         if rows:
             cur.executemany("INSERT INTO _matched (id) VALUES (?);", [(r["id"],) for r in rows])
+        self.conn.commit()
 
         total_bytes = sum(r["size_bytes"] for r in rows)
         self.status_bar.showMessage(f"Showing {len(rows):,} galleries ({fmt_bytes(total_bytes)})")
@@ -1308,6 +1313,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._viewer_tabs.pop(rel, None)
         with contextlib.suppress(Exception):
             viewer.fullscreen_requested.disconnect(self._toggle_tab_fullscreen)
+        with contextlib.suppress(Exception):
+            viewer.pop_out_requested.disconnect(self._pop_out_viewer_tab)
+        with contextlib.suppress(Exception):
+            viewer.close_requested.disconnect()
         win = ViewerWindow(viewer)
         win.closed.connect(self._on_viewer_window_closed)
         self._viewer_windows[rel] = win
@@ -1340,6 +1349,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._close_tab(index)
 
     def _on_tab_changed(self, index: int) -> None:
+        if index == 0 and self._tab_fullscreen_active:
+            self._toggle_tab_fullscreen()
+            return
         w = self.tabs.widget(index)
         if isinstance(w, ViewerWidget):
             w.set_fullscreen_state(self._tab_fullscreen_active)
@@ -1429,11 +1441,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_last_pages.clear()
         self.conn.executemany(
             """
-            INSERT INTO user_flags (rel_path, last_page)
-            VALUES (?, ?)
-            ON CONFLICT(rel_path) DO UPDATE SET last_page = excluded.last_page
+            INSERT INTO user_flags (rel_path, last_page, fingerprint)
+            VALUES (?, ?, COALESCE((SELECT fingerprint FROM items WHERE rel_path = ?), ''))
+            ON CONFLICT(rel_path) DO UPDATE SET
+                last_page = excluded.last_page,
+                fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint)
             """,
-            batch,
+            [(rel, page, rel) for rel, page in batch],
         )
         self.conn.commit()
 
@@ -1500,8 +1514,15 @@ class MainWindow(QtWidgets.QMainWindow):
         act_reveal = menu.addAction("Show in Folder")
         act_copy = menu.addAction("Copy Full Path")
         menu.addSeparator()
-        act_fav = menu.addAction("Unmark Favorite (F)" if row["favorite"] else "Mark Favorite (F)")
-        act_hide = menu.addAction("Unhide (H)" if row["hidden"] else "Hide (H)")
+        keys = self._get_keys()
+        fav_k = keys.get("toggle_fav") or ""
+        hide_k = keys.get("toggle_hide") or ""
+        fav_hint = f" ({fav_k})" if fav_k else ""
+        hide_hint = f" ({hide_k})" if hide_k else ""
+        act_fav = menu.addAction(
+            f"Unmark Favorite{fav_hint}" if row["favorite"] else f"Mark Favorite{fav_hint}"
+        )
+        act_hide = menu.addAction(f"Unhide{hide_hint}" if row["hidden"] else f"Hide{hide_hint}")
 
         quick_tags = self.conn.execute(
             "SELECT full_tag FROM item_tags WHERE item_id = ? AND ns IN ('artist', 'character', 'parody') ORDER BY ns, tag;",
@@ -1544,8 +1565,17 @@ class MainWindow(QtWidgets.QMainWindow):
         for v in list(self._viewer_tabs.values()):
             v.cleanup()
         if self.indexer and self.indexer.isRunning():
+            self.indexer.cancel()
             self.indexer.wait(2000)
         self.thumb_mgr.shutdown()
+        for timer in (
+            self._search_timer,
+            self._facet_timer,
+            self._hover_timer,
+            self._thumb_update_timer,
+            self._last_page_timer,
+        ):
+            timer.stop()
         if self._config_save_timer.isActive():
             self._config_save_timer.stop()
             self._save_current_config()

@@ -10,7 +10,6 @@ import signal
 import socket
 import subprocess
 import time
-import urllib.error
 import urllib.request
 from typing import Any
 
@@ -352,6 +351,27 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
         _stop_aria2(rpc, proc)
+
+        # Finish promoting any completed downloads queued before signal
+        for item, _ in list(waiting_promote.values()):
+            outcome, detail = promote_single_item(
+                paths,
+                pconn,
+                lconn,
+                info_hash=item["info_hash"],
+                gid=item["gid"],
+                lineage_root=item["lineage_root"],
+                target_name=item["target_name"],
+                target_subdir=item["target_subdir"],
+                expected_bytes=item["size_bytes"],
+                expected_files=item["file_count"],
+                compute_fp=compute_fp,
+                dry_run=False,
+            )
+            if outcome == "completed":
+                stats["completed"] += 1
+            elif outcome == "mismatch":
+                stats["mismatch"] += 1
 
         # Reset still-in-flight rows back to 'pending' so next run resumes cleanly
         if in_flight:

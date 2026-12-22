@@ -203,19 +203,16 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     # Load permanent ownership from state/ledger.sqlite + raw Completed/
     acquired_gids: set[int] = set()
     acquired_hashes: set[str] = set()
-    acquired_roots: set[int] = set()
     owned_name_sizes: dict[str, set[int]] = defaultdict(set)
     owned_top_names: set[str] = set()
 
     if os.path.isfile(paths.ledger_db):
         lconn = open_master_ro(paths.ledger_db)
-        for src, sid, lroot, ih, orig_nm, orig_sz, fpath in lconn.execute(
+        for src, sid, _lroot, ih, orig_nm, orig_sz, fpath in lconn.execute(
             "SELECT source, source_id, lineage_root, info_hash, orig_filename, orig_size, final_path FROM acquired;"
         ):
             if src == "ehentai" and sid and str(sid).isdigit():
                 acquired_gids.add(int(sid))
-            if lroot and str(lroot).isdigit():
-                acquired_roots.add(int(lroot))
             if ih:
                 acquired_hashes.add(str(ih).lower())
             if orig_nm:
@@ -464,6 +461,13 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     # Lazy disk check for Completed/ sizes not yet in ledger
     completed_size_cache: dict[str, int] = {}
     used_coll_dirs: set[str] = {r["target_subdir"] for r in resume_rows if r["target_subdir"]}
+    for root_dir in (paths.completed_dir, paths.downloads_dir):
+        coll_root = os.path.join(root_dir, "_collisions")
+        if os.path.isdir(coll_root):
+            with os.scandir(coll_root) as cit:
+                for sub in cit:
+                    if sub.is_dir():
+                        used_coll_dirs.add(f"_collisions/{sub.name}")
 
     queue_rows: list[dict[str, Any]] = list(resume_rows)
     normal_cnt = 0
@@ -577,7 +581,11 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 file_count = excluded.file_count,
                 priority = excluded.priority,
                 is_collision = excluded.is_collision,
-                status = CASE WHEN queue_items.status = 'completed' THEN 'completed' ELSE 'pending' END,
+                status = CASE
+                    WHEN queue_items.status IN ('completed', 'stalled', 'skipped', 'mismatch', 'downloading')
+                    THEN queue_items.status
+                    ELSE 'pending'
+                END,
                 updated_at = excluded.updated_at;
             """,
             [
@@ -599,6 +607,13 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         )
         pconn.commit()
 
+    live_status_str = ""
+    if not args.dry_run:
+        st_rows = pcur.execute(
+            "SELECT status, COUNT(*) FROM queue_items GROUP BY status ORDER BY 2 DESC;"
+        ).fetchall()
+        live_status_str = ", ".join(f"{st}={cnt:,}" for st, cnt in st_rows)
+
     pconn.close()
 
     total_bytes = sum(r["size_bytes"] for r in queue_rows)
@@ -614,6 +629,8 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         f"Inline-isolated collisions      : {coll_cnt:,} ({skipped_exact_cnt:,} exact-size dupes skipped)"
     )
     print(f"Total queued payload            : {len(queue_rows):,} items ({fmt_bytes(total_bytes)})")
+    if live_status_str:
+        print(f"Live queue_items statuses       : {live_status_str}")
     print(f"Skipped (already acquired)      : {skipped_acquired:,} GIDs")
     print(f"Skipped (older in chain)        : {skipped_superseded:,} GIDs")
     print(f"Newer DB replacements available : {len(newer_urls):,} (logged to logs/)")

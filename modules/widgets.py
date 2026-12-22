@@ -2,8 +2,10 @@
 
 import os
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
+from modules.config import DEFAULT_CONFIG, key_event_matches
 from modules.qt_compat import QtCore, QtGui, QtWidgets, Signal
 from modules.thumbnails import ThumbnailManager
 from modules.utils import fmt_bytes, fmt_ts
@@ -151,15 +153,20 @@ class LibraryTableView(QtWidgets.QTableView):
     fav_requested = Signal()
     hide_requested = Signal()
 
+    def __init__(self, keys_provider: Callable[[], dict[str, Any]] | None = None, parent=None):
+        super().__init__(parent)
+        self._keys_provider = keys_provider
+
     def keyPressEvent(self, event) -> None:
         key = event.key()
         if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
             self.open_requested.emit()
             return
-        if key == QtCore.Qt.Key.Key_F and not event.modifiers():
+        keys = self._keys_provider() if self._keys_provider else DEFAULT_CONFIG["keys"]
+        if key_event_matches(event, keys.get("toggle_fav")):
             self.fav_requested.emit()
             return
-        if key == QtCore.Qt.Key.Key_H and not event.modifiers():
+        if key_event_matches(event, keys.get("toggle_hide")):
             self.hide_requested.emit()
             return
         super().keyPressEvent(event)
@@ -170,15 +177,20 @@ class LibraryThumbView(QtWidgets.QListView):
     fav_requested = Signal()
     hide_requested = Signal()
 
+    def __init__(self, keys_provider: Callable[[], dict[str, Any]] | None = None, parent=None):
+        super().__init__(parent)
+        self._keys_provider = keys_provider
+
     def keyPressEvent(self, event) -> None:
         key = event.key()
         if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
             self.open_requested.emit()
             return
-        if key == QtCore.Qt.Key.Key_F and not event.modifiers():
+        keys = self._keys_provider() if self._keys_provider else DEFAULT_CONFIG["keys"]
+        if key_event_matches(event, keys.get("toggle_fav")):
             self.fav_requested.emit()
             return
-        if key == QtCore.Qt.Key.Key_H and not event.modifiers():
+        if key_event_matches(event, keys.get("toggle_hide")):
             self.hide_requested.emit()
             return
         super().keyPressEvent(event)

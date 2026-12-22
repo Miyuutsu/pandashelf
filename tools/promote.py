@@ -43,7 +43,7 @@ def safe_move_payload(src: str, dst: str) -> None:
     real_dst = os.path.join(dst_parent, os.path.basename(dst))
     real_src = os.path.realpath(src)
 
-    if os.path.exists(real_dst):
+    if os.path.lexists(real_dst):
         raise FileExistsError(f"Destination already exists: {real_dst}")
 
     try:
@@ -112,7 +112,7 @@ def promote_single_item(
     dst_dir = os.path.join(dest_root, target_subdir) if target_subdir else dest_root
     dst_path = os.path.join(dst_dir, target_name)
 
-    if os.path.exists(dst_path):
+    if os.path.lexists(dst_path):
         return "dest_exists", f"destination already exists: {dst_path}"
 
     outcome = "completed" if verified else "mismatch"
@@ -224,7 +224,16 @@ def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     # Index queue_items and torrent_files for verification metadata
     queue_by_target: dict[tuple[str, str], tuple[Any, ...]] = {}
     for row in pconn.execute(
-        "SELECT info_hash, gid, lineage_root, target_name, target_subdir, size_bytes, file_count FROM queue_items;"
+        """
+        SELECT info_hash, gid, lineage_root, target_name, target_subdir, size_bytes, file_count
+        FROM queue_items
+        ORDER BY CASE status
+            WHEN 'downloading' THEN 3
+            WHEN 'pending' THEN 2
+            WHEN 'stalled' THEN 1
+            ELSE 0
+        END ASC, updated_at ASC;
+        """
     ):
         queue_by_target[(row[4] or "", row[3])] = row
 
@@ -244,6 +253,14 @@ def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             hlist = list(needed)
             for i in range(0, len(hlist), 900):
                 chunk = hlist[i : i + 900]
+                qm = ",".join("?" for _ in chunk)
+                for g_v, h_v in mconn.execute(
+                    f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
+                ):
+                    hash_to_gid[str(h_v).lower()] = int(g_v)
+            miss_h = [h.upper() for h in hlist if h not in hash_to_gid]
+            for i in range(0, len(miss_h), 900):
+                chunk = miss_h[i : i + 900]
                 qm = ",".join("?" for _ in chunk)
                 for g_v, h_v in mconn.execute(
                     f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk

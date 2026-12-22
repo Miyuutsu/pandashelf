@@ -27,11 +27,18 @@ def _close_all_conns() -> None:
 atexit.register(_close_all_conns)
 
 
+class _TrackedConnection(sqlite3.Connection):
+    def close(self) -> None:
+        with _WRITE_LOCK:
+            _OPEN_CONNS.discard(self)
+        super().close()
+
+
 def open_wal_db(db_path: str | Path) -> sqlite3.Connection:
     """Opens a WAL-mode SQLite database with busy_timeout and registers cleanup on exit."""
     target = Path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), timeout=30.0)
+    conn = sqlite3.connect(str(target), timeout=30.0, factory=_TrackedConnection)
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     conn.execute("PRAGMA busy_timeout = 5000;")
@@ -139,6 +146,31 @@ def init_pipeline_db(db_path: str | Path) -> sqlite3.Connection:
 def upsert_ledger_record(conn: sqlite3.Connection, rec: dict[str, Any]) -> None:
     """Inserts or updates an acquired item in state/ledger.sqlite, preserving original identity."""
     now = int(time.time())
+    source = str(rec.get("source") or "local")
+    source_id = str(rec.get("source_id") or "")
+    lineage_root = str(rec.get("lineage_root") or "")
+    info_hash = str(rec.get("info_hash") or "").lower()
+    orig_filename = str(rec.get("orig_filename") or "")
+    orig_size = int(rec.get("orig_size") or 0)
+    orig_file_count = int(rec.get("orig_file_count") or 0)
+    final_path = str(rec["final_path"]).replace("\\", "/")
+    fingerprint = str(rec.get("fingerprint") or "")
+    packaged = int(rec.get("packaged") or 0)
+    package_format = str(rec.get("package_format") or "")
+    acquired_at = int(rec.get("acquired_at") or now)
+    packaged_at = int(rec.get("packaged_at") or 0)
+    notes = str(rec.get("notes") or "")
+
+    # Avoid violating idx_acquired_hash_unique if the same (source, source_id, info_hash)
+    # already exists under a different final_path.
+    if info_hash:
+        existing = conn.execute(
+            "SELECT final_path FROM acquired WHERE source = ? AND source_id = ? AND info_hash = ?;",
+            (source, source_id, info_hash),
+        ).fetchone()
+        if existing and existing[0] != final_path:
+            final_path = str(existing[0])
+
     conn.execute(
         """
         INSERT INTO acquired (
@@ -162,20 +194,20 @@ def upsert_ledger_record(conn: sqlite3.Connection, rec: dict[str, Any]) -> None:
             notes = COALESCE(NULLIF(excluded.notes, ''), acquired.notes)
         """,
         (
-            str(rec.get("source") or "local"),
-            str(rec.get("source_id") or ""),
-            str(rec.get("lineage_root") or ""),
-            str(rec.get("info_hash") or "").lower(),
-            str(rec.get("orig_filename") or ""),
-            int(rec.get("orig_size") or 0),
-            int(rec.get("orig_file_count") or 0),
-            str(rec["final_path"]).replace("\\", "/"),
-            str(rec.get("fingerprint") or ""),
-            int(rec.get("packaged") or 0),
-            str(rec.get("package_format") or ""),
-            int(rec.get("acquired_at") or now),
-            int(rec.get("packaged_at") or 0),
-            str(rec.get("notes") or ""),
+            source,
+            source_id,
+            lineage_root,
+            info_hash,
+            orig_filename,
+            orig_size,
+            orig_file_count,
+            final_path,
+            fingerprint,
+            packaged,
+            package_format,
+            acquired_at,
+            packaged_at,
+            notes,
         ),
     )
 

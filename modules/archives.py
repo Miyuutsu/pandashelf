@@ -32,12 +32,14 @@ class _ZipEntryMeta:
 
 
 class _FastZipHandle:
-    """Caches ZIP central-directory offsets once and serves lock-free os.pread() reads."""
+    """Caches ZIP central-directory offsets once and serves concurrent os.pread() reads safely."""
 
     def __init__(self, path: str, infos: list[zipfile.ZipInfo] | None = None):
         self.path = os.path.abspath(path)
         self._entries: dict[str, _ZipEntryMeta] = {}
         self._fd: int | None = None
+        self._state_lock = threading.Lock()
+        self._active_reads = 0
         self._fallback_lock = threading.Lock()
         self._fallback_zf: zipfile.ZipFile | None = None
         self._closed = False
@@ -56,29 +58,35 @@ class _FastZipHandle:
                 compress_size=zi.compress_size,
                 flag_bits=zi.flag_bits,
             )
-        self._fd = os.open(self.path, os.O_RDONLY)
+        if hasattr(os, "pread"):
+            self._fd = os.open(self.path, os.O_RDONLY)
 
     def read(self, member: str) -> bytes:
-        if self._closed:
-            return b""
         meta = self._entries.get(member)
-        if meta is None or self._fd is None:
-            return self._read_fallback(member)
+        with self._state_lock:
+            if self._closed:
+                return b""
+            fd = self._fd
+            if (
+                meta is None
+                or fd is None
+                or (meta.flag_bits & 0x1)
+                or meta.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            ):
+                fd = None
+            else:
+                self._active_reads += 1
 
-        # Skip encrypted entries or non-standard methods via zipfile fallback
-        if (meta.flag_bits & 0x1) or meta.compress_type not in (
-            zipfile.ZIP_STORED,
-            zipfile.ZIP_DEFLATED,
-        ):
+        if fd is None:
             return self._read_fallback(member)
 
         try:
-            hdr = os.pread(self._fd, 30, meta.header_offset)
+            hdr = os.pread(fd, 30, meta.header_offset)
             if len(hdr) < 30 or hdr[0:4] != _LOCAL_HDR_SIG:
                 return self._read_fallback(member)
             _, _, _, _, _, _, _, _, fname_len, extra_len = struct.unpack("<4s5H3I2H", hdr)
             data_offset = meta.header_offset + 30 + fname_len + extra_len
-            raw = os.pread(self._fd, meta.compress_size, data_offset)
+            raw = os.pread(fd, meta.compress_size, data_offset)
             if len(raw) != meta.compress_size:
                 return self._read_fallback(member)
             if meta.compress_type == zipfile.ZIP_STORED:
@@ -86,6 +94,16 @@ class _FastZipHandle:
             return zlib.decompress(raw, -15)
         except Exception:
             return self._read_fallback(member)
+        finally:
+            fd_to_close: int | None = None
+            with self._state_lock:
+                self._active_reads -= 1
+                if self._closed and self._active_reads == 0 and self._fd is not None:
+                    fd_to_close = self._fd
+                    self._fd = None
+            if fd_to_close is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd_to_close)
 
     def _read_fallback(self, member: str) -> bytes:
         with self._fallback_lock:
@@ -99,18 +117,22 @@ class _FastZipHandle:
                 return b""
 
     def close(self) -> None:
-        with self._fallback_lock:
+        fd_to_close: int | None = None
+        with self._state_lock:
             if self._closed:
                 return
             self._closed = True
+            if self._active_reads == 0 and self._fd is not None:
+                fd_to_close = self._fd
+                self._fd = None
+        with self._fallback_lock:
             if self._fallback_zf is not None:
                 with contextlib.suppress(Exception):
                     self._fallback_zf.close()
                 self._fallback_zf = None
-            if self._fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(self._fd)
-                self._fd = None
+        if fd_to_close is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd_to_close)
 
 
 def _candidate_archive_tools(ext: str) -> list[str]:
@@ -211,7 +233,7 @@ def _read_cli_archive_entry(path: str, entry: str, tool: str) -> bytes:
     if tool in ("7z", "7zz"):
         cmd = [tool, "e", "-so", "-bd", "-y", abs_path, "--", entry]
     elif tool == "unrar":
-        cmd = ["unrar", "p", "-inul", "-idq", abs_path, entry]
+        cmd = ["unrar", "p", "-inul", "-idq", "--", abs_path, entry]
     elif tool == "bsdtar":
         escaped = BSDTAR_GLOB_RE.sub(r"\\\1", entry)
         cmd = ["bsdtar", "-xOf", abs_path, "--", escaped]
@@ -362,7 +384,18 @@ class GallerySource:
 
     def _open_dir(self) -> None:
         raw: list[dict[str, Any]] = []
-        for root, _, files in os.walk(self.abs_path, followlinks=True):
+        visited_dirs: set[tuple[int, int]] = set()
+        for root, dirs, files in os.walk(self.abs_path, followlinks=True):
+            try:
+                st = os.stat(root)
+                dir_id = (st.st_dev, st.st_ino)
+                if dir_id in visited_dirs:
+                    dirs[:] = []
+                    continue
+                visited_dirs.add(dir_id)
+            except OSError:
+                dirs[:] = []
+                continue
             for fn in files:
                 if fn.startswith(".") or fn.endswith(".aria2"):
                     continue
@@ -581,6 +614,8 @@ class GallerySource:
         if ent["src"] == "file":
             return ent["path"]
         with self._lock:
+            if self._closed:
+                return ""
             if index in self._extracted_map and os.path.isfile(self._extracted_map[index]):
                 return self._extracted_map[index]
             if self._temp_dir is None:

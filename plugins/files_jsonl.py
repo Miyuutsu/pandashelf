@@ -140,20 +140,21 @@ class Provider(MetadataProvider):
 
         with contextlib.suppress(Exception):
             for d in self._iter_entries(self._manifest_path):
-                p = str(d.get("path") or "").replace("\\", "/").strip()
-                fp = str(d.get("fingerprint") or "").strip()
-                fn = str(d.get("filename") or (os.path.basename(p) if p else "")).strip()
+                with contextlib.suppress(Exception):
+                    p = str(d.get("path") or "").replace("\\", "/").strip()
+                    fp = str(d.get("fingerprint") or "").strip()
+                    fn = str(d.get("filename") or (os.path.basename(p) if p else "")).strip()
 
-                if p not in wanted_paths and fp not in wanted_fps and fn not in wanted_names:
-                    continue
+                    if p not in wanted_paths and fp not in wanted_fps and fn not in wanted_names:
+                        continue
 
-                rec = _dict_to_record(d)
-                if p and p in wanted_paths:
-                    self._by_path[p] = rec
-                if fp and fp in wanted_fps:
-                    self._by_fp[fp] = rec
-                if fn and fn in wanted_names:
-                    self._by_name.setdefault(fn, rec)
+                    rec = _dict_to_record(d)
+                    if p and p in wanted_paths:
+                        self._by_path[p] = rec
+                    if fp and fp in wanted_fps:
+                        self._by_fp[fp] = rec
+                    if fn and fn in wanted_names:
+                        self._by_name.setdefault(fn, rec)
 
     def resolve(self, item: DiskItem) -> MetadataRecord | None:
         rel_norm = item.rel_path.replace("\\", "/")

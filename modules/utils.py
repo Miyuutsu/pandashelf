@@ -56,8 +56,10 @@ def parse_tag_col(col_name: str, raw_val: object) -> list[tuple[str, str]]:
     for t in items:
         if ":" in t:
             ns, val = t.split(":", 1)
-            out.append((ns.strip(), val.strip()))
-        else:
+            ns, val = ns.strip(), val.strip()
+            if ns and val:
+                out.append((ns, val))
+        elif t:
             out.append((col_name, t))
     return out
 
@@ -90,10 +92,22 @@ def open_with_system(path: str) -> bool:
         return False
     xdg = shutil.which("xdg-open")
     if xdg:
-        subprocess.Popen([xdg, abs_path], start_new_session=True)
+        subprocess.Popen(
+            [xdg, abs_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         return True
     if sys.platform == "darwin" and shutil.which("open"):
-        subprocess.Popen(["open", abs_path], start_new_session=True)
+        subprocess.Popen(
+            ["open", abs_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         return True
     if sys.platform == "win32" and hasattr(os, "startfile"):
         os.startfile(abs_path)  # type: ignore[attr-defined]

@@ -96,7 +96,9 @@ class GalleryFilter:
     def __init__(self, filter_cfg: dict[str, Any] | None = None):
         cfg = dict(filter_cfg or {})
         raw_inc = cfg.get("include_categories") or []
-        self.include_categories: set[str] = {str(c).strip() for c in raw_inc if str(c).strip()}
+        self.include_categories: set[str] = {
+            str(c).strip().lower() for c in raw_inc if str(c).strip()
+        }
         self._global_raw = cfg
         self._global_rules = self._compile_rules(cfg)
         self._cat_rules: dict[str, dict[str, Any]] = {}
@@ -112,7 +114,7 @@ class GalleryFilter:
                         merged["exclude_any_tags"] = v
                     else:
                         merged[k] = v
-                self._cat_rules[str(cat_name).strip()] = self._compile_rules(merged)
+                self._cat_rules[str(cat_name).strip().lower()] = self._compile_rules(merged)
 
     def _compile_rules(self, raw: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -131,10 +133,11 @@ class GalleryFilter:
         gid = int(gdict["gid"])
         cat = str(gdict.get("category") or "").strip()
 
-        if self.include_categories and cat not in self.include_categories:
+        cat_low = cat.lower()
+        if self.include_categories and cat_low not in self.include_categories:
             return False, f"excluded_category:{cat or '(none)'}"
 
-        rules = self._cat_rules.get(cat, self._global_rules)
+        rules = self._cat_rules.get(cat_low, self._global_rules)
 
         if gid in rules["exclude_gids"]:
             return False, "excluded_gid"

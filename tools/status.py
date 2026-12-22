@@ -107,10 +107,14 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
                 "SELECT status, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queue_items GROUP BY status ORDER BY 2 DESC;"
             ).fetchall()
             api_cnt = conn.execute("SELECT COUNT(*) FROM api_checks;").fetchone()[0]
+            pkg_fail = conn.execute(
+                "SELECT COUNT(*) FROM package_jobs WHERE stage = 'failed';"
+            ).fetchone()[0]
             conn.close()
+            fail_str = f" | {pkg_fail:,} failed package jobs" if pkg_fail else ""
             print(
                 f"[Pipeline]   {_safe_file_size(paths.pipeline_db)} | {tors:,} indexed torrents | "
-                f"{api_cnt:,} API checks cached"
+                f"{api_cnt:,} API checks cached{fail_str}"
             )
             if q_rows:
                 q_str = ", ".join(f"{st}={cnt:,} ({fmt_bytes(sz)})" for st, cnt, sz in q_rows)

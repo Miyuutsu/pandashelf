@@ -54,8 +54,10 @@ def run_export_manifest(paths: AppPaths, _config: dict[str, Any], args: Any) -> 
     print(f"[*] Exporting {len(items):,} items -> {out_path} ({fmt})...")
 
     if fmt == "sqlite":
-        if args.fresh and os.path.isfile(out_path):
-            os.remove(out_path)
+        if args.fresh:
+            for p in (out_path, out_path + "-wal", out_path + "-shm"):
+                if os.path.isfile(p):
+                    os.remove(p)
         fconn = init_files_db(out_path)
         for row in items:
             iid = int(row[0])

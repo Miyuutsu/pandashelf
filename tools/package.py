@@ -27,7 +27,7 @@ from modules.state_db import (
     init_pipeline_db,
     upsert_ledger_record,
 )
-from modules.utils import COLLISION_GID_RE, fmt_bytes, natural_path_key
+from modules.utils import COLLISION_GID_RE, fmt_bytes, get_path_size, natural_path_key
 
 ALL_ARCHIVE_EXTS = ZIP_EXTS | ARCHIVE_EXTS
 
@@ -39,7 +39,7 @@ def build_comicinfo_xml(
     volume: str = "",
     number: str = "",
     count: int = 0,
-    page_count_override: int = 0,
+    page_count_override: int | None = None,
 ) -> bytes:
     """Builds a Kavita / Anansi v2.1 compatible ComicInfo.xml document."""
     root = ET.Element(
@@ -104,7 +104,7 @@ def build_comicinfo_xml(
     if rec.urls:
         add("Web", " ".join(rec.urls))
 
-    pages = page_count_override or rec.page_count
+    pages = rec.page_count if page_count_override is None else page_count_override
     if pages > 0:
         add("PageCount", pages)
 
@@ -128,6 +128,69 @@ def _has_comicinfo(zip_path: str) -> bool:
             if nm.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml":
                 return True
     return False
+
+
+def _count_zip_media(zip_path: str) -> int:
+    count = 0
+    with contextlib.suppress(Exception), zipfile.ZipFile(zip_path, "r") as zf:
+        for zi in zf.infolist():
+            if zi.is_dir() or "__MACOSX" in zi.filename:
+                continue
+            bn = zi.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            if not bn or bn.startswith("."):
+                continue
+            if os.path.splitext(bn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
+                count += 1
+    return count
+
+
+def _count_dir_media(src_dir: str) -> int:
+    count = 0
+    for _, _, files in os.walk(src_dir):
+        for fn in files:
+            if fn.startswith(".") or fn.lower() == "comicinfo.xml":
+                continue
+            if os.path.splitext(fn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
+                count += 1
+    return count
+
+
+def _safe_zip_dt(dt: tuple[int, int, int, int, int, int]) -> tuple[int, int, int, int, int, int]:
+    return dt if dt and dt[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+
+
+def _repack_zip(
+    src_real: str,
+    tmp_cbz: str,
+    xml_bytes: bytes,
+    *,
+    compression: int = zipfile.ZIP_STORED,
+) -> int:
+    """Rebuilds src_real into tmp_cbz using target compression in natural page order."""
+    media_count = 0
+    with zipfile.ZipFile(src_real, "r") as zin:
+        members = [
+            zi
+            for zi in zin.infolist()
+            if not zi.is_dir()
+            and "__MACOSX" not in zi.filename
+            and zi.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() != "comicinfo.xml"
+        ]
+        members.sort(key=lambda zi: natural_path_key(zi.filename))
+        with zipfile.ZipFile(tmp_cbz, "w", compression=compression, allowZip64=True) as zout:
+            for zi in members:
+                clean_zi = zipfile.ZipInfo(
+                    filename=zi.filename, date_time=_safe_zip_dt(zi.date_time)
+                )
+                clean_zi.compress_type = compression
+                clean_zi.external_attr = zi.external_attr
+                clean_zi.comment = zi.comment
+                zout.writestr(clean_zi, zin.read(zi.filename))
+                bn = zi.filename.replace("\\", "/").rsplit("/", 1)[-1]
+                if os.path.splitext(bn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
+                    media_count += 1
+            zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
+    return media_count
 
 
 def _verify_cbz(cbz_path: str, *, check_crc: bool = True) -> tuple[bool, str]:
@@ -224,11 +287,15 @@ def _pack_dir_to_cbz(
 
 
 def _stage_zip_append(src_real: str, tmp_cbz: str, xml_bytes: bytes, *, force: bool) -> None:
-    """Copies src_real to tmp_cbz and appends (or replaces if force) ComicInfo.xml."""
-    if not force or not _has_comicinfo(src_real):
+    """Copies src_real to tmp_cbz and appends (or replaces if force) ComicInfo.xml without duplicating."""
+    has_xml = _has_comicinfo(src_real)
+    if not has_xml:
         shutil.copy2(src_real, tmp_cbz)
         with zipfile.ZipFile(tmp_cbz, "a", allowZip64=True) as zf:
             zf.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        return
+    if not force:
+        shutil.copy2(src_real, tmp_cbz)
         return
 
     # Force-replace existing ComicInfo.xml by streaming raw members into new zip
@@ -239,7 +306,11 @@ def _stage_zip_append(src_real: str, tmp_cbz: str, xml_bytes: bytes, *, force: b
         for zi in zin.infolist():
             if zi.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml":
                 continue
-            zout.writestr(zi, zin.read(zi.filename))
+            clean_zi = zipfile.ZipInfo(filename=zi.filename, date_time=_safe_zip_dt(zi.date_time))
+            clean_zi.compress_type = zi.compress_type
+            clean_zi.external_attr = zi.external_attr
+            clean_zi.comment = zi.comment
+            zout.writestr(clean_zi, zin.read(zi.filename))
         zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
 
 
@@ -260,30 +331,38 @@ def _discover_completed(completed_dir: str, base_dir: str) -> list[dict[str, Any
                             for p in pit:
                                 if p.name.startswith(".") or p.name.endswith((".aria2", ".tmp")):
                                     continue
-                                st = p.stat()
+                                try:
+                                    st = p.stat()
+                                    is_d = p.is_dir()
+                                except OSError:
+                                    continue
                                 rel = os.path.relpath(p.path, base_dir).replace("\\", "/")
                                 items.append(
                                     {
                                         "rel_path": rel,
                                         "abs_path": p.path,
                                         "name": p.name,
-                                        "is_dir": p.is_dir(),
+                                        "is_dir": is_d,
                                         "mtime_ns": st.st_mtime_ns,
-                                        "size_bytes": st.st_size,
+                                        "size_bytes": 0 if is_d else st.st_size,
                                         "collision_gid": egid,
                                     }
                                 )
                 continue
-            st = entry.stat()
+            try:
+                st = entry.stat()
+                is_d = entry.is_dir()
+            except OSError:
+                continue
             rel = os.path.relpath(entry.path, base_dir).replace("\\", "/")
             items.append(
                 {
                     "rel_path": rel,
                     "abs_path": entry.path,
                     "name": entry.name,
-                    "is_dir": entry.is_dir(),
+                    "is_dir": is_d,
                     "mtime_ns": st.st_mtime_ns,
-                    "size_bytes": st.st_size,
+                    "size_bytes": 0 if is_d else st.st_size,
                     "collision_gid": None,
                 }
             )
@@ -361,8 +440,18 @@ def _finalize_atomic_replace(
     and updates individual file symlink if orig_path itself was a symlink.
     Returns the new logical path.
     """
+    same_target = os.path.abspath(real_src) == os.path.abspath(real_dst)
+    if not same_target and os.path.lexists(real_dst):
+        raise FileExistsError(f"Refusing to overwrite existing destination: {real_dst}")
+
+    new_link = ""
+    if os.path.islink(orig_path):
+        new_link = os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
+        if new_link != orig_path and os.path.lexists(new_link):
+            raise FileExistsError(f"Refusing to overwrite existing symlink: {new_link}")
+
     os.replace(tmp_cbz, real_dst)
-    if os.path.abspath(real_src) != os.path.abspath(real_dst):
+    if not same_target:
         if is_orig_dir:
             shutil.rmtree(real_src)
         else:
@@ -370,7 +459,6 @@ def _finalize_atomic_replace(
                 os.remove(real_src)
 
     if os.path.islink(orig_path):
-        new_link = os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
         if new_link != orig_path:
             os.symlink(real_dst, new_link)
             os.remove(orig_path)
@@ -387,6 +475,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
 
     pkg_cfg = config.get("package", {})
     verify_crc = False if args.no_verify_crc else bool(pkg_cfg.get("verify_crc", True))
+    zip_mode = str(pkg_cfg.get("zip_mode", "append")).lower()
     comp_mode = str(pkg_cfg.get("repack_compression", "store")).lower()
     repack_comp = zipfile.ZIP_DEFLATED if comp_mode == "deflate" else zipfile.ZIP_STORED
     allowed_types = (
@@ -439,18 +528,29 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         return
 
     # Resolve metadata in one batch via configured plugins
-    disk_objs = [
-        DiskItem(
-            rel_path=it["rel_path"],
-            abs_path=it["abs_path"],
-            name=it["name"],
-            is_dir=it["is_dir"],
-            mtime_ns=it["mtime_ns"],
-            size_bytes=it["size_bytes"],
-            collision_gid=it["collision_gid"],
+    want_fp = bool(config.get("providers", {}).get("compute_fingerprints", True))
+    disk_objs = []
+    for it, _, _ in worklist:
+        if want_fp:
+            fp, sz = compute_fingerprint(it["abs_path"], it["is_dir"])
+            if sz > 0:
+                it["size_bytes"] = sz
+        else:
+            fp = ""
+            if it["is_dir"]:
+                it["size_bytes"] = get_path_size(it["abs_path"])
+        disk_objs.append(
+            DiskItem(
+                rel_path=it["rel_path"],
+                abs_path=it["abs_path"],
+                name=it["name"],
+                is_dir=it["is_dir"],
+                mtime_ns=it["mtime_ns"],
+                size_bytes=it["size_bytes"],
+                fingerprint=fp,
+                collision_gid=it["collision_gid"],
+            )
         )
-        for it, _, _ in worklist
-    ]
     print("[*] Resolving metadata via configured providers...")
     meta_map = _resolve_metadata_batch(paths, config, disk_objs)
 
@@ -529,19 +629,24 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                             and _has_comicinfo(sub_real)
                         ):
                             continue
-                        xml_b = build_comicinfo_xml(
-                            rec,
-                            fallback_title=stem,
-                            volume=str(v_idx),
-                            number=str(v_idx),
-                            count=vol_count,
-                        )
                         tmp_cbz = f"{sub_dst}.pandashelf.{os.getpid()}.tmp"
                         try:
                             if os.path.splitext(sub_real)[
                                 1
                             ].lower() in ZIP_EXTS or zipfile.is_zipfile(sub_real):
-                                _stage_zip_append(sub_real, tmp_cbz, xml_b, force=args.force)
+                                vol_pages = _count_zip_media(sub_real)
+                                xml_b = build_comicinfo_xml(
+                                    rec,
+                                    fallback_title=stem,
+                                    volume=str(v_idx),
+                                    number=str(v_idx),
+                                    count=vol_count,
+                                    page_count_override=vol_pages,
+                                )
+                                if zip_mode == "repack":
+                                    _repack_zip(sub_real, tmp_cbz, xml_b, compression=repack_comp)
+                                else:
+                                    _stage_zip_append(sub_real, tmp_cbz, xml_b, force=args.force)
                             else:
                                 with tempfile.TemporaryDirectory(
                                     prefix="ps_pkg_", dir=scratch_root
@@ -549,6 +654,15 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                                     ok_ex, err_ex = _extract_archive_to_dir(sub_real, td)
                                     if not ok_ex:
                                         raise RuntimeError(f"extract failed: {err_ex}")
+                                    vol_pages = _count_dir_media(td)
+                                    xml_b = build_comicinfo_xml(
+                                        rec,
+                                        fallback_title=stem,
+                                        volume=str(v_idx),
+                                        number=str(v_idx),
+                                        count=vol_count,
+                                        page_count_override=vol_pages,
+                                    )
                                     _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
                             ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
                             if not ok_v:
@@ -571,24 +685,40 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         (new_fp, int(time.time()), rel),
                     )
                     lconn.commit()
+                    pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                    pconn.commit()
                     stats["dir_multi"] += 1
                     continue
 
                 # Single-archive or flat-folder -> single .cbz
                 real_dst = os.path.join(os.path.dirname(real_src), f"{stem}.cbz")
                 tmp_cbz = f"{real_dst}.pandashelf.{os.getpid()}.tmp"
-                xml_b = build_comicinfo_xml(rec, fallback_title=stem)
 
                 try:
                     if kind == "zip":
-                        _stage_zip_append(real_src, tmp_cbz, xml_b, force=args.force)
+                        pg = _count_zip_media(real_src) or rec.page_count
+                        xml_b = build_comicinfo_xml(
+                            rec, fallback_title=stem, page_count_override=pg
+                        )
+                        if zip_mode == "repack":
+                            _repack_zip(real_src, tmp_cbz, xml_b, compression=repack_comp)
+                        else:
+                            _stage_zip_append(real_src, tmp_cbz, xml_b, force=args.force)
                     elif kind == "archive":
                         with tempfile.TemporaryDirectory(prefix="ps_pkg_", dir=scratch_root) as td:
                             ok_ex, err_ex = _extract_archive_to_dir(real_src, td)
                             if not ok_ex:
                                 raise RuntimeError(f"extract failed: {err_ex}")
+                            pg = _count_dir_media(td) or rec.page_count
+                            xml_b = build_comicinfo_xml(
+                                rec, fallback_title=stem, page_count_override=pg
+                            )
                             _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
                     elif kind == "dir_flat":
+                        pg = _count_dir_media(real_src) or rec.page_count
+                        xml_b = build_comicinfo_xml(
+                            rec, fallback_title=stem, page_count_override=pg
+                        )
                         _pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
 
                     ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
@@ -600,6 +730,8 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                     )
                     new_rel = os.path.relpath(new_logical, paths.base_dir).replace("\\", "/")
                     new_fp, new_sz = compute_fingerprint(new_logical, False)
+                    if new_rel != rel:
+                        lconn.execute("DELETE FROM acquired WHERE final_path = ?;", (new_rel,))
                     lconn.execute(
                         """
                         UPDATE acquired
@@ -610,6 +742,8 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         (new_rel, new_fp, int(time.time()), rel),
                     )
                     lconn.commit()
+                    pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                    pconn.commit()
                     stats[kind] += 1
                     if args.verbose:
                         print(f"    -> {new_rel} ({fmt_bytes(new_sz)})")

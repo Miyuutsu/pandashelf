@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 from typing import Any
 
 from modules.config import AppPaths
@@ -27,6 +28,10 @@ class IndexerThread(QtCore.QThread):
         self.paths = paths
         self.config = config
         self.force_full = force_full
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:
         try:
@@ -55,7 +60,11 @@ class IndexerThread(QtCore.QThread):
                                         ".aria2"
                                     ):
                                         continue
-                                    st = payload.stat()
+                                    try:
+                                        st = payload.stat()
+                                        is_d = payload.is_dir()
+                                    except OSError:
+                                        continue
                                     rel = os.path.relpath(
                                         payload.path, self.paths.base_dir
                                     ).replace("\\", "/")
@@ -64,17 +73,19 @@ class IndexerThread(QtCore.QThread):
                                             rel,
                                             payload.path,
                                             payload.name,
-                                            payload.is_dir(),
+                                            is_d,
                                             st.st_mtime_ns,
                                             egid,
                                         )
                                     )
                     continue
-                st = entry.stat()
+                try:
+                    st = entry.stat()
+                    is_d = entry.is_dir()
+                except OSError:
+                    continue
                 rel = os.path.relpath(entry.path, self.paths.base_dir).replace("\\", "/")
-                disk_entries.append(
-                    (rel, entry.path, entry.name, entry.is_dir(), st.st_mtime_ns, None)
-                )
+                disk_entries.append((rel, entry.path, entry.name, is_d, st.st_mtime_ns, None))
 
         return disk_entries
 
@@ -134,6 +145,9 @@ class IndexerThread(QtCore.QThread):
         # Build DiskItem objects (+ optional lightweight fingerprint)
         disk_items: list[DiskItem] = []
         for idx, (rel, abs_p, name, is_dir, mtime_ns, egid) in enumerate(to_process_raw, 1):
+            if self._cancel.is_set():
+                local_conn.close()
+                return
             if idx % 200 == 0 or idx == len(to_process_raw):
                 self.progress.emit(f"Inspecting files {idx:,}/{len(to_process_raw):,}...")
             if want_fp:
@@ -191,6 +205,9 @@ class IndexerThread(QtCore.QThread):
         unmatched = list(disk_items)
 
         for provider in providers:
+            if self._cancel.is_set():
+                local_conn.close()
+                return
             targets = unmatched if stop_on_first else disk_items
             if not targets:
                 break
@@ -201,6 +218,9 @@ class IndexerThread(QtCore.QThread):
                 provider.prepare(targets)
                 still_unmatched: list[DiskItem] = []
                 for it in targets:
+                    if self._cancel.is_set():
+                        local_conn.close()
+                        return
                     rec = provider.resolve(it)
                     if rec and rec.has_data():
                         if it.rel_path in records:

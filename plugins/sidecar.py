@@ -124,6 +124,27 @@ def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
     if not cat and source not in ("sidecar",):
         cat = source.capitalize()
 
+    raw_rating = data.get("rating")
+    rating = 0.0
+    age_rating = ""
+    if isinstance(raw_rating, (int, float)):
+        rating = float(raw_rating)
+    elif isinstance(raw_rating, str) and raw_rating.strip():
+        try:
+            rating = float(raw_rating.strip())
+        except ValueError:
+            age_rating = {"e": "X18+", "explicit": "X18+", "q": "M", "questionable": "M"}.get(
+                raw_rating.strip().lower(), ""
+            )
+
+    page_count = 0
+    for pk in ("count", "filecount"):
+        pv = data.get(pk)
+        if pv is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                page_count = int(pv)
+                break
+
     rec = MetadataRecord(
         source=source,
         source_id=source_id,
@@ -133,8 +154,9 @@ def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
         summary=str(data.get("description") or data.get("caption") or ""),
         language_iso=str(data.get("lang") or data.get("language") or ""),
         posted=posted,
-        rating=float(data.get("rating") or 0.0),
-        page_count=int(data.get("count") or data.get("filecount") or 0),
+        rating=rating,
+        page_count=page_count,
+        age_rating=age_rating,
         urls=urls,
         tags=tags,
     )
@@ -191,7 +213,7 @@ class Provider(MetadataProvider):
                     ]
                     if not hits:
                         continue
-                    hits.sort(key=lambda s: s.count("/"))
+                    hits.sort(key=lambda s: s.replace("\\", "/").count("/"))
                     raw = zf.read(hits[0]).decode("utf-8", errors="replace")
                     if target == "info.json":
                         data = json.loads(raw)

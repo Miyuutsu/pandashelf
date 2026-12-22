@@ -49,8 +49,8 @@ class _PageRenderTask(QtCore.QRunnable):
         zoom_factor: float,
         vw: int,
         vh: int,
-        compute_spread: Callable[[int], list[int]],
-        compose_pages: Callable[[list[int]], tuple[QtGui.QImage, dict[str, Any]]],
+        compute_spread: Callable[[int, str, bool], list[int]],
+        compose_pages: Callable[[list[int], bool], tuple[QtGui.QImage, dict[str, Any]]],
         signals: _PageRenderSignals,
     ):
         super().__init__()
@@ -72,10 +72,10 @@ class _PageRenderTask(QtCore.QRunnable):
     def run(self) -> None:
         if self.is_stale(self.gen):
             return
-        indices = self.compute_spread(self.start_idx)
+        indices = self.compute_spread(self.start_idx, self.layout_mode, self.solo_cover)
         if not indices or self.is_stale(self.gen):
             return
-        img, primary = self.compose_pages(indices)
+        img, primary = self.compose_pages(indices, self.rtl)
         if self.is_stale(self.gen):
             return
 
@@ -420,17 +420,20 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
             self.vbox.addWidget(frame)
             self._slots.append((frame, lbl, btn_ext))
 
-    def set_zoom_state(self, fit_mode: str, zoom: float) -> None:
+    def set_zoom_state(self, fit_mode: str, zoom: float, *, refresh: bool = True) -> None:
         self._gen += 1
         self._fit_mode = fit_mode
         self._zoom = zoom
         self._loaded_idxs.clear()
         self._pending_idxs.clear()
-        self._refresh_visible()
+        if refresh:
+            self._refresh_visible()
 
     def scroll_to_page(self, idx: int) -> None:
         if not (0 <= idx < len(self._slots)):
             return
+        self._gen += 1
+        self._pending_idxs.clear()
         self._suppress_sync = True
         frame = self._slots[idx][0]
         self.verticalScrollBar().setValue(max(0, frame.y() - 8))
@@ -666,7 +669,9 @@ class ViewerWidget(QtWidgets.QWidget):
         )
         self.current_index = max(0, min(saved_p, total - 1)) if total > 0 else 0
         self._shown_indices: list[int] = []
+        self._last_rendered_index: int = -1
         self._syncing_controls = False
+        self.btn_pop: QtWidgets.QPushButton | None = None
 
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self._build_ui()
@@ -776,11 +781,11 @@ class ViewerWidget(QtWidgets.QWidget):
         bl.addWidget(self.btn_hide)
 
         if self.is_tab:
-            btn_pop = QtWidgets.QPushButton("Pop Out")
-            btn_pop.setToolTip("Move this viewer into a separate window")
-            btn_pop.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-            btn_pop.clicked.connect(lambda: self.pop_out_requested.emit(self))
-            bl.addWidget(btn_pop)
+            self.btn_pop = QtWidgets.QPushButton("Pop Out")
+            self.btn_pop.setToolTip("Move this viewer into a separate window")
+            self.btn_pop.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+            self.btn_pop.clicked.connect(lambda: self.pop_out_requested.emit(self))
+            bl.addWidget(self.btn_pop)
 
         btn_fs = QtWidgets.QPushButton("Fullscreen")
         btn_fs.setToolTip("Toggle Fullscreen (F11 or double-click page)")
@@ -905,8 +910,8 @@ class ViewerWidget(QtWidgets.QWidget):
             self.stack.setCurrentWidget(self.vert_canvas)
             if not self.vert_canvas._slots:
                 self.vert_canvas.setup_pages(self.source.page_count(), self._get_page)
-            self.vert_canvas.set_zoom_state(self.fit_mode, self.zoom_factor)
-            QtCore.QTimer.singleShot(0, lambda: self.vert_canvas.scroll_to_page(self.current_index))
+            self.vert_canvas.set_zoom_state(self.fit_mode, self.zoom_factor, refresh=False)
+            QtCore.QTimer.singleShot(0, self._scroll_vert_to_current)
         else:
             self.stack.setCurrentWidget(self.page_canvas)
             if initial:
@@ -914,14 +919,22 @@ class ViewerWidget(QtWidgets.QWidget):
             else:
                 self.render_current()
 
-    def _compute_spread_indices(self, idx: int) -> list[int]:
+    def _scroll_vert_to_current(self) -> None:
+        if not self._closed and self.layout_mode == "vertical":
+            self.vert_canvas.scroll_to_page(self.current_index)
+
+    def _compute_spread_indices(
+        self, idx: int, layout_mode: str | None = None, solo_cover: bool | None = None
+    ) -> list[int]:
+        mode = self.layout_mode if layout_mode is None else layout_mode
+        cover = self.solo_cover if solo_cover is None else solo_cover
         total = self.source.page_count()
         if total == 0:
             return []
         idx = max(0, min(idx, total - 1))
-        if self.layout_mode != "double":
+        if mode != "double":
             return [idx]
-        if self.solo_cover and idx == 0:
+        if cover and idx == 0:
             return [0]
         p1 = self._get_page(idx)
         if p1["kind"] != "image" or p1["image"].isNull():
@@ -937,13 +950,16 @@ class ViewerWidget(QtWidgets.QWidget):
             return [idx]
         return [idx, idx + 1]
 
-    def _compose_pages(self, indices: list[int]) -> tuple[QtGui.QImage, dict[str, Any]]:
+    def _compose_pages(
+        self, indices: list[int], rtl: bool | None = None
+    ) -> tuple[QtGui.QImage, dict[str, Any]]:
+        use_rtl = self.rtl if rtl is None else rtl
         pages = [self._get_page(i) for i in indices]
         if len(pages) == 1:
             return pages[0]["image"], pages[0]
 
         img_a, img_b = pages[0]["image"], pages[1]["image"]
-        left_img, right_img = (img_b, img_a) if self.rtl else (img_a, img_b)
+        left_img, right_img = (img_b, img_a) if use_rtl else (img_a, img_b)
 
         target_h = max(left_img.height(), right_img.height())
         if left_img.height() != target_h:
@@ -1000,9 +1016,12 @@ class ViewerWidget(QtWidgets.QWidget):
                 tw = max(1, int(round(img.width() * scale)))
                 th = max(1, int(round(img.height() * scale)))
                 self._apply_media_banner(cached["kind"], cached["display"])
+                page_changed = self.current_index != self._last_rendered_index
                 if tw == img.width() and th == img.height():
+                    self._last_rendered_index = self.current_index
                     self.page_canvas.set_pixmap_scaled(QtGui.QPixmap.fromImage(img))
-                    self._reset_scroll_position()
+                    if page_changed:
+                        self._reset_scroll_position()
                     self._update_zoom_label()
                     self._prefetch_around(gen, self.current_index)
                     return
@@ -1013,7 +1032,8 @@ class ViewerWidget(QtWidgets.QWidget):
                     QtCore.Qt.TransformationMode.FastTransformation,
                 )
                 self.page_canvas.set_pixmap_scaled(QtGui.QPixmap.fromImage(fast_img))
-                self._reset_scroll_position()
+                if page_changed:
+                    self._reset_scroll_position()
                 self._update_zoom_label()
 
         # Dispatch off-thread decode + smooth scale
@@ -1073,8 +1093,11 @@ class ViewerWidget(QtWidgets.QWidget):
                 f"{kind_lbl}: {display}\n\n(Preview unavailable — click 'Open Externally' above)"
             )
         else:
+            page_changed = indices[0] != self._last_rendered_index
+            self._last_rendered_index = indices[0]
             self.page_canvas.set_pixmap_scaled(QtGui.QPixmap.fromImage(scaled))
-            self._reset_scroll_position()
+            if page_changed:
+                self._reset_scroll_position()
 
         self._sync_page_controls()
         self._update_zoom_label()
@@ -1351,6 +1374,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
         super().__init__(parent)
         self.viewer = viewer
         self.viewer.is_tab = False
+        if self.viewer.btn_pop is not None:
+            self.viewer.btn_pop.setVisible(False)
         self.setCentralWidget(viewer)
         title = viewer.item.get("title") or viewer.item.get("name")
         self.setWindowTitle(f"{title} — pandashelf")

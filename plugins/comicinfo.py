@@ -1,5 +1,6 @@
 """Kavita / Anansi v2.1 ComicInfo.xml embedded metadata provider."""
 
+import calendar
 import contextlib
 import os
 import xml.etree.ElementTree as ET
@@ -49,7 +50,7 @@ def _read_comicinfo_bytes(item: DiskItem) -> bytes:
             ]
             if cands:
                 # Prefer root-level ComicInfo.xml
-                cands.sort(key=lambda s: s.count("/"))
+                cands.sort(key=lambda s: s.replace("\\", "/").count("/"))
                 return zf.read(cands[0])
         return b""
 
@@ -126,11 +127,10 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
     if "Year" in fields:
         with contextlib.suppress(ValueError):
             yr = int(fields["Year"])
-            mo = int(fields.get("Month", "1"))
-            dy = int(fields.get("Day", "1"))
-            posted = int(
-                datetime(yr, max(1, min(12, mo)), max(1, min(28, dy)), tzinfo=UTC).timestamp()
-            )
+            mo = max(1, min(12, int(fields.get("Month", "1"))))
+            max_day = calendar.monthrange(yr, mo)[1]
+            dy = max(1, min(max_day, int(fields.get("Day", "1"))))
+            posted = int(datetime(yr, mo, dy, tzinfo=UTC).timestamp())
 
     rating = 0.0
     if "CommunityRating" in fields:

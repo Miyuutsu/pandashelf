@@ -132,8 +132,19 @@ def run_check_alive(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 time.sleep(10)
                 continue
 
+            if (
+                not isinstance(data, dict)
+                or data.get("error")
+                or not isinstance(data.get("gmetadata"), list)
+            ):
+                err_msg = data.get("error") if isinstance(data, dict) else "unexpected response"
+                print(f"\n[ERROR] EH API error ({err_msg}) — stopping without marking batch dead.")
+                break
+
             now = int(time.time())
-            meta_map = {int(g["gid"]): g for g in data.get("gmetadata", []) if "gid" in g}
+            meta_map = {
+                int(g["gid"]): g for g in data["gmetadata"] if isinstance(g, dict) and "gid" in g
+            }
 
             for gid, tok in chunk:
                 checked_cnt += 1

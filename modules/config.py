@@ -8,8 +8,6 @@ import tomllib
 from dataclasses import dataclass
 from typing import Any
 
-from modules.qt_compat import QtCore, QtGui
-
 TAG_COLS = (
     "artist",
     "group",
@@ -403,9 +401,11 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
     )
 
 
-def key_event_matches(event: QtGui.QKeyEvent, seq_str: str | None) -> bool:
+def key_event_matches(event: Any, seq_str: str | None) -> bool:
     if not seq_str:
         return False
+    from modules.qt_compat import QtCore, QtGui
+
     seq = QtGui.QKeySequence(seq_str)
     if seq.isEmpty():
         return False
