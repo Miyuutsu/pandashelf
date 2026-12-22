@@ -34,26 +34,28 @@ class _ZipEntryMeta:
 class _FastZipHandle:
     """Caches ZIP central-directory offsets once and serves lock-free os.pread() reads."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, infos: list[zipfile.ZipInfo] | None = None):
         self.path = os.path.abspath(path)
         self._entries: dict[str, _ZipEntryMeta] = {}
         self._fd: int | None = None
         self._fallback_lock = threading.Lock()
         self._fallback_zf: zipfile.ZipFile | None = None
         self._closed = False
-        self._load_index()
+        self._load_index(infos)
 
-    def _load_index(self) -> None:
-        with zipfile.ZipFile(self.path, "r") as zf:
-            for zi in zf.infolist():
-                if zi.is_dir():
-                    continue
-                self._entries[zi.filename] = _ZipEntryMeta(
-                    header_offset=zi.header_offset,
-                    compress_type=zi.compress_type,
-                    compress_size=zi.compress_size,
-                    flag_bits=zi.flag_bits,
-                )
+    def _load_index(self, infos: list[zipfile.ZipInfo] | None = None) -> None:
+        if infos is None:
+            with zipfile.ZipFile(self.path, "r") as zf:
+                infos = zf.infolist()
+        for zi in infos:
+            if zi.is_dir():
+                continue
+            self._entries[zi.filename] = _ZipEntryMeta(
+                header_offset=zi.header_offset,
+                compress_type=zi.compress_type,
+                compress_size=zi.compress_size,
+                flag_bits=zi.flag_bits,
+            )
         self._fd = os.open(self.path, os.O_RDONLY)
 
     def read(self, member: str) -> bytes:
@@ -430,7 +432,8 @@ class GallerySource:
         nested_zips: list[zipfile.ZipInfo] = []
         try:
             with zipfile.ZipFile(self.abs_path, "r") as zf:
-                for zi in zf.infolist():
+                infos = zf.infolist()
+                for zi in infos:
                     if zi.is_dir() or "__MACOSX" in zi.filename:
                         continue
                     bn = clean_archive_basename(zi.filename)
@@ -474,7 +477,7 @@ class GallerySource:
                                             "is_video": ifext in VIDEO_EXTS,
                                         }
                                     )
-            self._fast_zip = _FastZipHandle(self.abs_path)
+            self._fast_zip = _FastZipHandle(self.abs_path, infos=infos)
         except Exception as exc:
             self.error = f"Failed to open ZIP archive:\n{exc}"
             return
@@ -559,8 +562,10 @@ class GallerySource:
                         if self._last_nested_zip:
                             with contextlib.suppress(Exception):
                                 self._last_nested_zip[1].close()
-                        with zipfile.ZipFile(self.abs_path, "r") as outer_zf:
-                            raw_inner = outer_zf.read(okey)
+                        raw_inner = self._fast_zip.read(okey) if self._fast_zip is not None else b""
+                        if not raw_inner:
+                            with zipfile.ZipFile(self.abs_path, "r") as outer_zf:
+                                raw_inner = outer_zf.read(okey)
                         nzf = zipfile.ZipFile(io.BytesIO(raw_inner), "r")
                         self._last_nested_zip = (okey, nzf)
                     return nzf.read(ent["inner_member"])

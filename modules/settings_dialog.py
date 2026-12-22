@@ -125,7 +125,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         prov_note = QtWidgets.QLabel(
             "Plugins live in the configured Plugins Directory (./plugins/). "
-            "Missing backing files (e.g. files.sqlite or master_merged.sqlite) are skipped automatically."
+            "Missing backing files (e.g. files.sqlite or eh_database.sqlite) are skipped automatically."
         )
         prov_note.setWordWrap(True)
         prov_note.setStyleSheet("color: gray; font-size: 11px;")

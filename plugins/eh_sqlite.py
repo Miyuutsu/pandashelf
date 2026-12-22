@@ -1,4 +1,4 @@
-"""Optional E-Hentai master_merged.sqlite metadata provider."""
+"""Optional E-Hentai eh_database.sqlite metadata provider."""
 
 import contextlib
 import csv
