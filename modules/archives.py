@@ -5,10 +5,14 @@ import io
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
 import zipfile
+import zlib
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from modules.config import ARCHIVE_EXTS, IMAGE_EXTS, VIDEO_EXTS, ZIP_EXTS
@@ -16,6 +20,95 @@ from modules.qt_compat import QtCore, QtGui
 from modules.utils import clean_archive_basename, natural_path_key
 
 BSDTAR_GLOB_RE = re.compile(r"([\\\[\]\*\?])")
+_LOCAL_HDR_SIG = b"PK\x03\x04"
+
+
+@dataclass(frozen=True)
+class _ZipEntryMeta:
+    header_offset: int
+    compress_type: int
+    compress_size: int
+    flag_bits: int
+
+
+class _FastZipHandle:
+    """Caches ZIP central-directory offsets once and serves lock-free os.pread() reads."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self._entries: dict[str, _ZipEntryMeta] = {}
+        self._fd: int | None = None
+        self._fallback_lock = threading.Lock()
+        self._fallback_zf: zipfile.ZipFile | None = None
+        self._closed = False
+        self._load_index()
+
+    def _load_index(self) -> None:
+        with zipfile.ZipFile(self.path, "r") as zf:
+            for zi in zf.infolist():
+                if zi.is_dir():
+                    continue
+                self._entries[zi.filename] = _ZipEntryMeta(
+                    header_offset=zi.header_offset,
+                    compress_type=zi.compress_type,
+                    compress_size=zi.compress_size,
+                    flag_bits=zi.flag_bits,
+                )
+        self._fd = os.open(self.path, os.O_RDONLY)
+
+    def read(self, member: str) -> bytes:
+        if self._closed:
+            return b""
+        meta = self._entries.get(member)
+        if meta is None or self._fd is None:
+            return self._read_fallback(member)
+
+        # Skip encrypted entries or non-standard methods via zipfile fallback
+        if (meta.flag_bits & 0x1) or meta.compress_type not in (
+            zipfile.ZIP_STORED,
+            zipfile.ZIP_DEFLATED,
+        ):
+            return self._read_fallback(member)
+
+        try:
+            hdr = os.pread(self._fd, 30, meta.header_offset)
+            if len(hdr) < 30 or hdr[0:4] != _LOCAL_HDR_SIG:
+                return self._read_fallback(member)
+            _, _, _, _, _, _, _, _, fname_len, extra_len = struct.unpack("<4s5H3I2H", hdr)
+            data_offset = meta.header_offset + 30 + fname_len + extra_len
+            raw = os.pread(self._fd, meta.compress_size, data_offset)
+            if len(raw) != meta.compress_size:
+                return self._read_fallback(member)
+            if meta.compress_type == zipfile.ZIP_STORED:
+                return raw
+            return zlib.decompress(raw, -15)
+        except Exception:
+            return self._read_fallback(member)
+
+    def _read_fallback(self, member: str) -> bytes:
+        with self._fallback_lock:
+            if self._closed:
+                return b""
+            if self._fallback_zf is None:
+                self._fallback_zf = zipfile.ZipFile(self.path, "r")
+            try:
+                return self._fallback_zf.read(member)
+            except Exception:
+                return b""
+
+    def close(self) -> None:
+        with self._fallback_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._fallback_zf is not None:
+                with contextlib.suppress(Exception):
+                    self._fallback_zf.close()
+                self._fallback_zf = None
+            if self._fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(self._fd)
+                self._fd = None
 
 
 def _candidate_archive_tools(ext: str) -> list[str]:
@@ -195,7 +288,7 @@ class GallerySource:
     """
     Read-only random-access reader for:
       - Folders (recursing subdirectories and nested archives)
-      - .zip/.cbz (recursing subdirectories and nested .zip/.cbz entries, parallel reads)
+      - .zip/.cbz (cached central directory + lock-free os.pread reads)
       - .rar/.cbr/.7z/.cb7 (multi-tool fallback: unrar / bsdtar / 7z)
       - Single image/video files
     """
@@ -206,24 +299,29 @@ class GallerySource:
         self.error = ""
         self._lock = threading.Lock()
         self._closed = False
-        self._thread_zips: dict[int, zipfile.ZipFile] = {}
-        self._last_sub_zip: tuple[str, zipfile.ZipFile] | None = None
+        self._fast_zip: _FastZipHandle | None = None
+        self._sub_zips: OrderedDict[str, _FastZipHandle] = OrderedDict()
+        self._max_sub_zips = 8
         self._last_nested_zip: tuple[str, zipfile.ZipFile] | None = None
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._extracted_map: dict[int, str] = {}
 
         self._open()
 
-    def _get_thread_zip(self) -> zipfile.ZipFile | None:
-        tid = threading.get_ident()
+    def _get_sub_zip(self, arch: str) -> _FastZipHandle | None:
         with self._lock:
             if self._closed:
                 return None
-            zf = self._thread_zips.get(tid)
-            if zf is None:
-                zf = zipfile.ZipFile(self.abs_path, "r")
-                self._thread_zips[tid] = zf
-            return zf
+            handle = self._sub_zips.get(arch)
+            if handle is not None:
+                self._sub_zips.move_to_end(arch)
+                return handle
+            handle = _FastZipHandle(arch)
+            self._sub_zips[arch] = handle
+            while len(self._sub_zips) > self._max_sub_zips:
+                _, evicted = self._sub_zips.popitem(last=False)
+                evicted.close()
+            return handle
 
     def _open(self) -> None:
         if not os.path.exists(self.abs_path):
@@ -376,6 +474,7 @@ class GallerySource:
                                             "is_video": ifext in VIDEO_EXTS,
                                         }
                                     )
+            self._fast_zip = _FastZipHandle(self.abs_path)
         except Exception as exc:
             self.error = f"Failed to open ZIP archive:\n{exc}"
             return
@@ -431,8 +530,7 @@ class GallerySource:
 
         if src == "zip":
             try:
-                zf = self._get_thread_zip()
-                return zf.read(ent["member"]) if zf is not None else b""
+                return self._fast_zip.read(ent["member"]) if self._fast_zip is not None else b""
             except Exception:
                 return b""
 
@@ -442,25 +540,16 @@ class GallerySource:
             except Exception:
                 return b""
 
+        if src == "sub_zip":
+            try:
+                handle = self._get_sub_zip(ent["archive"])
+                return handle.read(ent["member"]) if handle is not None else b""
+            except Exception:
+                return b""
+
         with self._lock:
             if self._closed:
                 return b""
-
-            if src == "sub_zip":
-                arch = ent["archive"]
-                try:
-                    if self._last_sub_zip and self._last_sub_zip[0] == arch:
-                        zf = self._last_sub_zip[1]
-                    else:
-                        if self._last_sub_zip:
-                            with contextlib.suppress(Exception):
-                                self._last_sub_zip[1].close()
-                        zf = zipfile.ZipFile(arch, "r")
-                        self._last_sub_zip = (arch, zf)
-                    return zf.read(ent["member"])
-                except Exception:
-                    return b""
-
             if src == "nested_zip":
                 okey = ent["outer_member"]
                 try:
@@ -533,15 +622,15 @@ class GallerySource:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
-            for zf in self._thread_zips.values():
-                with contextlib.suppress(Exception):
-                    zf.close()
-            self._thread_zips.clear()
-            if self._last_sub_zip:
-                with contextlib.suppress(Exception):
-                    self._last_sub_zip[1].close()
-                self._last_sub_zip = None
+            if self._fast_zip is not None:
+                self._fast_zip.close()
+                self._fast_zip = None
+            for handle in self._sub_zips.values():
+                handle.close()
+            self._sub_zips.clear()
             if self._last_nested_zip:
                 with contextlib.suppress(Exception):
                     self._last_nested_zip[1].close()

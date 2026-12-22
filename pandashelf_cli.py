@@ -336,11 +336,24 @@ def _add_package_parser(subparsers) -> None:
         default="",
         help="Comma-separated kinds to process: zip,archive,dir_flat,dir_multi (Default: all)",
     )
-    p.add_argument("--limit", type=int, default=0, help="Max items to package this run (Default: 0 = unlimited)")
-    p.add_argument("--force", action="store_true", help="Re-embed ComicInfo.xml even if already packaged")
-    p.add_argument("--no-verify-crc", action="store_true", help="Skip full CRC testzip() verification")
-    p.add_argument("--verbose", action="store_true", help="Print output path and size for each packaged item")
-    p.add_argument("--dry-run", action="store_true", help="Preview items to package without modifying files")
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Max items to package this run (Default: 0 = unlimited)",
+    )
+    p.add_argument(
+        "--force", action="store_true", help="Re-embed ComicInfo.xml even if already packaged"
+    )
+    p.add_argument(
+        "--no-verify-crc", action="store_true", help="Skip full CRC testzip() verification"
+    )
+    p.add_argument(
+        "--verbose", action="store_true", help="Print output path and size for each packaged item"
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="Preview items to package without modifying files"
+    )
 
 
 def _add_export_manifest_parser(subparsers) -> None:
@@ -355,8 +368,15 @@ def _add_export_manifest_parser(subparsers) -> None:
         default="sqlite",
         help="Output manifest format (Default: sqlite)",
     )
-    p.add_argument("-o", "--out", default=None, help="Output file path (Defaults to config files_db / files_jsonl)")
-    p.add_argument("--fresh", action="store_true", help="With sqlite format, recreate output DB from scratch")
+    p.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        help="Output file path (Defaults to config files_db / files_jsonl)",
+    )
+    p.add_argument(
+        "--fresh", action="store_true", help="With sqlite format, recreate output DB from scratch"
+    )
 
 
 def _apply_toml_defaults(subparsers, config_data: dict[str, Any]) -> None:
