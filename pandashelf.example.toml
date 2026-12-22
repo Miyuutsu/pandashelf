@@ -1,18 +1,26 @@
 # Copy this file to pandashelf.toml (or pandashelf.json) and customize for your machine.
-# No external master database is required; missing optional files are skipped automatically.
+# No external reference database is required; missing optional files are skipped automatically.
 
 [paths]
 base_dir = "./data"
 completed_dir = "Completed"
+downloads_dir = "Downloads"
+mismatch_dir = "Downloads_Mismatch"
 local_db = "local_library.sqlite"
 thumb_cache_dir = ".thumb_cache"
+state_dir = "state"
+logs_dir = "logs"
+# Optional staging scratch directory for repacking (leave "" to stage beside real target file)
+scratch_dir = ""
 # Resolves relative to the pandashelf repo directory (or use an absolute path)
 plugins_dir = "plugins"
 # Portable manifest files (optional; place in base_dir or specify absolute paths)
 files_db = "files.sqlite"
 files_jsonl = "files.jsonl"
-# Optional E-Hentai SQLite plugin paths (leave "" if unused)
-master_db = ""
+# Optional E-Hentai reference catalog & torrent pools (leave "" / [] if unused)
+eh_db = "eh_database.sqlite"
+torrent_dirs = ["torrent_files_dl"]
+# Optional legacy migration helpers (used only when seeding ledger.sqlite if present)
 torrent_cache = ""
 downloads_audit_csv = ""
 
@@ -21,6 +29,54 @@ downloads_audit_csv = ""
 enabled = ["files_sqlite", "files_jsonl", "comicinfo", "sidecar", "eh_sqlite"]
 stop_on_first_match = true
 compute_fingerprints = true
+
+[filters]
+# Empty lists = no restriction. Bare tags match any namespace; "ns:tag" matches exact namespace.
+include_categories = []
+required_any_tags = []
+required_all_tags = []
+exclude_any_tags = []
+# Supports either a single AND-combo ["tag_a", "tag_b"] or multiple [["a", "b"], ["c", "d"]]
+exclude_all_tags = []
+exclude_gids = []
+require_any_language = []
+allow_expunged = false
+allow_removed = false
+
+# Example per-category overrides (omitted keys inherit from [filters]; set keys override):
+# [filters.categories."Doujinshi"]
+# require_any_language = ["english"]
+#
+# [filters.categories."Non-H"]
+# required_any_tags = []
+# require_any_language = ["english", "speechless", "text cleaned"]
+
+[queue]
+skip_exact_size_dupes = true
+prefer_full_resolution = true
+
+[download]
+max_concurrent = 25
+bt_stop_timeout = 60
+bt_tracker_timeout = 15
+bt_max_peers = 40
+bt_max_open_files = 256
+max_upload_limit = "50K"
+disk_cache = "128M"
+listen_port = "7000-7199"
+rpc_port = 6811
+extra_trackers = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "http://nyaa.tracker.wf:7777/announce",
+]
+
+[package]
+# Fast append+rename for .zip; ZIP_STORED (level 0) repack for .7z/.rar/folders
+zip_mode = "append"
+repack_compression = "store"
+verify_crc = true
 
 [ui]
 open_mode = "tab"

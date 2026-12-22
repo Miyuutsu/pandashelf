@@ -2,11 +2,15 @@
 pandashelf.toml
 pandashelf.json
 
-# Local data, DBs, and caches
+# Local data, DBs, state, logs, and caches
 data/
+state/
+logs/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+files.jsonl
+files.jsonl.gz
 .thumb_cache/
 
 # Python / tooling
@@ -14,4 +18,5 @@ __pycache__/
 *.py[cod]
 .ruff_cache/
 .venv/
+venv/
 uv.lock

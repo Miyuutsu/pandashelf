@@ -1,0 +1,395 @@
+"""Parameterized merger for external SQLite databases and MySQL .sql dumps into eh_database.sqlite."""
+
+import ast
+import contextlib
+import os
+import shutil
+import sqlite3
+from collections.abc import Iterator
+from typing import Any
+
+from modules.config import AppPaths
+
+
+def _iter_mysql_tuples(
+    first_chunk: str, file_iter: Iterator[str], expected_cols: int
+) -> Iterator[tuple[Any, ...]]:
+    buf = first_chunk
+    pos = 0
+    n = len(buf)
+
+    while True:
+        while True:
+            while pos < n and buf[pos] not in "(;":
+                pos += 1
+            if pos < n:
+                break
+            nxt = next(file_iter, None)
+            if nxt is None:
+                return
+            buf, pos, n = nxt, 0, len(nxt)
+
+        if buf[pos] == ";":
+            return
+
+        pos += 1
+        row: list[Any] = []
+        while True:
+            while True:
+                while pos < n and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < n:
+                    break
+                nxt = next(file_iter, None)
+                if nxt is None:
+                    return
+                buf, pos, n = nxt, 0, len(nxt)
+
+            if buf[pos] == "'":
+                pos += 1
+                chars: list[str] = []
+                while True:
+                    start = pos
+                    while pos < n and buf[pos] not in "'\\":
+                        pos += 1
+                    if pos > start:
+                        chars.append(buf[start:pos])
+                    if pos >= n:
+                        nxt = next(file_iter, None)
+                        if nxt is None:
+                            break
+                        buf, pos, n = nxt, 0, len(nxt)
+                        continue
+                    if buf[pos] == "'":
+                        pos += 1
+                        if pos < n and buf[pos] == "'":
+                            chars.append("'")
+                            pos += 1
+                        else:
+                            break
+                    elif buf[pos] == "\\":
+                        pos += 1
+                        if pos >= n:
+                            nxt = next(file_iter, None)
+                            if nxt is None:
+                                break
+                            buf, pos, n = nxt, 0, len(nxt)
+                        esc = buf[pos]
+                        chars.append({"n": "\n", "r": "\r", "t": "\t", "0": "\0"}.get(esc, esc))
+                        pos += 1
+                row.append("".join(chars))
+            else:
+                start = pos
+                while pos < n and buf[pos] not in ",)":
+                    pos += 1
+                tok = buf[start:pos].strip()
+                if tok in ("NULL", ""):
+                    row.append(None)
+                elif tok.startswith("b'") and tok.endswith("'"):
+                    inner = tok[2:-1]
+                    row.append(int(inner, 2) if inner else 0)
+                else:
+                    try:
+                        row.append(float(tok) if "." in tok else int(tok))
+                    except ValueError:
+                        row.append(tok)
+
+            while True:
+                while pos < n and buf[pos] not in ",)":
+                    pos += 1
+                if pos < n:
+                    break
+                nxt = next(file_iter, None)
+                if nxt is None:
+                    return
+                buf, pos, n = nxt, 0, len(nxt)
+
+            if buf[pos] == ",":
+                pos += 1
+            elif buf[pos] == ")":
+                pos += 1
+                break
+
+        if len(row) == expected_cols:
+            yield tuple(row)
+
+
+def _upsert_sql_for_table(table: str, cols: list[str]) -> str | None:
+    col_list = ", ".join(f"`{c}`" for c in cols)
+    ph = ", ".join("?" for _ in cols)
+    if table == "gallery":
+        updates = [
+            f"`{c}` = CASE WHEN gallery.`{c}` IS NULL OR gallery.`{c}` = '' THEN excluded.`{c}` ELSE gallery.`{c}` END"
+            for c in cols
+            if c != "gid"
+        ]
+        return f"INSERT INTO gallery ({col_list}) VALUES ({ph}) ON CONFLICT(gid) DO UPDATE SET {', '.join(updates)}"
+    if table in ("tag", "gid_tid"):
+        return f"INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({ph})"
+    if table == "thumbnail":
+        return (
+            f"INSERT INTO thumbnail ({col_list}) VALUES ({ph}) ON CONFLICT(id) DO UPDATE SET "
+            "thumb = COALESCE(NULLIF(thumbnail.thumb, ''), excluded.thumb), "
+            "ph0 = COALESCE(thumbnail.ph0, excluded.ph0), ph1 = COALESCE(thumbnail.ph1, excluded.ph1), "
+            "ph2 = COALESCE(thumbnail.ph2, excluded.ph2), ph3 = COALESCE(thumbnail.ph3, excluded.ph3), "
+            "bitcount = COALESCE(thumbnail.bitcount, excluded.bitcount)"
+        )
+    if table == "torrent":
+        return (
+            f"INSERT INTO torrent ({col_list}) VALUES ({ph}) ON CONFLICT(gid, hash) DO UPDATE SET "
+            "id = COALESCE(torrent.id, excluded.id), name = COALESCE(NULLIF(torrent.name, ''), excluded.name), "
+            "added = COALESCE(torrent.added, excluded.added), tsize = COALESCE(torrent.tsize, excluded.tsize), "
+            "fsize = COALESCE(torrent.fsize, excluded.fsize), addedstr = COALESCE(torrent.addedstr, excluded.addedstr), "
+            "fsizestr = COALESCE(torrent.fsizestr, excluded.fsizestr), uploader = COALESCE(torrent.uploader, excluded.uploader), "
+            "expunged = COALESCE(torrent.expunged, excluded.expunged)"
+        )
+    return None
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    cur.executescript("""
+        CREATE TABLE IF NOT EXISTS gallery (
+            gid INTEGER PRIMARY KEY NOT NULL, token TEXT, archiver_key TEXT, title TEXT,
+            title_jpn TEXT, posted INTEGER, uploader TEXT, category TEXT, rating FLOAT,
+            thumb TEXT, thumbnail_id INTEGER, filesize INTEGER, filecount INTEGER,
+            torrentcount INTEGER, torrents TEXT, artist TEXT, `group` TEXT, parody TEXT,
+            `character` TEXT, female TEXT, male TEXT, language TEXT, mixed TEXT, other TEXT,
+            cosplayer TEXT, rest TEXT, root_gid INTEGER, parent_gid INTEGER, parent_key TEXT,
+            first_gid INTEGER, first_key TEXT, current_gid INTEGER, current_key TEXT,
+            expunged INTEGER, disowned INTEGER, removed INTEGER, replaced INTEGER,
+            bytorrent INTEGER, dumped INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS tag (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE IF NOT EXISTS gid_tid (gid INTEGER, tid INTEGER, UNIQUE(gid, tid));
+        CREATE TABLE IF NOT EXISTS torrent (
+            id INTEGER, gid INTEGER, name TEXT, hash TEXT, added INTEGER,
+            tsize INTEGER, fsize INTEGER, addedstr TEXT, fsizestr TEXT,
+            uploader TEXT, expunged INTEGER, UNIQUE(gid, hash)
+        );
+        CREATE TABLE IF NOT EXISTS thumbnail (
+            id INTEGER PRIMARY KEY, thumb TEXT, ph0 INTEGER, ph1 INTEGER,
+            ph2 INTEGER, ph3 INTEGER, bitcount INTEGER
+        );
+    """)
+    existing = {r[1] for r in cur.execute("PRAGMA table_info(gallery);")}
+    for col, ctype in (
+        ("archiver_key", "TEXT"),
+        ("thumbnail_id", "INTEGER"),
+        ("root_gid", "INTEGER"),
+        ("replaced", "INTEGER"),
+        ("bytorrent", "INTEGER"),
+    ):
+        if col not in existing:
+            cur.execute(f"ALTER TABLE gallery ADD COLUMN `{col}` {ctype};")
+    conn.commit()
+
+
+def _merge_sqlite_source(conn: sqlite3.Connection, src_path: str) -> None:
+    if not os.path.isfile(src_path):
+        print(f"[SKIP] SQLite source not found: {src_path}")
+        return
+    print(f"[*] Merging SQLite source: {src_path}")
+    cur = conn.cursor()
+    cur.execute("ATTACH DATABASE ? AS src_db;", (os.path.abspath(src_path),))
+    src_tables = {
+        r[0] for r in cur.execute("SELECT name FROM src_db.sqlite_master WHERE type = 'table';")
+    }
+    dst_gal_cols = {r[1] for r in cur.execute("PRAGMA main.table_info(gallery);")}
+
+    if "gallery" in src_tables:
+        src_gal_cols = [
+            r[1] for r in cur.execute("PRAGMA src_db.table_info(gallery);") if r[1] in dst_gal_cols
+        ]
+        if "gid" in src_gal_cols:
+            col_sql = ", ".join(f"`{c}`" for c in src_gal_cols)
+            updates = [
+                f"`{c}` = CASE WHEN main.gallery.`{c}` IS NULL OR main.gallery.`{c}` = '' THEN excluded.`{c}` ELSE main.gallery.`{c}` END"
+                for c in src_gal_cols
+                if c != "gid"
+            ]
+            cur.execute(
+                f"INSERT INTO main.gallery ({col_sql}) SELECT {col_sql} FROM src_db.gallery "
+                f"WHERE gid IS NOT NULL ON CONFLICT(gid) DO UPDATE SET {', '.join(updates)};"
+            )
+    if "tag" in src_tables:
+        cur.execute("INSERT OR IGNORE INTO main.tag (id, name) SELECT id, name FROM src_db.tag;")
+    if "gid_tid" in src_tables:
+        cur.execute(
+            "INSERT OR IGNORE INTO main.gid_tid (gid, tid) SELECT gid, tid FROM src_db.gid_tid;"
+        )
+    if "torrent" in src_tables:
+        cur.execute("""
+            INSERT INTO main.torrent (id, gid, name, hash, added, tsize, fsize, addedstr, fsizestr, uploader, expunged)
+            SELECT id, gid, name, hash, added, tsize, fsize, addedstr, fsizestr, uploader, expunged
+            FROM src_db.torrent WHERE gid IS NOT NULL
+            ON CONFLICT(gid, hash) DO UPDATE SET
+                id = COALESCE(main.torrent.id, excluded.id),
+                name = COALESCE(NULLIF(main.torrent.name, ''), excluded.name),
+                added = COALESCE(main.torrent.added, excluded.added),
+                tsize = COALESCE(main.torrent.tsize, excluded.tsize),
+                fsize = COALESCE(main.torrent.fsize, excluded.fsize),
+                addedstr = COALESCE(main.torrent.addedstr, excluded.addedstr),
+                fsizestr = COALESCE(main.torrent.fsizestr, excluded.fsizestr),
+                uploader = COALESCE(main.torrent.uploader, excluded.uploader),
+                expunged = COALESCE(main.torrent.expunged, excluded.expunged);
+        """)
+    if "thumbnail" in src_tables:
+        cur.execute("""
+            INSERT INTO main.thumbnail (id, thumb, ph0, ph1, ph2, ph3, bitcount)
+            SELECT id, thumb, ph0, ph1, ph2, ph3, bitcount
+            FROM src_db.thumbnail WHERE id IS NOT NULL
+            ON CONFLICT(id) DO UPDATE SET
+                thumb = COALESCE(NULLIF(main.thumbnail.thumb, ''), excluded.thumb),
+                ph0 = COALESCE(main.thumbnail.ph0, excluded.ph0),
+                ph1 = COALESCE(main.thumbnail.ph1, excluded.ph1),
+                ph2 = COALESCE(main.thumbnail.ph2, excluded.ph2),
+                ph3 = COALESCE(main.thumbnail.ph3, excluded.ph3),
+                bitcount = COALESCE(main.thumbnail.bitcount, excluded.bitcount);
+        """)
+
+    conn.commit()
+    cur.execute("DETACH DATABASE src_db;")
+
+
+def _stream_sql_dump(conn: sqlite3.Connection, sql_path: str) -> None:
+    if not os.path.isfile(sql_path):
+        print(f"[SKIP] SQL dump not found: {sql_path}")
+        return
+    print(f"[*] Streaming SQL dump: {sql_path}")
+    cur = conn.cursor()
+    row_counter = 0
+    with open(sql_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.startswith("INSERT INTO"):
+                continue
+            parts = line.split("`")
+            table = parts[1] if len(parts) > 1 else None
+            val_idx = line.find("VALUES")
+            if not table or val_idx == -1:
+                continue
+            hdr = line[:val_idx]
+            c_start, c_end = hdr.find("("), hdr.find(")")
+            if c_start == -1 or c_end == -1:
+                continue
+            cols = [c.strip(" `") for c in hdr[c_start + 1 : c_end].split(",")]
+            sql = _upsert_sql_for_table(table, cols)
+            if not sql:
+                continue
+            batch: list[tuple[Any, ...]] = []
+            for row in _iter_mysql_tuples(line[val_idx + 6 :], f, len(cols)):
+                batch.append(row)
+                row_counter += 1
+                if len(batch) >= 10000:
+                    cur.executemany(sql, batch)
+                    batch.clear()
+                    print(f"    ({table}) {row_counter:,} rows...", end="\r")
+            if batch:
+                cur.executemany(sql, batch)
+    conn.commit()
+    print(f"    Finished {os.path.basename(sql_path)}: {row_counter:,} rows.          ")
+
+
+def _sync_torrents_and_indexes(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    read_cur = conn.cursor()
+    tor_batch: list[tuple[Any, ...]] = []
+    for gid, raw_tor in read_cur.execute(
+        "SELECT gid, torrents FROM gallery WHERE torrents IS NOT NULL AND torrents != '';"
+    ):
+        with contextlib.suppress(Exception):
+            t_list = ast.literal_eval(raw_tor)
+            if isinstance(t_list, list):
+                for t in t_list:
+                    if isinstance(t, dict) and t.get("hash"):
+                        tor_batch.append(
+                            (
+                                gid,
+                                t.get("name"),
+                                str(t["hash"]).lower(),
+                                int(t["added"]) if str(t.get("added", "")).isdigit() else None,
+                                int(t["tsize"]) if str(t.get("tsize", "")).isdigit() else None,
+                                int(t["fsize"]) if str(t.get("fsize", "")).isdigit() else None,
+                            )
+                        )
+        if len(tor_batch) >= 10000:
+            cur.executemany(
+                """
+                INSERT INTO torrent (gid, name, hash, added, tsize, fsize)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(gid, hash) DO UPDATE SET
+                    name = COALESCE(NULLIF(torrent.name, ''), excluded.name),
+                    added = COALESCE(torrent.added, excluded.added),
+                    tsize = COALESCE(torrent.tsize, excluded.tsize),
+                    fsize = COALESCE(torrent.fsize, excluded.fsize);
+                """,
+                tor_batch,
+            )
+            tor_batch.clear()
+    if tor_batch:
+        cur.executemany(
+            """
+            INSERT INTO torrent (gid, name, hash, added, tsize, fsize)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(gid, hash) DO UPDATE SET
+                name = COALESCE(NULLIF(torrent.name, ''), excluded.name),
+                added = COALESCE(torrent.added, excluded.added),
+                tsize = COALESCE(torrent.tsize, excluded.tsize),
+                fsize = COALESCE(torrent.fsize, excluded.fsize);
+            """,
+            tor_batch,
+        )
+    cur.executescript("""
+        CREATE INDEX IF NOT EXISTS gallery_token ON gallery(token);
+        CREATE INDEX IF NOT EXISTS gallery_posted ON gallery(posted DESC);
+        CREATE INDEX IF NOT EXISTS gallery_dumped ON gallery(dumped);
+        CREATE INDEX IF NOT EXISTS gallery_category ON gallery(category);
+        CREATE INDEX IF NOT EXISTS gallery_thumb_id ON gallery(thumbnail_id);
+        CREATE INDEX IF NOT EXISTS tag_name ON tag(name);
+        CREATE INDEX IF NOT EXISTS gid_tid_tid_gid ON gid_tid(tid, gid);
+        CREATE INDEX IF NOT EXISTS torrent_gid ON torrent(gid);
+        CREATE INDEX IF NOT EXISTS torrent_hash ON torrent(hash);
+    """)
+    conn.commit()
+
+
+def run_db_merge(paths: AppPaths, _config: dict[str, Any], args: Any) -> None:
+    out_db = os.path.abspath(
+        args.out or paths.eh_db or os.path.join(paths.base_dir, "eh_database.sqlite")
+    )
+    os.makedirs(os.path.dirname(out_db), exist_ok=True)
+
+    if args.base_db:
+        src_base = os.path.abspath(args.base_db)
+        if src_base != out_db:
+            print(f"[*] Copying base DB {src_base} -> {out_db}...")
+            shutil.copyfile(src_base, out_db)
+
+    conn = sqlite3.connect(out_db)
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -500000;")
+
+    _ensure_schema(conn)
+
+    for sq in args.sqlite or []:
+        _merge_sqlite_source(conn, sq)
+    for dump in args.sql or []:
+        _stream_sql_dump(conn, dump)
+
+    if args.strip_personal:
+        conn.execute("DROP TABLE IF EXISTS gallery_personal;")
+        conn.commit()
+        print("[*] Dropped gallery_personal table for sanitized sharing.")
+
+    print("[*] Syncing torrent index & rebuilding indexes...")
+    _sync_torrents_and_indexes(conn)
+
+    g_cnt = conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0]
+    t_cnt = conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0]
+    tag_cnt = conn.execute("SELECT COUNT(*) FROM tag;").fetchone()[0]
+    conn.close()
+    print(
+        f"[✓] Merge complete -> {out_db} ({g_cnt:,} galleries, {t_cnt:,} torrents, {tag_cnt:,} tags)"
+    )

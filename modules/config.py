@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from typing import Any
@@ -74,12 +75,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "base_dir": "./data",
         "completed_dir": "Completed",
+        "downloads_dir": "Downloads",
+        "mismatch_dir": "Downloads_Mismatch",
         "local_db": "local_library.sqlite",
         "thumb_cache_dir": ".thumb_cache",
+        "state_dir": "state",
+        "logs_dir": "logs",
+        "scratch_dir": "",
         "plugins_dir": "plugins",
         "files_db": "files.sqlite",
         "files_jsonl": "files.jsonl",
-        "master_db": "",
+        "eh_db": "eh_database.sqlite",
+        "torrent_dirs": ["torrent_files_dl"],
         "torrent_cache": "",
         "downloads_audit_csv": "",
     },
@@ -87,6 +94,44 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": ["files_sqlite", "files_jsonl", "comicinfo", "sidecar", "eh_sqlite"],
         "stop_on_first_match": True,
         "compute_fingerprints": True,
+    },
+    "filters": {
+        "include_categories": [],
+        "required_any_tags": [],
+        "required_all_tags": [],
+        "exclude_any_tags": [],
+        "exclude_all_tags": [],
+        "exclude_gids": [],
+        "require_any_language": [],
+        "allow_expunged": False,
+        "allow_removed": False,
+        "categories": {},
+    },
+    "queue": {
+        "skip_exact_size_dupes": True,
+        "prefer_full_resolution": True,
+    },
+    "download": {
+        "max_concurrent": 25,
+        "bt_stop_timeout": 60,
+        "bt_tracker_timeout": 15,
+        "bt_max_peers": 40,
+        "bt_max_open_files": 256,
+        "max_upload_limit": "50K",
+        "disk_cache": "128M",
+        "listen_port": "7000-7199",
+        "rpc_port": 6811,
+        "extra_trackers": [
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://exodus.desync.com:6969/announce",
+            "http://nyaa.tracker.wf:7777/announce",
+        ],
+    },
+    "package": {
+        "zip_mode": "append",
+        "repack_compression": "store",
+        "verify_crc": True,
     },
     "ui": {
         "open_mode": "tab",
@@ -119,20 +164,51 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 CONFIG_FILENAMES = ("pandashelf.toml", "pandashelf.json", "ehviewer.toml", "ehviewer.json")
+_KNOWN_SECTIONS = (
+    "paths",
+    "providers",
+    "filters",
+    "queue",
+    "download",
+    "package",
+    "ui",
+    "viewer",
+    "keys",
+)
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 @dataclass(frozen=True)
 class AppPaths:
     base_dir: str
     completed_dir: str
+    downloads_dir: str
+    mismatch_dir: str
     local_db: str
     thumb_cache_dir: str
+    state_dir: str
+    logs_dir: str
+    scratch_dir: str
     plugins_dir: str
     files_db: str
     files_jsonl: str
-    master_db: str
+    eh_db: str
+    torrent_dirs: tuple[str, ...]
     torrent_cache: str
     downloads_audit_csv: str
+
+    @property
+    def ledger_db(self) -> str:
+        return os.path.join(self.state_dir, "ledger.sqlite")
+
+    @property
+    def pipeline_db(self) -> str:
+        return os.path.join(self.state_dir, "pipeline.sqlite")
+
+    @property
+    def master_db(self) -> str:
+        """Backward-compatible alias for eh_db."""
+        return self.eh_db
 
 
 def _project_root() -> str:
@@ -159,13 +235,35 @@ def find_config_path(explicit_path: str | None = None) -> str:
 
 def _merge_config(raw: dict[str, Any]) -> dict[str, Any]:
     cfg: dict[str, Any] = json.loads(json.dumps(DEFAULT_CONFIG))
-    for section in ("paths", "providers", "ui", "viewer", "keys"):
-        sub = raw.get(section)
-        if isinstance(sub, dict):
-            for k, v in sub.items():
-                if k in cfg[section]:
-                    cfg[section][k] = v
 
+    for section in _KNOWN_SECTIONS:
+        sub = raw.get(section)
+        if not isinstance(sub, dict):
+            continue
+        for k, v in sub.items():
+            if section == "paths" and k == "master_db":
+                # Migrate legacy master_db key if eh_db wasn't explicitly set
+                if "eh_db" not in sub and v:
+                    cfg["paths"]["eh_db"] = v
+                continue
+            if section == "filters" and k == "exclude_tags":
+                if "exclude_any_tags" not in sub:
+                    cfg["filters"]["exclude_any_tags"] = v
+                continue
+            if section == "filters" and k == "categories" and isinstance(v, dict):
+                cfg["filters"]["categories"] = {
+                    str(cat): dict(rules) for cat, rules in v.items() if isinstance(rules, dict)
+                }
+                continue
+            if k in cfg[section]:
+                cfg[section][k] = v
+
+    # Preserve extra custom CLI sections (e.g. [defaults], [ledger], [status])
+    for k, v in raw.items():
+        if k not in cfg and isinstance(v, dict):
+            cfg[k] = json.loads(json.dumps(v))
+
+    # Tolerate flat top-level keys (e.g. hand-written flat JSON)
     for section in ("paths", "providers", "ui", "viewer"):
         for k in cfg[section]:
             if k in raw and not isinstance(raw[k], dict):
@@ -193,6 +291,12 @@ def load_config(config_path: str) -> dict[str, Any]:
     return json.loads(json.dumps(DEFAULT_CONFIG))
 
 
+def _format_toml_key(key: str) -> str:
+    if _TOML_BARE_KEY_RE.match(key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
 def _format_toml_value(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
@@ -204,16 +308,29 @@ def _format_toml_value(val: Any) -> str:
     return json.dumps(str(val), ensure_ascii=False)
 
 
+def _emit_toml_table(header_parts: list[str], data: dict[str, Any], lines: list[str]) -> None:
+    scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
+    subtables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
+
+    if scalars or not subtables:
+        header = ".".join(_format_toml_key(p) for p in header_parts)
+        lines.append(f"[{header}]")
+        for k, v in scalars:
+            lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
+        lines.append("")
+
+    for k, sub in subtables:
+        if sub:
+            _emit_toml_table([*header_parts, k], sub, lines)
+
+
 def _dump_toml(cfg: dict[str, Any]) -> str:
     lines: list[str] = []
-    for section in ("paths", "providers", "ui", "viewer", "keys"):
+    ordered = list(_KNOWN_SECTIONS) + [k for k in cfg if k not in _KNOWN_SECTIONS]
+    for section in ordered:
         sub = cfg.get(section)
-        if not isinstance(sub, dict):
-            continue
-        lines.append(f"[{section}]")
-        for k, v in sub.items():
-            lines.append(f"{k} = {_format_toml_value(v)}")
-        lines.append("")
+        if isinstance(sub, dict):
+            _emit_toml_table([section], sub, lines)
     return "\n".join(lines)
 
 
@@ -248,15 +365,30 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
             return os.path.abspath(expanded)
         return os.path.abspath(os.path.join(anchor, expanded))
 
+    raw_tor_dirs = p.get("torrent_dirs", [])
+    if isinstance(raw_tor_dirs, str):
+        raw_tor_dirs = [raw_tor_dirs]
+    tor_dirs = tuple(res(d, optional=True) for d in raw_tor_dirs if str(d).strip())
+
+    eh_db_raw = p.get("eh_db")
+    if eh_db_raw is None:
+        eh_db_raw = p.get("master_db", "")
+
     return AppPaths(
         base_dir=base_dir,
         completed_dir=res(p.get("completed_dir", "Completed")),
+        downloads_dir=res(p.get("downloads_dir", "Downloads")),
+        mismatch_dir=res(p.get("mismatch_dir", "Downloads_Mismatch")),
         local_db=res(p.get("local_db", "local_library.sqlite")),
         thumb_cache_dir=res(p.get("thumb_cache_dir", ".thumb_cache")),
+        state_dir=res(p.get("state_dir", "state")),
+        logs_dir=res(p.get("logs_dir", "logs")),
+        scratch_dir=res(p.get("scratch_dir", ""), optional=True),
         plugins_dir=res(p.get("plugins_dir", "plugins"), anchor=repo_root),
         files_db=res(p.get("files_db", "files.sqlite"), optional=True),
         files_jsonl=res(p.get("files_jsonl", "files.jsonl"), optional=True),
-        master_db=res(p.get("master_db", ""), optional=True),
+        eh_db=res(eh_db_raw, optional=True),
+        torrent_dirs=tor_dirs,
         torrent_cache=res(p.get("torrent_cache", ""), optional=True),
         downloads_audit_csv=res(p.get("downloads_audit_csv", ""), optional=True),
     )

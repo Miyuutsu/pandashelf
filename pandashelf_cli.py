@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Master CLI entry point for pandashelf pipeline, ledger, and maintenance tools."""
+
+import argparse
+import os
+import re
+import sys
+from typing import Any
+
+from modules.config import find_config_path, load_config, resolve_paths
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+BLUE = "\033[1;34m"
+MAGENTA = "\033[35m"
+CYAN = "\033[1;36m"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(text: str, color: str) -> str:
+    return f"{color}{text}{RESET}" if USE_COLOR else text
+
+
+class ColorHelpFormatter(argparse.RawTextHelpFormatter):
+    """Wide-aligned help formatter with post-layout ANSI syntax highlighting."""
+
+    def __init__(self, prog: str) -> None:
+        super().__init__(prog, max_help_position=48, width=120)
+
+    def format_help(self) -> str:
+        raw = super().format_help()
+        if not USE_COLOR:
+            return raw
+
+        raw = raw.replace(
+            "=== pandashelf CLI Toolsuite ===",
+            _c("=== pandashelf CLI Toolsuite ===", CYAN),
+        )
+        raw = re.sub(
+            r"^(usage:|options:|Available Commands:)",
+            lambda m: _c(m.group(1), YELLOW),
+            raw,
+            flags=re.MULTILINE,
+        )
+        raw = re.sub(
+            r"^(\s{4})([a-z0-9-]+)(\s{2,})",
+            lambda m: f"{m.group(1)}{_c(m.group(2), GREEN)}{m.group(3)}",
+            raw,
+            flags=re.MULTILINE,
+        )
+
+        def _color_flag_line(match: re.Match[str]) -> str:
+            indent, flags_part, gap = match.groups()
+            colored = re.sub(
+                r"(?:^|(?<=[\s,]))(--?[a-zA-Z0-9_-]+)",
+                lambda fm: _c(fm.group(1), CYAN),
+                flags_part,
+            )
+            colored = re.sub(
+                r"(\{[a-z0-9_,-]+\}|\b[A-Z][A-Z0-9_]*\b)",
+                lambda mm: _c(mm.group(1), MAGENTA),
+                colored,
+            )
+            return f"{indent}{colored}{gap}"
+
+        raw = re.sub(
+            r"^(\s{2})(-[^\n]+?)(\s{2,}|\n)",
+            _color_flag_line,
+            raw,
+            flags=re.MULTILINE,
+        )
+        return re.sub(
+            r"(\(Defaults?[^)]+\))",
+            lambda m: _c(m.group(1), YELLOW),
+            raw,
+        )
+
+
+def _add_status_parser(subparsers) -> None:
+    subparsers.add_parser(
+        "status",
+        help="Print a read-only health dashboard for databases, ledger, and pipeline queues",
+        formatter_class=ColorHelpFormatter,
+    )
+
+
+def _add_ledger_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "ledger",
+        help="Manage the immutable acquisition ledger (seed, verify, stats)",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "action",
+        choices=["seed", "verify", "stats"],
+        help="Action to perform on state/ledger.sqlite",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="With seed, re-inspect items already recorded in ledger.sqlite",
+    )
+    p.add_argument(
+        "--no-fingerprint",
+        action="store_true",
+        help="With seed, skip computing new fingerprints (still reuses cached fingerprints from local_library.sqlite)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With seed, report what would be recorded without writing ledger.sqlite",
+    )
+
+
+def _add_pregen_thumbs_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "pregen-thumbs",
+        help="Headlessly pre-generate missing cover thumbnails into .thumb_cache/",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument("--force", action="store_true", help="Regenerate existing cached thumbnails too")
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, max(2, os.cpu_count() or 4)),
+        help="Worker processes for thumbnail generation (Default: min(8, cpu_count))",
+    )
+
+
+def _add_torrents_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "torrents",
+        help="Index local .torrent pools, deduplicate identical hashes, or fetch missing .torrents",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument("action", choices=["index", "dedup", "fetch"], help="Action to perform")
+    p.add_argument("--workers", type=int, default=4, help="Parallel parser workers (Default: 4)")
+    p.add_argument(
+        "--execute",
+        action="store_true",
+        help="With dedup, actually delete duplicate files (Default: dry-run)",
+    )
+    p.add_argument(
+        "--remove-invalid",
+        action="store_true",
+        help="With dedup --execute, also remove corrupt/unparseable .torrent files",
+    )
+    p.add_argument(
+        "--method",
+        choices=["http", "magnet"],
+        default="http",
+        help="With fetch, download via HTTP tracker URL or aria2c magnet metadata (Default: http)",
+    )
+    p.add_argument(
+        "--tracker", default="ehtracker.org", help="Tracker domain (Default: ehtracker.org)"
+    )
+    p.add_argument(
+        "--dest",
+        default=None,
+        help="Destination dir for fetch (Defaults to first torrent_dirs entry)",
+    )
+    p.add_argument(
+        "--all-torrents",
+        action="store_true",
+        help="With fetch, ignore [filters] and fetch all missing",
+    )
+    p.add_argument(
+        "--limit", type=int, default=0, help="Max torrents to fetch (Default: 0 = unlimited)"
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=0.5,
+        help="Delay in seconds between HTTP fetches (Default: 0.5)",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="With fetch, print count without downloading"
+    )
+
+
+def _add_queue_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "queue",
+        help="Build ledger-aware download queue (including inline collisions) in state/pipeline.sqlite",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--workers", type=int, default=4, help="Parallel .torrent parser workers (Default: 4)"
+    )
+    p.add_argument(
+        "--no-reindex", action="store_true", help="Skip scanning torrent_dirs before building queue"
+    )
+    p.add_argument(
+        "--resume-all",
+        action="store_true",
+        help="Keep all active .aria2 partials in queue even if filtered out by [filters]",
+    )
+    p.add_argument(
+        "--skip-exact-size-dupes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Skip collisions matching exact filename + byte size of an owned/queued item",
+    )
+    p.add_argument(
+        "--reset",
+        action="store_true",
+        help="Clear previously stalled/downloading rows before writing fresh queue",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="Print queue summary without writing pipeline.sqlite"
+    )
+
+
+def _add_download_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "download",
+        help="Run managed local aria2c JSON-RPC downloader with live verification and promotion",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument("--max-concurrent", type=int, default=0, help="Override download.max_concurrent")
+    p.add_argument("--rpc-port", type=int, default=0, help="Override download.rpc_port")
+    p.add_argument(
+        "--limit", type=int, default=0, help="Stop after queuing N items (Default: 0 = unlimited)"
+    )
+    p.add_argument(
+        "--retry-stalled", action="store_true", help="Also retry previously stalled queue items"
+    )
+
+
+def _add_promote_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "promote",
+        help="Verify finished downloads in Downloads/, move to Completed/ or Downloads_Mismatch/, and log to ledger",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--no-fingerprint", action="store_true", help="Skip computing fingerprints during promote"
+    )
+    p.add_argument("--verbose", action="store_true", help="Print every promoted item")
+    p.add_argument("--dry-run", action="store_true", help="Preview promotions without moving files")
+
+
+def _add_cleanup_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "cleanup",
+        help="Purge stale .aria2 partial downloads across Downloads/ and _collisions/ (dry-run by default)",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--stalled-only",
+        action="store_true",
+        help="Only purge partials marked stalled in pipeline.sqlite",
+    )
+    p.add_argument(
+        "--retire",
+        action="store_true",
+        help="Mark purged queue rows as 'skipped' instead of resetting to 'pending'",
+    )
+    p.add_argument(
+        "--execute", action="store_true", help="Actually delete partials (Default: dry-run)"
+    )
+
+
+def _add_check_alive_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "check-alive",
+        help="Resumably check no-torrent galleries via EH batch API and insert newly found torrents",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--all-galleries",
+        action="store_true",
+        help="Check all no-torrent galleries regardless of [filters]",
+    )
+    p.add_argument("--recheck", action="store_true", help="Ignore prior checkpoints in api_checks")
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Max galleries to check this run (Default: 0 = unlimited)",
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=1.5,
+        help="Seconds between 25-gallery API batches (Default: 1.5)",
+    )
+    p.add_argument(
+        "--export-alive",
+        action="store_true",
+        help="Export alive_no_torrent URLs to logs/alive_to_scrape.txt",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="Count unchecked galleries without calling API"
+    )
+
+
+def _add_db_merge_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "db-merge",
+        help="Merge external SQLite databases and/or MySQL .sql dumps into eh_database.sqlite",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument("--out", default=None, help="Output SQLite path (Defaults to paths.eh_db)")
+    p.add_argument(
+        "--base-db", default=None, help="Optional base SQLite file to copy before merging"
+    )
+    p.add_argument(
+        "--sqlite", action="append", default=[], help="SQLite source file to merge (repeatable)"
+    )
+    p.add_argument(
+        "--sql",
+        action="append",
+        default=[],
+        help="MySQL .sql dump file to stream-merge (repeatable)",
+    )
+    p.add_argument(
+        "--strip-personal",
+        action="store_true",
+        help="Drop gallery_personal table so the output DB is sanitized for sharing",
+    )
+
+
+def _apply_toml_defaults(subparsers, config_data: dict[str, Any]) -> None:
+    global_defaults = config_data.get("defaults", {})
+    if not isinstance(global_defaults, dict):
+        global_defaults = {}
+    for cmd_name, subparser in subparsers.choices.items():
+        merged: dict[str, Any] = {}
+        for section in (
+            global_defaults,
+            config_data.get(cmd_name, {}),
+            config_data.get(cmd_name.replace("-", "_"), {}),
+        ):
+            if isinstance(section, dict):
+                for k, v in section.items():
+                    if not isinstance(v, dict):
+                        merged[k.strip().replace("-", "_")] = v
+        if not merged:
+            continue
+        for action in subparser._actions:
+            if action.dest == "help" or action.dest not in merged:
+                continue
+            val = merged[action.dest]
+            action.default = val
+            if action.required and val not in (None, ""):
+                action.required = False
+
+
+def _generate_completion_script(shell: str, subparsers) -> str:
+    commands = sorted(subparsers.choices.keys())
+    cmd_str = " ".join(commands)
+    branches = []
+    for cmd_name, subparser in subparsers.choices.items():
+        flags = sorted({opt for act in subparser._actions for opt in act.option_strings})
+        branches.append(f'\t\t{cmd_name}) opts="{" ".join(flags)}" ;;')
+    cases = "\n".join(branches)
+
+    if shell == "zsh":
+        return (
+            "#compdef pandashelf_cli.py ./pandashelf_cli.py\n"
+            "_pandashelf_cli() {\n"
+            '\tlocal cur="${words[CURRENT]}"\n'
+            "\tif (( CURRENT == 2 )); then\n"
+            f"\t\tcompadd -- {cmd_str} --help --help-all --config --base --log-dir --completion\n"
+            "\t\treturn\n"
+            "\tfi\n"
+            '\tlocal opts=""\n'
+            '\tcase "${words[2]}" in\n'
+            f"{cases}\n"
+            "\tesac\n"
+            '\tif [[ "$cur" == -* ]]; then compadd -- ${(z)opts}; else _files; fi\n'
+            "}\n"
+            "compdef _pandashelf_cli pandashelf_cli.py ./pandashelf_cli.py\n"
+        )
+    return (
+        "_pandashelf_cli_complete() {\n"
+        "\tlocal cur cmd opts\n"
+        '\tcur="${COMP_WORDS[COMP_CWORD]}"\n'
+        '\tcmd="${COMP_WORDS[1]}"\n'
+        "\tif [[ ${COMP_CWORD} -eq 1 ]]; then\n"
+        f'\t\tCOMPREPLY=( $(compgen -W "{cmd_str} --help --help-all --config --base --log-dir --completion" -- "${{cur}}") )\n'
+        "\t\treturn 0\n"
+        "\tfi\n"
+        '\tcase "${cmd}" in\n'
+        f"{cases}\n"
+        "\tesac\n"
+        '\tif [[ "${cur}" == -* ]]; then\n'
+        '\t\tCOMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )\n'
+        "\telse\n"
+        '\t\tCOMPREPLY=( $(compgen -f -- "${cur}") )\n'
+        "\tfi\n"
+        "}\n"
+        "complete -o default -F _pandashelf_cli_complete pandashelf_cli.py ./pandashelf_cli.py\n"
+    )
+
+
+def _extract_explicit_config(argv: list[str]) -> str | None:
+    for idx, tok in enumerate(argv):
+        if tok in ("-c", "--config") and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if tok.startswith("--config="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def setup_parser():
+    parser = argparse.ArgumentParser(
+        description="=== pandashelf CLI Toolsuite ===\nAcquisition, ledger, packaging, and maintenance tools.",
+        formatter_class=ColorHelpFormatter,
+    )
+    parser.add_argument(
+        "--help-all", action="store_true", help="Show full help for all commands and exit"
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        default=None,
+        help="Path to TOML or JSON config file (Defaults to auto-discovered pandashelf.toml)",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Override paths.base_dir from config for this session",
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=None,
+        help="Override paths.logs_dir for report/log outputs",
+    )
+    parser.add_argument(
+        "--completion",
+        choices=["bash", "zsh"],
+        help="Print shell tab-completion script for bash or zsh and exit",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", title="Available Commands", metavar="")
+    _add_status_parser(subparsers)
+    _add_ledger_parser(subparsers)
+    _add_torrents_parser(subparsers)
+    _add_queue_parser(subparsers)
+    _add_download_parser(subparsers)
+    _add_promote_parser(subparsers)
+    _add_cleanup_parser(subparsers)
+    _add_check_alive_parser(subparsers)
+    _add_db_merge_parser(subparsers)
+    _add_pregen_thumbs_parser(subparsers)
+
+    cfg_path = find_config_path(_extract_explicit_config(sys.argv[1:]))
+    config_data = load_config(cfg_path)
+    _apply_toml_defaults(subparsers, config_data)
+
+    return parser, subparsers, cfg_path, config_data
+
+
+def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
+    if args.log_dir:
+        config.setdefault("paths", {})["logs_dir"] = args.log_dir
+    paths = resolve_paths(config, base_override=args.base)
+
+    if args.command == "status":
+        from tools.status import run_status
+
+        run_status(paths, config, args)
+    elif args.command == "ledger":
+        from tools.ledger import run_ledger
+
+        run_ledger(paths, config, args)
+    elif args.command == "torrents":
+        from tools.torrents import run_torrents
+
+        run_torrents(paths, config, args)
+    elif args.command == "queue":
+        from tools.queue import run_queue
+
+        run_queue(paths, config, args)
+    elif args.command == "download":
+        from tools.download import run_download
+
+        run_download(paths, config, args)
+    elif args.command == "promote":
+        from tools.promote import run_promote
+
+        run_promote(paths, config, args)
+    elif args.command == "cleanup":
+        from tools.cleanup import run_cleanup
+
+        run_cleanup(paths, config, args)
+    elif args.command == "check-alive":
+        from tools.check_alive import run_check_alive
+
+        run_check_alive(paths, config, args)
+    elif args.command == "db-merge":
+        from tools.db_merge import run_db_merge
+
+        run_db_merge(paths, config, args)
+    elif args.command == "pregen-thumbs":
+        from modules.thumbnails import run_cli_pregen
+
+        run_cli_pregen(paths, workers=args.workers, force=args.force)
+
+
+def main() -> None:
+    parser, subparsers, _cfg_path, config_data = setup_parser()
+
+    if "--help-all" in sys.argv:
+        parser.print_help()
+        print(f"\n{_c('=' * 80, DIM)}")
+        for name, sub in subparsers.choices.items():
+            print(f"\n{_c(f'● Command: {name}', f'{BOLD}{BLUE}')}\n{_c('─' * 40, DIM)}")
+            sub.print_help()
+        sys.exit(0)
+
+    args = parser.parse_args()
+
+    if args.completion:
+        print(_generate_completion_script(args.completion, subparsers))
+        sys.exit(0)
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    _dispatch(args, config_data)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,310 @@
+"""Verifies finished downloads, moves them safely to Completed/ (or Downloads_Mismatch/), and logs to ledger.sqlite."""
+
+import contextlib
+import errno
+import os
+import shutil
+import sqlite3
+import time
+from collections import Counter, defaultdict
+from typing import Any
+
+from modules.config import AppPaths
+from modules.database import open_master_ro
+from modules.providers import compute_fingerprint
+from modules.state_db import init_ledger_db, init_pipeline_db, upsert_ledger_record
+from modules.utils import COLLISION_GID_RE, fmt_bytes
+
+
+def get_payload_stats(path: str) -> tuple[int, int]:
+    """Returns (total_bytes, file_count) for a file or directory payload."""
+    if os.path.isfile(path):
+        try:
+            return os.path.getsize(path), 1
+        except OSError:
+            return 0, 1
+    total_size = 0
+    total_files = 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            total_files += 1
+            with contextlib.suppress(OSError):
+                total_size += os.path.getsize(os.path.join(root, fn))
+    return total_size, total_files
+
+
+def safe_move_payload(src: str, dst: str) -> None:
+    """
+    Moves a file or directory safely across same-FS or cross-FS mounts,
+    resolving target parent symlinks so files land on the real storage volume.
+    """
+    dst_parent = os.path.realpath(os.path.dirname(os.path.abspath(dst)))
+    os.makedirs(dst_parent, exist_ok=True)
+    real_dst = os.path.join(dst_parent, os.path.basename(dst))
+    real_src = os.path.realpath(src)
+
+    if os.path.exists(real_dst):
+        raise FileExistsError(f"Destination already exists: {real_dst}")
+
+    try:
+        os.rename(real_src, real_dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+
+    # Cross-device atomic-style staging on destination filesystem
+    tmp_dst = f"{real_dst}.moving.{os.getpid()}"
+    try:
+        if os.path.isdir(real_src):
+            shutil.copytree(real_src, tmp_dst)
+            os.rename(tmp_dst, real_dst)
+            shutil.rmtree(real_src)
+        else:
+            shutil.copy2(real_src, tmp_dst)
+            os.replace(tmp_dst, real_dst)
+            os.remove(real_src)
+    except Exception:
+        if os.path.isdir(tmp_dst):
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+        elif os.path.exists(tmp_dst):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_dst)
+        raise
+
+
+def promote_single_item(
+    paths: AppPaths,
+    pconn: sqlite3.Connection,
+    lconn: sqlite3.Connection,
+    *,
+    info_hash: str,
+    gid: int | None,
+    lineage_root: int | None,
+    target_name: str,
+    target_subdir: str,
+    expected_bytes: int,
+    expected_files: int,
+    compute_fp: bool = True,
+    dry_run: bool = False,
+) -> tuple[str, str]:
+    """
+    Verifies and promotes a single finished download.
+    Returns (outcome, detail_msg) where outcome is:
+      'completed' | 'mismatch' | 'incomplete_aria2' | 'missing' | 'dest_exists' | 'error'
+    """
+    src_dir = (
+        os.path.join(paths.downloads_dir, target_subdir) if target_subdir else paths.downloads_dir
+    )
+    src_path = os.path.join(src_dir, target_name)
+
+    if os.path.exists(src_path + ".aria2"):
+        return "incomplete_aria2", "live .aria2 control file present"
+    if not os.path.exists(src_path):
+        return "missing", f"payload not found at {src_path}"
+
+    disk_bytes, disk_files = get_payload_stats(src_path)
+    verified = (expected_bytes > 0 and disk_bytes == expected_bytes) and (
+        expected_files <= 0 or disk_files == expected_files
+    )
+
+    dest_root = paths.completed_dir if verified else paths.mismatch_dir
+    dst_dir = os.path.join(dest_root, target_subdir) if target_subdir else dest_root
+    dst_path = os.path.join(dst_dir, target_name)
+
+    if os.path.exists(dst_path):
+        return "dest_exists", f"destination already exists: {dst_path}"
+
+    outcome = "completed" if verified else "mismatch"
+    if dry_run:
+        return outcome, f"{fmt_bytes(disk_bytes)} ({disk_files}f) -> {dst_path}"
+
+    try:
+        safe_move_payload(src_path, dst_path)
+    except Exception as exc:
+        return "error", str(exc)
+
+    # Clean up empty collision source subdir
+    if target_subdir and os.path.isdir(src_dir):
+        with contextlib.suppress(OSError):
+            if not os.listdir(src_dir):
+                os.rmdir(src_dir)
+
+    now = int(time.time())
+    if verified:
+        is_dir = os.path.isdir(dst_path)
+        fp = compute_fingerprint(dst_path, is_dir)[0] if compute_fp else ""
+        rel_final = os.path.relpath(dst_path, paths.base_dir).replace("\\", "/")
+        upsert_ledger_record(
+            lconn,
+            {
+                "source": "ehentai" if gid is not None else "local",
+                "source_id": str(gid) if gid is not None else "",
+                "lineage_root": str(lineage_root)
+                if lineage_root is not None
+                else (str(gid) if gid is not None else ""),
+                "info_hash": info_hash,
+                "orig_filename": target_name,
+                "orig_size": disk_bytes,
+                "orig_file_count": disk_files,
+                "final_path": rel_final,
+                "fingerprint": fp,
+                "packaged": 0,
+                "acquired_at": now,
+            },
+        )
+        lconn.commit()
+        if info_hash:
+            pconn.execute(
+                "UPDATE queue_items SET status = 'completed', last_error = '', updated_at = ? WHERE info_hash = ?;",
+                (now, info_hash),
+            )
+            pconn.commit()
+        return "completed", f"{fmt_bytes(disk_bytes)} -> {rel_final}"
+
+    msg = f"size/file mismatch: disk={disk_bytes}B/{disk_files}f vs expected={expected_bytes}B/{expected_files}f"
+    if info_hash:
+        pconn.execute(
+            "UPDATE queue_items SET status = 'mismatch', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+            (msg, now, info_hash),
+        )
+        pconn.commit()
+    return "mismatch", msg
+
+
+def _scan_finished_in_downloads(downloads_dir: str) -> list[tuple[str, str]]:
+    """Returns (subdir, name) for items in Downloads/ and Downloads/_collisions/gid_*/ with no .aria2 file."""
+    found: list[tuple[str, str]] = []
+    if not os.path.isdir(downloads_dir):
+        return found
+
+    with os.scandir(downloads_dir) as top:
+        entries = list(top)
+    aria2_top = {e.name[:-6] for e in entries if e.name.endswith(".aria2")}
+
+    for e in entries:
+        if e.name.startswith(".") or e.name.endswith(".aria2"):
+            continue
+        if e.name == "_collisions" and e.is_dir():
+            with os.scandir(e.path) as cit:
+                for sub in cit:
+                    if not sub.is_dir():
+                        continue
+                    with os.scandir(sub.path) as pit:
+                        sub_entries = list(pit)
+                    aria2_sub = {p.name[:-6] for p in sub_entries if p.name.endswith(".aria2")}
+                    for p in sub_entries:
+                        if (
+                            p.name.startswith(".")
+                            or p.name.endswith(".aria2")
+                            or p.name in aria2_sub
+                        ):
+                            continue
+                        found.append((f"_collisions/{sub.name}", p.name))
+            continue
+        if e.name not in aria2_top:
+            found.append(("", e.name))
+
+    return sorted(found)
+
+
+def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
+    if not os.path.isdir(paths.downloads_dir):
+        print(f"[ERROR] Downloads directory not found: {paths.downloads_dir}")
+        return
+
+    candidates = _scan_finished_in_downloads(paths.downloads_dir)
+    if not candidates:
+        print("[✓] No completed (non-.aria2) items waiting in Downloads/.")
+        return
+
+    pconn = init_pipeline_db(paths.pipeline_db)
+    lconn = init_ledger_db(paths.ledger_db)
+
+    # Index queue_items and torrent_files for verification metadata
+    queue_by_target: dict[tuple[str, str], tuple[Any, ...]] = {}
+    for row in pconn.execute(
+        "SELECT info_hash, gid, lineage_root, target_name, target_subdir, size_bytes, file_count FROM queue_items;"
+    ):
+        queue_by_target[(row[4] or "", row[3])] = row
+
+    tor_by_name: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+    for ih, nm, sz, fc in pconn.execute(
+        "SELECT info_hash, name, payload_size, file_count FROM torrent_files WHERE valid = 1;"
+    ):
+        if nm and ih:
+            tor_by_name[nm].append((ih.lower(), int(sz or 0), int(fc or 0)))
+
+    # Optional eh_db lookup for unmatched hashes
+    hash_to_gid: dict[str, int] = {}
+    if paths.eh_db and os.path.isfile(paths.eh_db):
+        with contextlib.suppress(sqlite3.Error):
+            mconn = open_master_ro(paths.eh_db)
+            needed = {ih for _, nm in candidates for ih, _, _ in tor_by_name.get(nm, [])}
+            hlist = list(needed)
+            for i in range(0, len(hlist), 900):
+                chunk = hlist[i : i + 900]
+                qm = ",".join("?" for _ in chunk)
+                for g_v, h_v in mconn.execute(
+                    f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
+                ):
+                    hash_to_gid[str(h_v).lower()] = int(g_v)
+            mconn.close()
+
+    compute_fp = (
+        bool(config.get("providers", {}).get("compute_fingerprints", True))
+        and not args.no_fingerprint
+    )
+    counts: Counter[str] = Counter()
+
+    for subdir, name in candidates:
+        qrow = queue_by_target.get((subdir, name))
+        if qrow:
+            ih, gid, lroot, _, _, exp_b, exp_f = qrow
+        else:
+            src_p = (
+                os.path.join(paths.downloads_dir, subdir, name)
+                if subdir
+                else os.path.join(paths.downloads_dir, name)
+            )
+            disk_b, disk_f = get_payload_stats(src_p)
+            cands = tor_by_name.get(name, [])
+            exact = [c for c in cands if c[1] == disk_b and c[2] == disk_f]
+            chosen = exact[0] if exact else (cands[0] if cands else None)
+            if chosen is None:
+                counts["unmatched"] += 1
+                print(f"  [UNMATCHED] {subdir + '/' if subdir else ''}{name} ({fmt_bytes(disk_b)})")
+                continue
+            ih, exp_b, exp_f = chosen
+            gid = hash_to_gid.get(ih)
+            if gid is None and subdir:
+                m_gid = COLLISION_GID_RE.match(os.path.basename(subdir))
+                if m_gid:
+                    gid = int(m_gid.group(1))
+            lroot = gid
+
+        outcome, detail = promote_single_item(
+            paths,
+            pconn,
+            lconn,
+            info_hash=ih or "",
+            gid=gid,
+            lineage_root=lroot,
+            target_name=name,
+            target_subdir=subdir,
+            expected_bytes=int(exp_b or 0),
+            expected_files=int(exp_f or 0),
+            compute_fp=compute_fp,
+            dry_run=args.dry_run,
+        )
+        counts[outcome] += 1
+        if outcome != "completed" or args.verbose:
+            print(f"  [{outcome.upper()}] {name}: {detail}")
+
+    pconn.close()
+    lconn.close()
+
+    mode = "DRY-RUN" if args.dry_run else "COMPLETE"
+    print(f"\n=== PROMOTE {mode} ===")
+    for k, v in counts.most_common():
+        print(f"  {k:<20}: {v:,}")

@@ -40,7 +40,7 @@ class Provider(MetadataProvider):
         self._resolved: dict[str, MetadataRecord] = {}
 
     def is_available(self) -> bool:
-        return bool(self.paths.master_db) and os.path.isfile(self.paths.master_db)
+        return bool(self.paths.eh_db) and os.path.isfile(self.paths.eh_db)
 
     def prepare(self, items: list[DiskItem]) -> None:
         self._resolved.clear()
@@ -60,8 +60,17 @@ class Provider(MetadataProvider):
                             )
 
         cache_by_name: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        if os.path.isfile(self.paths.pipeline_db):
+            with contextlib.suppress(Exception):
+                pconn = open_master_ro(self.paths.pipeline_db)
+                for nm, ih, sz in pconn.execute(
+                    "SELECT name, info_hash, payload_size FROM torrent_files WHERE valid = 1;"
+                ):
+                    if nm and ih:
+                        cache_by_name[nm].append((ih.lower(), int(sz or 0)))
+                pconn.close()
         cache_path = self.paths.torrent_cache
-        if cache_path and os.path.isfile(cache_path):
+        if not cache_by_name and cache_path and os.path.isfile(cache_path):
             with contextlib.suppress(Exception), open(cache_path, encoding="utf-8") as f:
                 raw_cache = json.load(f)
                 for rec in raw_cache.values():
@@ -92,7 +101,7 @@ class Provider(MetadataProvider):
             item_gid[it.rel_path] = gid
             item_hash[it.rel_path] = ih
 
-        mconn = open_master_ro(self.paths.master_db)
+        mconn = open_master_ro(self.paths.eh_db)
         mcur = mconn.cursor()
 
         hash_to_gid: dict[str, int] = {}

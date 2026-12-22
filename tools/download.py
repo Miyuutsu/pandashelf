@@ -1,0 +1,370 @@
+"""Managed local aria2c JSON-RPC download runner with live per-file verification and promotion."""
+
+import base64
+import contextlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+from modules.config import AppPaths
+from modules.state_db import init_ledger_db, init_pipeline_db
+from modules.utils import fmt_bytes
+from tools.promote import promote_single_item
+
+
+def _pick_free_port(preferred: int) -> int:
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return int(s.getsockname()[1])
+            except OSError:
+                continue
+    return preferred
+
+
+class _Aria2RPC:
+    def __init__(self, port: int, secret: str):
+        self.url = f"http://127.0.0.1:{port}/jsonrpc"
+        self.token = f"token:{secret}"
+        self._id = 0
+
+    def call(self, method: str, params: list[Any] | None = None, timeout: float = 15.0) -> Any:
+        self._id += 1
+        full_params = [self.token, *(params or [])]
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "id": str(self._id), "method": method, "params": full_params}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self.url, data=payload, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if "error" in body:
+            raise RuntimeError(body["error"].get("message", str(body["error"])))
+        return body.get("result")
+
+
+def _wait_for_rpc(rpc: _Aria2RPC, proc: subprocess.Popen[bytes], timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        with contextlib.suppress(Exception):
+            rpc.call("aria2.getVersion", timeout=2.0)
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def _stop_aria2(rpc: _Aria2RPC, proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(Exception):
+        rpc.call("aria2.shutdown", timeout=5.0)
+    try:
+        proc.wait(timeout=15)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(Exception):
+        rpc.call("aria2.forceShutdown", timeout=3.0)
+    try:
+        proc.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+
+
+def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
+    aria2 = shutil.which("aria2c")
+    if not aria2:
+        print("[ERROR] aria2c not found on PATH. Install aria2 first.")
+        return
+
+    dl_cfg = config.get("download", {})
+    max_concurrent = int(args.max_concurrent or dl_cfg.get("max_concurrent", 25))
+    rpc_port = _pick_free_port(int(args.rpc_port or dl_cfg.get("rpc_port", 6811)))
+    secret = secrets.token_hex(16)
+    compute_fp = bool(config.get("providers", {}).get("compute_fingerprints", True))
+
+    os.makedirs(paths.downloads_dir, exist_ok=True)
+    os.makedirs(paths.completed_dir, exist_ok=True)
+    os.makedirs(paths.state_dir, exist_ok=True)
+
+    pconn = init_pipeline_db(paths.pipeline_db)
+    lconn = init_ledger_db(paths.ledger_db)
+
+    # Include previously interrupted 'downloading' items first, then 'pending'
+    statuses = ["downloading", "pending"]
+    if args.retry_stalled:
+        statuses.append("stalled")
+    qm = ",".join("?" for _ in statuses)
+
+    query = f"""
+        SELECT info_hash, gid, lineage_root, torrent_path, target_name,
+               target_subdir, size_bytes, file_count, priority
+        FROM queue_items
+        WHERE status IN ({qm})
+        ORDER BY priority DESC, gid DESC
+    """
+    pending_rows = pconn.execute(query, statuses).fetchall()
+    if args.limit > 0:
+        pending_rows = pending_rows[: args.limit]
+
+    if not pending_rows:
+        print("[✓] No queued torrents to download. Run `pandashelf_cli.py queue` first.")
+        pconn.close()
+        lconn.close()
+        return
+
+    total_bytes = sum(int(r[6] or 0) for r in pending_rows)
+    print(
+        f"[*] Starting managed aria2c RPC on 127.0.0.1:{rpc_port} | "
+        f"{len(pending_rows):,} queued torrents ({fmt_bytes(total_bytes)}) | max_concurrent={max_concurrent}"
+    )
+
+    extra_tr = ",".join(dl_cfg.get("extra_trackers", []))
+    dht_path = os.path.join(paths.state_dir, "dht_dl.dat")
+    aria2_log = os.path.join(paths.logs_dir, "aria2_rpc.log")
+    os.makedirs(paths.logs_dir, exist_ok=True)
+
+    cmd = [
+        aria2,
+        "--enable-rpc=true",
+        "--rpc-listen-all=false",
+        f"--rpc-listen-port={rpc_port}",
+        f"--rpc-secret={secret}",
+        f"--dir={paths.downloads_dir}",
+        f"--max-concurrent-downloads={max_concurrent}",
+        "--seed-time=0",
+        f"--bt-stop-timeout={int(dl_cfg.get('bt_stop_timeout', 60))}",
+        f"--bt-tracker-connect-timeout={int(dl_cfg.get('bt_tracker_timeout', 15))}",
+        f"--bt-tracker-timeout={int(dl_cfg.get('bt_tracker_timeout', 15))}",
+        f"--max-overall-upload-limit={dl_cfg.get('max_upload_limit', '50K')}",
+        f"--bt-max-peers={int(dl_cfg.get('bt_max_peers', 40))}",
+        f"--bt-max-open-files={int(dl_cfg.get('bt_max_open_files', 256))}",
+        "--file-allocation=none",
+        f"--disk-cache={dl_cfg.get('disk_cache', '128M')}",
+        "--enable-dht=true",
+        f"--listen-port={dl_cfg.get('listen_port', '7000-7199')}",
+        f"--dht-listen-port={dl_cfg.get('listen_port', '7000-7199')}",
+        "--bt-enable-lpd=false",
+        f"--dht-file-path={dht_path}",
+        "--peer-id-prefix=-TR2940-",
+        "--peer-agent=Transmission/2.94",
+        "--continue=true",
+        "--auto-file-renaming=false",
+        "--allow-overwrite=false",
+        "--bt-hash-check-seed=false",
+        "--bt-remove-unselected-file=true",
+        "--summary-interval=0",
+        "--console-log-level=warn",
+        f"--log={aria2_log}",
+        "--log-level=notice",
+    ]
+    if extra_tr:
+        cmd.append(f"--bt-tracker={extra_tr}")
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rpc = _Aria2RPC(rpc_port, secret)
+
+    stop_requested = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            print(
+                "\n[!] Signal received — shutting down aria2c cleanly and flushing checkpoints..."
+            )
+
+    prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+
+    # Track live RPC jobs: rpc_gid -> queue item dict
+    in_flight: dict[str, dict[str, Any]] = {}
+    waiting_promote: dict[str, tuple[dict[str, Any], int]] = {}  # rpc_gid -> (item, retries)
+    cursor = 0
+    stats = {"completed": 0, "mismatch": 0, "stalled": 0, "skipped": 0}
+    feed_limit = max_concurrent + 5
+
+    try:
+        if not _wait_for_rpc(rpc, proc):
+            print(f"[ERROR] aria2c RPC failed to start. Check {aria2_log}.")
+            return
+
+        while not stop_requested:
+            if proc.poll() is not None:
+                print("\n[WARN] aria2c exited unexpectedly.")
+                break
+
+            # 1. Feed new torrents up to feed_limit
+            while cursor < len(pending_rows) and len(in_flight) < feed_limit and not stop_requested:
+                row = pending_rows[cursor]
+                cursor += 1
+                item = {
+                    "info_hash": row[0],
+                    "gid": row[1],
+                    "lineage_root": row[2],
+                    "torrent_path": row[3],
+                    "target_name": row[4],
+                    "target_subdir": row[5] or "",
+                    "size_bytes": int(row[6] or 0),
+                    "file_count": int(row[7] or 0),
+                }
+                if not os.path.isfile(item["torrent_path"]):
+                    pconn.execute(
+                        "UPDATE queue_items SET status = 'skipped', last_error = 'missing .torrent', updated_at = ? WHERE info_hash = ?;",
+                        (int(time.time()), item["info_hash"]),
+                    )
+                    pconn.commit()
+                    stats["skipped"] += 1
+                    continue
+
+                target_dir = (
+                    os.path.join(paths.downloads_dir, item["target_subdir"])
+                    if item["target_subdir"]
+                    else paths.downloads_dir
+                )
+                os.makedirs(target_dir, exist_ok=True)
+
+                with open(item["torrent_path"], "rb") as tf:
+                    b64_tor = base64.b64encode(tf.read()).decode("ascii")
+
+                try:
+                    rpc_gid = rpc.call("aria2.addTorrent", [b64_tor, [], {"dir": target_dir}])
+                    in_flight[str(rpc_gid)] = item
+                    pconn.execute(
+                        "UPDATE queue_items SET status = 'downloading', attempts = attempts + 1, updated_at = ? WHERE info_hash = ?;",
+                        (int(time.time()), item["info_hash"]),
+                    )
+                    pconn.commit()
+                except Exception as exc:
+                    pconn.execute(
+                        "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+                        (str(exc), int(time.time()), item["info_hash"]),
+                    )
+                    pconn.commit()
+                    stats["stalled"] += 1
+
+            # 2. Poll stopped downloads and promote immediately
+            try:
+                stopped = rpc.call(
+                    "aria2.tellStopped", [0, 500, ["gid", "status", "errorCode", "errorMessage"]]
+                )
+            except Exception:
+                stopped = []
+
+            for st_item in stopped or []:
+                rgid = str(st_item.get("gid") or "")
+                item = in_flight.pop(rgid, None)
+                with contextlib.suppress(Exception):
+                    rpc.call("aria2.removeDownloadResult", [rgid], timeout=5.0)
+                if item is None:
+                    continue
+
+                st_val = st_item.get("status")
+                if st_val == "complete":
+                    waiting_promote[rgid] = (item, 0)
+                else:
+                    err_msg = (
+                        st_item.get("errorMessage")
+                        or f"aria2 status={st_val} code={st_item.get('errorCode')}"
+                    )
+                    pconn.execute(
+                        "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+                        (str(err_msg), int(time.time()), item["info_hash"]),
+                    )
+                    pconn.commit()
+                    stats["stalled"] += 1
+
+            # 3. Run promotion for completed items (retrying briefly if .aria2 unlink lags)
+            for rgid in list(waiting_promote.keys()):
+                item, tries = waiting_promote[rgid]
+                outcome, detail = promote_single_item(
+                    paths,
+                    pconn,
+                    lconn,
+                    info_hash=item["info_hash"],
+                    gid=item["gid"],
+                    lineage_root=item["lineage_root"],
+                    target_name=item["target_name"],
+                    target_subdir=item["target_subdir"],
+                    expected_bytes=item["size_bytes"],
+                    expected_files=item["file_count"],
+                    compute_fp=compute_fp,
+                    dry_run=False,
+                )
+                if outcome == "incomplete_aria2" and tries < 5:
+                    waiting_promote[rgid] = (item, tries + 1)
+                    continue
+                waiting_promote.pop(rgid, None)
+                if outcome == "completed":
+                    stats["completed"] += 1
+                    print(f"\n  [✓] Promoted: {item['target_name'][:72]} ({detail})")
+                elif outcome == "mismatch":
+                    stats["mismatch"] += 1
+                    print(
+                        f"\n  [!] Mismatch -> Downloads_Mismatch/: {item['target_name'][:64]} ({detail})"
+                    )
+                else:
+                    stats["stalled"] += 1
+                    pconn.execute(
+                        "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+                        (f"promote:{outcome}: {detail}", int(time.time()), item["info_hash"]),
+                    )
+                    pconn.commit()
+                    print(f"\n  [WARN] Promote {outcome}: {item['target_name'][:64]} ({detail})")
+
+            # 4. Print live status line
+            try:
+                gstat = rpc.call("aria2.getGlobalStat", timeout=5.0) or {}
+                dl_spd = int(gstat.get("downloadSpeed") or 0)
+                up_spd = int(gstat.get("uploadSpeed") or 0)
+                num_act = int(gstat.get("numActive") or 0)
+                num_wait = int(gstat.get("numWaiting") or 0)
+            except Exception:
+                dl_spd = up_spd = num_act = num_wait = 0
+
+            remaining = (len(pending_rows) - cursor) + len(in_flight)
+            print(
+                f"  Active={num_act:>2} Wait={num_wait:>2} Rem={remaining:,} | "
+                f"Done={stats['completed']:,} Mis={stats['mismatch']:,} Stall={stats['stalled']:,} | "
+                f"DL={fmt_bytes(dl_spd)}/s UL={fmt_bytes(up_spd)}/s   ",
+                end="\r",
+            )
+
+            if cursor >= len(pending_rows) and not in_flight and not waiting_promote:
+                break
+            time.sleep(2.0)
+
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        _stop_aria2(rpc, proc)
+
+        # Reset still-in-flight rows back to 'pending' so next run resumes cleanly
+        if in_flight:
+            now = int(time.time())
+            pconn.executemany(
+                "UPDATE queue_items SET status = 'pending', updated_at = ? WHERE info_hash = ? AND status = 'downloading';",
+                [(now, it["info_hash"]) for it in in_flight.values()],
+            )
+            pconn.commit()
+        pconn.close()
+        lconn.close()
+
+    print(
+        f"\n[✓] Download session ended | promoted={stats['completed']:,} | "
+        f"mismatch={stats['mismatch']:,} | stalled={stats['stalled']:,} | skipped={stats['skipped']:,}"
+    )
