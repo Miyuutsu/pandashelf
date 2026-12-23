@@ -582,9 +582,16 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 priority = excluded.priority,
                 is_collision = excluded.is_collision,
                 status = CASE
+                    WHEN queue_items.status = 'skipped' AND queue_items.last_error = 'missing .torrent'
+                    THEN 'pending'
                     WHEN queue_items.status IN ('completed', 'stalled', 'skipped', 'mismatch', 'downloading')
                     THEN queue_items.status
                     ELSE 'pending'
+                END,
+                last_error = CASE
+                    WHEN queue_items.status = 'skipped' AND queue_items.last_error = 'missing .torrent'
+                    THEN ''
+                    ELSE queue_items.last_error
                 END,
                 updated_at = excluded.updated_at;
             """,
