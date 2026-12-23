@@ -213,6 +213,12 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
         if col not in item_cols:
             conn.execute(f"ALTER TABLE items ADD COLUMN {col} {col_def};")
 
+    lib_cols = {r[1] for r in conn.execute("PRAGMA table_info(libraries);")}
+    if "external_providers_json" not in lib_cols:
+        conn.execute(
+            "ALTER TABLE libraries ADD COLUMN external_providers_json TEXT NOT NULL DEFAULT '[]';"
+        )
+
     flag_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_flags);")}
     if "last_page" not in flag_cols:
         conn.execute("ALTER TABLE user_flags ADD COLUMN last_page INTEGER NOT NULL DEFAULT 0;")
@@ -278,16 +284,20 @@ def sync_libraries_table(conn: sqlite3.Connection, libraries: Iterable[Any]) -> 
     """Upserts configured LibraryConfig objects into the libraries table and returns {slug: id}."""
     mapping: dict[str, int] = {}
     for lib in libraries:
+        ext_json = json.dumps(list(getattr(lib, "external_providers", ())), ensure_ascii=False)
         conn.execute(
             """
-            INSERT INTO libraries (slug, name, root_dir, lib_type, series_mode, enabled)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO libraries (
+                slug, name, root_dir, lib_type, series_mode, enabled, external_providers_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(slug) DO UPDATE SET
                 name = excluded.name,
                 root_dir = excluded.root_dir,
                 lib_type = excluded.lib_type,
                 series_mode = excluded.series_mode,
-                enabled = excluded.enabled;
+                enabled = excluded.enabled,
+                external_providers_json = excluded.external_providers_json;
             """,
             (
                 lib.slug,
@@ -296,6 +306,7 @@ def sync_libraries_table(conn: sqlite3.Connection, libraries: Iterable[Any]) -> 
                 lib.lib_type,
                 lib.series_mode,
                 1 if lib.enabled else 0,
+                ext_json,
             ),
         )
         row = conn.execute("SELECT id FROM libraries WHERE slug = ?;", (lib.slug,)).fetchone()

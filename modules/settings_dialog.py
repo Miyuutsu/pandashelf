@@ -5,6 +5,7 @@ from typing import Any
 
 from modules.config import DEFAULT_CONFIG
 from modules.qt_compat import QtGui, QtWidgets
+from modules.remote_client import RemoteClient, RemoteClientError
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -36,16 +37,24 @@ class SettingsDialog(QtWidgets.QDialog):
         ("quit_app", "Quit Application"),
     ]
 
-    def __init__(self, config: dict[str, Any], config_path: str, parent=None):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        config_path: str,
+        parent=None,
+        *,
+        initial_tab: int = 0,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(580, 560)
+        self.resize(600, 560)
         self._orig: dict[str, Any] = json.loads(json.dumps(config))
 
         ui_cfg = config["ui"]
         view_cfg = config["viewer"]
         path_cfg = config["paths"]
         prov_cfg = config.get("providers", DEFAULT_CONFIG["providers"])
+        client_cfg = config.get("client", DEFAULT_CONFIG["client"])
         key_cfg = config["keys"]
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -196,6 +205,72 @@ class SettingsDialog(QtWidgets.QDialog):
             form_k.addRow(label + ":", ed)
         tabs.addTab(tab_keys, "Keybindings")
 
+        # ---- Tab 5: Connection (Local / Thin Client) ----
+        tab_conn = QtWidgets.QWidget()
+        form_c = QtWidgets.QFormLayout(tab_conn)
+
+        self.cmb_client_mode = QtWidgets.QComboBox()
+        self.cmb_client_mode.addItems(
+            [
+                "Local Mode (Direct Disk & SQLite)",
+                "Thin Client Mode (Remote pandashelf.py Server)",
+            ]
+        )
+        cur_mode = str(client_cfg.get("mode") or "local").strip().lower()
+        self.cmb_client_mode.setCurrentIndex(1 if cur_mode == "remote" else 0)
+        self.cmb_client_mode.currentIndexChanged.connect(self._sync_connection_fields)
+        form_c.addRow("Operating Mode:", self.cmb_client_mode)
+
+        self.ed_server_url = QtWidgets.QLineEdit(
+            str(client_cfg.get("server_url") or "http://127.0.0.1:8080")
+        )
+        self.ed_server_url.setPlaceholderText("https://books.example.com or http://127.0.0.1:8080")
+        form_c.addRow("Server URL:", self.ed_server_url)
+
+        key_row = QtWidgets.QWidget()
+        kl = QtWidgets.QHBoxLayout(key_row)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.setSpacing(4)
+        self.ed_api_key = QtWidgets.QLineEdit(str(client_cfg.get("api_key") or ""))
+        self.ed_api_key.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.ed_api_key.setPlaceholderText("OPDS / API token from pandashelf_cli.py user list")
+        self.btn_toggle_key = QtWidgets.QPushButton("Show")
+        self.btn_toggle_key.setCheckable(True)
+        self.btn_toggle_key.toggled.connect(self._toggle_api_key_visibility)
+        kl.addWidget(self.ed_api_key, stretch=1)
+        kl.addWidget(self.btn_toggle_key)
+        form_c.addRow("API Key:", key_row)
+
+        self.chk_verify_tls = QtWidgets.QCheckBox("Verify TLS / HTTPS certificates")
+        self.chk_verify_tls.setChecked(bool(client_cfg.get("verify_tls", True)))
+        form_c.addRow(self.chk_verify_tls)
+
+        test_row = QtWidgets.QWidget()
+        tl = QtWidgets.QHBoxLayout(test_row)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(8)
+        self.btn_test_conn = QtWidgets.QPushButton("Test Connection")
+        self.btn_test_conn.clicked.connect(self._test_remote_connection)
+        self.lbl_conn_status = QtWidgets.QLabel("")
+        self.lbl_conn_status.setWordWrap(True)
+        tl.addWidget(self.btn_test_conn)
+        tl.addWidget(self.lbl_conn_status, stretch=1)
+        form_c.addRow(test_row)
+
+        conn_note = QtWidgets.QLabel(
+            "Local Mode reads SQLite and media directly from disk (works completely offline). "
+            "Thin Client Mode connects to a running pandashelf.py server over HTTP using your API key, "
+            "keeping its own separate server settings and remote thumbnail cache."
+        )
+        conn_note.setWordWrap(True)
+        conn_note.setStyleSheet("color: gray; font-size: 11px;")
+        form_c.addRow(conn_note)
+
+        tabs.addTab(tab_conn, "Connection")
+        if 0 <= initial_tab < tabs.count():
+            tabs.setCurrentIndex(initial_tab)
+        self._sync_connection_fields()
+
         # ---- Footer Buttons ----
         btns = QtWidgets.QHBoxLayout()
         btn_reset = QtWidgets.QPushButton("Reset Key Defaults")
@@ -226,6 +301,47 @@ class SettingsDialog(QtWidgets.QDialog):
         self.btn_clear_history.setEnabled(False)
         self.btn_clear_history.setText("History Cleared")
 
+    def _toggle_api_key_visibility(self, checked: bool) -> None:
+        self.ed_api_key.setEchoMode(
+            QtWidgets.QLineEdit.EchoMode.Normal
+            if checked
+            else QtWidgets.QLineEdit.EchoMode.Password
+        )
+        self.btn_toggle_key.setText("Hide" if checked else "Show")
+
+    def _sync_connection_fields(self) -> None:
+        is_remote = self.cmb_client_mode.currentIndex() == 1
+        for w in (
+            self.ed_server_url,
+            self.ed_api_key,
+            self.btn_toggle_key,
+            self.chk_verify_tls,
+            self.btn_test_conn,
+        ):
+            w.setEnabled(is_remote)
+
+    def _test_remote_connection(self) -> None:
+        url = self.ed_server_url.text().strip()
+        key = self.ed_api_key.text().strip()
+        verify = self.chk_verify_tls.isChecked()
+        self.btn_test_conn.setEnabled(False)
+        self.lbl_conn_status.setStyleSheet("color: gray;")
+        self.lbl_conn_status.setText("Testing connection...")
+        QtWidgets.QApplication.processEvents()
+        try:
+            client = RemoteClient(url, key, verify_tls=verify, timeout=8.0)
+            info = client.test_connection()
+            self.lbl_conn_status.setStyleSheet("color: #4cc38a;")
+            self.lbl_conn_status.setText(
+                f"Connected as {info['username']} ({info['role']}) — "
+                f"{info['library_count']} library(s), v{info['version'] or '?'}"
+            )
+        except (ValueError, RemoteClientError) as exc:
+            self.lbl_conn_status.setStyleSheet("color: #e05d6f;")
+            self.lbl_conn_status.setText(str(exc))
+        finally:
+            self.btn_test_conn.setEnabled(True)
+
     def _reset_key_defaults(self) -> None:
         for k, _ in self.KEY_FIELDS:
             self.key_edits[k].setKeySequence(QtGui.QKeySequence(DEFAULT_CONFIG["keys"][k]))
@@ -255,6 +371,12 @@ class SettingsDialog(QtWidgets.QDialog):
         ]
         out["providers"]["stop_on_first_match"] = self.chk_stop_first.isChecked()
         out["providers"]["compute_fingerprints"] = self.chk_fp.isChecked()
+
+        out.setdefault("client", {})
+        out["client"]["mode"] = "remote" if self.cmb_client_mode.currentIndex() == 1 else "local"
+        out["client"]["server_url"] = self.ed_server_url.text().strip() or "http://127.0.0.1:8080"
+        out["client"]["api_key"] = self.ed_api_key.text().strip()
+        out["client"]["verify_tls"] = self.chk_verify_tls.isChecked()
 
         for k, ed in self.path_edits.items():
             out["paths"][k] = ed.text().strip()

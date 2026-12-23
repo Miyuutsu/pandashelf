@@ -3,6 +3,7 @@
 import contextlib
 import html
 import io
+import mimetypes
 import os
 import posixpath
 import re
@@ -403,6 +404,247 @@ def extract_epub_cover_bytes(abs_path: str) -> bytes:
             if resolved:
                 return zf.read(resolved)
     return b""
+
+
+_EPUB_EXTRA_MIMES: dict[str, str] = {
+    ".xhtml": "application/xhtml+xml; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".xml": "application/xml; charset=utf-8",
+    ".ncx": "application/x-dtbncx+xml",
+    ".opf": "application/oebps-package+xml",
+}
+
+
+def _resolve_epub_href(base_dir: str, raw_href: str) -> tuple[str, str]:
+    href_part, _, frag = raw_href.partition("#")
+    decoded = urllib.parse.unquote(href_part.strip())
+    if not decoded:
+        return "", frag
+    joined = posixpath.normpath(posixpath.join(base_dir, decoded)).lstrip("/")
+    if joined == "." or joined.startswith(".."):
+        return "", frag
+    return joined, frag
+
+
+def _parse_epub_nav_toc(
+    nav_bytes: bytes, nav_dir: str, spine_lookup: dict[str, int]
+) -> list[dict[str, Any]]:
+    toc: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        root = ET.fromstring(nav_bytes)
+        toc_nav = None
+        for elem in root.iter():
+            if _strip_ns(elem.tag) != "nav":
+                continue
+            nav_type = " ".join(
+                v.lower() for k, v in elem.attrib.items() if _strip_ns(k) in ("type", "role")
+            )
+            if "toc" in nav_type:
+                toc_nav = elem
+                break
+        if toc_nav is None:
+            toc_nav = next((e for e in root.iter() if _strip_ns(e.tag) == "nav"), None)
+        if toc_nav is None:
+            return []
+
+        def _walk_ol(container: ET.Element, depth: int) -> None:
+            for child in container:
+                tag = _strip_ns(child.tag)
+                if tag == "ol":
+                    _walk_ol(child, depth)
+                elif tag == "li":
+                    link = next((c for c in child if _strip_ns(c.tag) == "a"), None)
+                    if link is not None:
+                        label = _WS_RE.sub(" ", "".join(link.itertext())).strip()
+                        raw_href = link.attrib.get("href", "").strip()
+                        path, frag = _resolve_epub_href(nav_dir, raw_href)
+                        s_idx = spine_lookup.get(path.lower())
+                        if label and s_idx is not None:
+                            toc.append(
+                                {
+                                    "title": label,
+                                    "href": path,
+                                    "fragment": frag,
+                                    "spine_index": s_idx,
+                                    "depth": depth,
+                                }
+                            )
+                    for sub in child:
+                        if _strip_ns(sub.tag) == "ol":
+                            _walk_ol(sub, depth + 1)
+
+        _walk_ol(toc_nav, 0)
+    return toc
+
+
+def _parse_epub_ncx_toc(
+    ncx_bytes: bytes, ncx_dir: str, spine_lookup: dict[str, int]
+) -> list[dict[str, Any]]:
+    toc: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        root = ET.fromstring(ncx_bytes)
+        nav_map = next((e for e in root.iter() if _strip_ns(e.tag) == "navmap"), None)
+        if nav_map is None:
+            return []
+
+        def _walk_points(parent: ET.Element, depth: int) -> None:
+            for child in parent:
+                if _strip_ns(child.tag) != "navpoint":
+                    continue
+                label = ""
+                raw_href = ""
+                for sub in child:
+                    stag = _strip_ns(sub.tag)
+                    if stag == "navlabel":
+                        text_el = next((t for t in sub if _strip_ns(t.tag) == "text"), None)
+                        if text_el is not None:
+                            label = _WS_RE.sub(" ", "".join(text_el.itertext())).strip()
+                    elif stag == "content":
+                        raw_href = sub.attrib.get("src", "").strip()
+                path, frag = _resolve_epub_href(ncx_dir, raw_href)
+                s_idx = spine_lookup.get(path.lower())
+                if label and s_idx is not None:
+                    toc.append(
+                        {
+                            "title": label,
+                            "href": path,
+                            "fragment": frag,
+                            "spine_index": s_idx,
+                            "depth": depth,
+                        }
+                    )
+                _walk_points(child, depth + 1)
+
+        _walk_points(nav_map, 0)
+    return toc
+
+
+def read_epub_book_manifest(abs_path: str) -> dict[str, Any]:
+    """Reads an EPUB's spine order, reading direction, and Table of Contents."""
+    with contextlib.suppress(Exception), zipfile.ZipFile(abs_path, "r") as zf:
+        opf_path = _find_opf_path(zf)
+        if not opf_path:
+            return {}
+        opf_dir = posixpath.dirname(opf_path)
+        opf_bytes = zf.read(opf_path)
+        meta = _parse_opf_document(opf_bytes, opf_dir)
+        root = ET.fromstring(opf_bytes)
+
+        manifest_el = next((c for c in root if _strip_ns(c.tag) == "manifest"), None)
+        spine_el = next((c for c in root if _strip_ns(c.tag) == "spine"), None)
+        if manifest_el is None or spine_el is None:
+            return {}
+
+        manifest_by_id: dict[str, tuple[str, str, str]] = {}
+        nav_href = ""
+        ncx_href = ""
+        for item in manifest_el:
+            if _strip_ns(item.tag) != "item":
+                continue
+            iid = item.attrib.get("id", "").strip()
+            raw_href = item.attrib.get("href", "").strip()
+            mtype = item.attrib.get("media-type", "").strip().lower()
+            props = item.attrib.get("properties", "").strip().lower()
+            if not iid or not raw_href:
+                continue
+            full_href, _ = _resolve_epub_href(opf_dir, raw_href)
+            if not full_href:
+                continue
+            manifest_by_id[iid] = (full_href, mtype, props)
+            if not nav_href and "nav" in props.split():
+                nav_href = full_href
+            if not ncx_href and mtype == "application/x-dtbncx+xml":
+                ncx_href = full_href
+
+        toc_id = spine_el.attrib.get("toc", "").strip()
+        if toc_id and toc_id in manifest_by_id:
+            ncx_href = manifest_by_id[toc_id][0]
+
+        spine: list[dict[str, Any]] = []
+        spine_lookup: dict[str, int] = {}
+        for itemref in spine_el:
+            if _strip_ns(itemref.tag) != "itemref":
+                continue
+            idref = itemref.attrib.get("idref", "").strip()
+            entry = manifest_by_id.get(idref)
+            if not entry:
+                continue
+            resolved = _resolve_zip_member(zf, entry[0])
+            if not resolved:
+                continue
+            idx = len(spine)
+            norm = resolved.replace("\\", "/").lstrip("/")
+            spine.append({"index": idx, "href": norm, "title": f"Section {idx + 1}"})
+            spine_lookup[norm.lower()] = idx
+            spine_lookup[entry[0].lower()] = idx
+
+        toc: list[dict[str, Any]] = []
+        if nav_href:
+            nav_member = _resolve_zip_member(zf, nav_href)
+            if nav_member:
+                toc = _parse_epub_nav_toc(
+                    zf.read(nav_member), posixpath.dirname(nav_member), spine_lookup
+                )
+        if not toc and ncx_href:
+            ncx_member = _resolve_zip_member(zf, ncx_href)
+            if ncx_member:
+                toc = _parse_epub_ncx_toc(
+                    zf.read(ncx_member), posixpath.dirname(ncx_member), spine_lookup
+                )
+
+        # Label spine items using the first matching TOC title for nicer UI display
+        labeled: set[int] = set()
+        for entry in toc:
+            s_idx = int(entry["spine_index"])
+            if 0 <= s_idx < len(spine) and s_idx not in labeled:
+                spine[s_idx]["title"] = entry["title"]
+                labeled.add(s_idx)
+
+        return {
+            "title": meta.get("title") or os.path.splitext(os.path.basename(abs_path))[0],
+            "rtl": meta.get("rtl"),
+            "spine": spine,
+            "toc": toc,
+        }
+    return {}
+
+
+def read_epub_member(abs_path: str, member_path: str) -> tuple[bytes, str] | None:
+    """Safely reads a single internal resource from an EPUB archive and returns (bytes, mime)."""
+    clean = posixpath.normpath(member_path.replace("\\", "/")).lstrip("/")
+    if not clean or clean == "." or clean.startswith(".."):
+        return None
+    with contextlib.suppress(Exception), zipfile.ZipFile(abs_path, "r") as zf:
+        resolved = _resolve_zip_member(zf, clean)
+        if not resolved:
+            return None
+        data = zf.read(resolved)
+        ext = os.path.splitext(resolved)[1].lower()
+        mime = _EPUB_EXTRA_MIMES.get(ext)
+        if mime is None:
+            guessed, _ = mimetypes.guess_type(resolved)
+            mime = guessed or "application/octet-stream"
+        # Fall back to text/html if a quirky .xhtml file isn't strictly well-formed XML
+        if ext == ".xhtml":
+            try:
+                ET.fromstring(data)
+            except ET.ParseError:
+                mime = "text/html; charset=utf-8"
+        return data, mime
+    return None
 
 
 def read_pdf_metadata(abs_path: str) -> dict[str, Any]:

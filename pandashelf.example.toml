@@ -107,6 +107,9 @@ verify_tls = true
 # path = "/path/to/Light Novels"
 # type = "book"
 # series_mode = "auto"
+# # Optional external lookup (disabled by default unless explicitly listed per library):
+# # Choices: "anilist", "mangadex", "openlibrary", "google_books"
+# # external_providers = ["anilist", "openlibrary", "google_books"]
 
 [ui]
 open_mode = "tab"

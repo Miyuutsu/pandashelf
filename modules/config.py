@@ -216,6 +216,9 @@ _KNOWN_SECTIONS = (
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+EXTERNAL_METADATA_PROVIDERS = ("anilist", "mangadex", "openlibrary", "google_books")
+
+
 @dataclass(frozen=True)
 class LibraryConfig:
     slug: str
@@ -224,6 +227,7 @@ class LibraryConfig:
     lib_type: str = "gallery"  # "gallery" | "book" | "mixed"
     series_mode: str = "auto"  # "auto" | "folder" | "top_folder" | "flat" | "metadata_only"
     providers: tuple[str, ...] = ()
+    external_providers: tuple[str, ...] = ()  # Disabled by default; opt-in per library
     enabled: bool = True
 
 
@@ -524,6 +528,16 @@ def resolve_libraries(cfg: dict[str, Any], paths: AppPaths) -> tuple[LibraryConf
             if isinstance(raw_provs, (list, tuple))
             else ()
         )
+        raw_ext = entry.get("external_providers")
+        ext_provs: tuple[str, ...] = ()
+        if isinstance(raw_ext, (list, tuple)):
+            seen_ext: list[str] = []
+            for p in raw_ext:
+                pname = str(p).strip().lower()
+                if pname in EXTERNAL_METADATA_PROVIDERS and pname not in seen_ext:
+                    seen_ext.append(pname)
+            ext_provs = tuple(seen_ext)
+
         out.append(
             LibraryConfig(
                 slug=slug,
@@ -532,6 +546,7 @@ def resolve_libraries(cfg: dict[str, Any], paths: AppPaths) -> tuple[LibraryConf
                 lib_type=lib_type,
                 series_mode=series_mode,
                 providers=provs,
+                external_providers=ext_provs,
                 enabled=bool(entry.get("enabled", True)),
             )
         )

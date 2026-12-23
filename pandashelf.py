@@ -40,6 +40,7 @@ from modules.auth import (
     verify_session,
 )
 from modules.config import (
+    DEFAULT_CONFIG,
     AppPaths,
     LibraryConfig,
     find_config_path,
@@ -48,7 +49,20 @@ from modules.config import (
     resolve_paths,
 )
 from modules.database import init_local_db, open_master_ro, sync_libraries_table
-from modules.ebooks import read_pdf_metadata, render_pdf_page_bytes
+from modules.ebooks import (
+    read_epub_book_manifest,
+    read_epub_member,
+    read_pdf_metadata,
+    render_pdf_page_bytes,
+)
+from modules.external_metadata import (
+    apply_match_to_item,
+    apply_match_to_series,
+    resolve_allowed_providers,
+    search_external_for_library,
+    update_item_metadata,
+    update_series_metadata,
+)
 from modules.kindle import (
     render_kindle_home,
     render_kindle_items_list,
@@ -71,6 +85,7 @@ from modules.server_store import (
     get_item_detail,
     get_library,
     get_series_detail,
+    list_categories,
     list_continue_reading,
     list_items,
     list_libraries,
@@ -336,7 +351,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     )
     from fastapi.responses import FileResponse, HTMLResponse
     from fastapi.staticfiles import StaticFiles
-    from pydantic import BaseModel
+    from pydantic import BaseModel, Field
     from starlette.background import BackgroundTask
 
     ctx = _ServerContext(paths, config)
@@ -426,7 +441,32 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
 
     class ScanPayload(BaseModel):
         force: bool = False
-        libraries: list[str] = []
+        libraries: list[str] = Field(default_factory=list)
+
+    class ExternalSearchPayload(BaseModel):
+        library_id: int
+        query: str = ""
+        isbn: str = ""
+        providers: list[str] = Field(default_factory=list)
+        limit_per_provider: int = 6
+        refresh: bool = False
+
+    class ExternalApplyPayload(BaseModel):
+        match: dict[str, Any]
+        lock_fields: bool = True
+        force_locked: bool = False
+        propagate_tags: bool = True
+
+    class SeriesMetadataPatchPayload(BaseModel):
+        fields: dict[str, Any] = Field(default_factory=dict)
+        locked_fields: list[str] | None = None
+        auto_lock_edited: bool = True
+
+    class ItemMetadataPatchPayload(BaseModel):
+        fields: dict[str, Any] = Field(default_factory=dict)
+        tags: list[str] | None = None
+        locked_fields: list[str] | None = None
+        auto_lock_edited: bool = True
 
     def _serve_cover(conn: sqlite3.Connection, item_id: int) -> FileResponse:
         cpath = ensure_item_thumb(conn, ctx.paths, ctx.libraries, item_id)
@@ -472,6 +512,11 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
             "authenticated": user is not None,
             "user": (
                 {"id": user.id, "username": user.username, "role": user.role}
+                if user is not None
+                else None
+            ),
+            "keys": (
+                {**DEFAULT_CONFIG["keys"], **(ctx.config.get("keys") or {})}
                 if user is not None
                 else None
             ),
@@ -599,6 +644,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         library_id: int | None = None,
         series_id: int | None = None,
         media_type: str = "",
+        category: str = "",
         q: str = "",
         include_tag: list[str] = Query(default=[]),  # noqa: B008
         exclude_tag: list[str] = Query(default=[]),  # noqa: B008
@@ -615,6 +661,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 library_id=library_id,
                 series_id=series_id,
                 media_type=media_type,
+                category=category,
                 q=q,
                 include_tags=include_tag,
                 exclude_tags=exclude_tag,
@@ -746,6 +793,57 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         finally:
             src.close()
 
+    @app.get("/api/items/{item_id}/epub/manifest")
+    def api_item_epub_manifest(item_id: int, request: Request) -> dict[str, Any]:
+        with ctx.db_ro() as conn:
+            _require_user(request, conn)
+            info, abs_path = resolve_item_abs_path(conn, ctx.paths, ctx.libraries, item_id)
+        if not info or not abs_path or not os.path.isfile(abs_path):
+            raise HTTPException(status_code=404, detail="Item not found")
+        if info["media_type"] != "epub":
+            raise HTTPException(status_code=400, detail="Item is not an EPUB")
+        manifest = read_epub_book_manifest(abs_path)
+        if not manifest or not manifest.get("spine"):
+            raise HTTPException(status_code=500, detail="Could not parse EPUB spine")
+        return {
+            "item_id": item_id,
+            "file_base": f"{ctx.base_prefix}/api/items/{item_id}/epub/file/",
+            **manifest,
+        }
+
+    @app.get("/api/items/{item_id}/epub/file/{member_path:path}")
+    def api_item_epub_file(item_id: int, member_path: str, request: Request) -> Response:
+        with ctx.db_ro() as conn:
+            _require_user(request, conn)
+            info, abs_path = resolve_item_abs_path(conn, ctx.paths, ctx.libraries, item_id)
+        if not info or not abs_path or not os.path.isfile(abs_path):
+            raise HTTPException(status_code=404, detail="Item not found")
+        if info["media_type"] != "epub":
+            raise HTTPException(status_code=400, detail="Item is not an EPUB")
+        result = read_epub_member(abs_path, member_path)
+        if result is None:
+            raise HTTPException(status_code=404, detail="EPUB resource not found")
+        raw, mime = result
+        if raw.startswith(_PNG_SIG):
+            cleaned = _strip_invalid_png_chunks(raw)
+            if cleaned is not None:
+                raw = cleaned
+        return Response(
+            content=raw,
+            media_type=mime,
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "Content-Security-Policy": (
+                    "default-src 'self' data: blob:; "
+                    "script-src 'none'; "
+                    "object-src 'none'; "
+                    "style-src 'self' 'unsafe-inline' data:; "
+                    "img-src 'self' data: blob:; "
+                    "font-src 'self' data: blob:;"
+                ),
+            },
+        )
+
     @app.post("/api/items/{item_id}/progress")
     async def api_item_progress(
         item_id: int, payload: ProgressPayload, request: Request
@@ -779,6 +877,16 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
             raise HTTPException(status_code=404, detail="Item not found")
         return saved
 
+    @app.get("/api/categories")
+    def api_categories(
+        request: Request,
+        library_id: int | None = None,
+    ) -> dict[str, Any]:
+        with ctx.db_ro() as conn:
+            _require_user(request, conn)
+            cats = list_categories(conn, library_id=library_id)
+        return {"categories": cats}
+
     @app.get("/api/tags")
     def api_tags(
         request: Request,
@@ -791,6 +899,118 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
             _require_user(request, conn)
             tags = list_tags(conn, library_id=library_id, ns=ns, q=q, limit=limit)
         return {"tags": tags}
+
+    # ------------------------------------------------------------------
+    # External Metadata Lookup (Opt-In Per Library) & Manual Metadata Editing
+    # ------------------------------------------------------------------
+    @app.post("/api/external/search")
+    def api_external_search(payload: ExternalSearchPayload, request: Request) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            _require_user(request, conn, admin=True)
+            try:
+                return search_external_for_library(
+                    conn,
+                    payload.library_id,
+                    payload.query,
+                    isbn=payload.isbn,
+                    providers=payload.providers or None,
+                    limit_per_provider=max(1, min(15, payload.limit_per_provider)),
+                    refresh=payload.refresh,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/series/{series_id}/external-apply")
+    def api_series_external_apply(
+        series_id: int, payload: ExternalApplyPayload, request: Request
+    ) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            _require_user(request, conn, admin=True)
+            row = conn.execute(
+                "SELECT library_id FROM series WHERE id = ?;", (series_id,)
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Series not found")
+            prov = str(payload.match.get("provider") or "").strip().lower()
+            try:
+                resolve_allowed_providers(conn, int(row[0]), requested=[prov] if prov else None)
+                return apply_match_to_series(
+                    conn,
+                    series_id,
+                    payload.match,
+                    lock_fields=payload.lock_fields,
+                    force_locked=payload.force_locked,
+                    propagate_tags=payload.propagate_tags,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/items/{item_id}/external-apply")
+    def api_item_external_apply(
+        item_id: int, payload: ExternalApplyPayload, request: Request
+    ) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            _require_user(request, conn, admin=True)
+            row = conn.execute("SELECT library_id FROM items WHERE id = ?;", (item_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Item not found")
+            prov = str(payload.match.get("provider") or "").strip().lower()
+            try:
+                resolve_allowed_providers(conn, int(row[0]), requested=[prov] if prov else None)
+                return apply_match_to_item(
+                    conn,
+                    item_id,
+                    payload.match,
+                    lock_fields=payload.lock_fields,
+                    force_locked=payload.force_locked,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/series/{series_id}/metadata")
+    def api_series_patch_metadata(
+        series_id: int, payload: SeriesMetadataPatchPayload, request: Request
+    ) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            _require_user(request, conn, admin=True)
+            try:
+                return update_series_metadata(
+                    conn,
+                    series_id,
+                    payload.fields,
+                    locked_fields=payload.locked_fields,
+                    auto_lock_edited=payload.auto_lock_edited,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/items/{item_id}/metadata")
+    def api_item_patch_metadata(
+        item_id: int, payload: ItemMetadataPatchPayload, request: Request
+    ) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            _require_user(request, conn, admin=True)
+            try:
+                return update_item_metadata(
+                    conn,
+                    item_id,
+                    payload.fields,
+                    tags=payload.tags,
+                    locked_fields=payload.locked_fields,
+                    auto_lock_edited=payload.auto_lock_edited,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # WebSocket Event Stream (Scan Progress + Cross-Device Reading Sync)

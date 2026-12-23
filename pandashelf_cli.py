@@ -167,6 +167,46 @@ def _add_user_parser(subparsers) -> None:
     p_dis.add_argument("username", help="Username to disable")
 
 
+def _add_enrich_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "enrich",
+        help="Opt-in external metadata search & batch enrichment (AniList, MangaDex, OpenLibrary, Google Books)",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--library",
+        required=True,
+        help="Target library slug (must have external_providers configured in pandashelf.toml)",
+    )
+    p.add_argument(
+        "--target",
+        choices=("series", "items"),
+        default="series",
+        help="Enrich series records or individual items (Default: series)",
+    )
+    p.add_argument("--id", type=int, default=None, help="Enrich only a specific series/item ID")
+    p.add_argument("--search", default="", help="Run an ad-hoc search query without writing to DB")
+    p.add_argument("--isbn", default="", help="Optional ISBN for ad-hoc --search queries")
+    p.add_argument(
+        "--provider",
+        action="append",
+        default=[],
+        help="Restrict to specific provider(s) allowed on this library (repeatable)",
+    )
+    p.add_argument(
+        "--min-score",
+        type=float,
+        default=0.72,
+        help="Minimum title similarity score (0.0-1.0) required for batch apply (Default: 0.72)",
+    )
+    p.add_argument("--limit", type=int, default=25, help="Max records to process (Default: 25)")
+    p.add_argument("--max-results", type=int, default=6, help="Results per provider for --search")
+    p.add_argument("--dry-run", action="store_true", help="Preview matches without writing to DB")
+    p.add_argument("--force", action="store_true", help="Re-match already enriched/locked records")
+    p.add_argument("--no-lock", action="store_true", help="Do not lock applied metadata fields")
+    p.add_argument("--refresh", action="store_true", help="Bypass SQLite metadata cache")
+
+
 def _add_pregen_thumbs_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "pregen-thumbs",
@@ -557,6 +597,7 @@ def setup_parser():
     _add_export_manifest_parser(subparsers)
     _add_scan_parser(subparsers)
     _add_user_parser(subparsers)
+    _add_enrich_parser(subparsers)
     _add_pregen_thumbs_parser(subparsers)
 
     cfg_path = find_config_path(_extract_explicit_config(sys.argv[1:]))
@@ -634,6 +675,10 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
         from tools.user import run_user_cli
 
         run_user_cli(paths, args)
+    elif args.command == "enrich":
+        from tools.enrich import run_enrich_cli
+
+        run_enrich_cli(paths, config, args)
     elif args.command == "pregen-thumbs":
         from modules.thumb_core import run_cli_pregen
 

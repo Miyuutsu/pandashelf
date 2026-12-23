@@ -29,6 +29,7 @@ COPY pandashelf.py pandashelf_cli.py ./
 COPY modules/ ./modules/
 COPY plugins/ ./plugins/
 COPY tools/ ./tools/
+COPY web/ ./web/
 
 RUN mkdir -p /data /media
 

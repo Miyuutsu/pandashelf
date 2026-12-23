@@ -5,6 +5,9 @@ import html
 import json
 import os
 import shlex
+import shutil
+import tempfile
+from collections import OrderedDict
 from typing import Any
 from urllib.parse import urlparse
 
@@ -20,6 +23,8 @@ from modules.config import (
 from modules.database import init_local_db
 from modules.indexer import IndexerThread
 from modules.qt_compat import QtCore, QtGui, QtWidgets
+from modules.remote_client import RemoteClient, RemoteClientError
+from modules.remote_source import RemoteGallerySource
 from modules.settings_dialog import SettingsDialog
 from modules.thumbnails import ThumbnailManager, ThumbPregenThread
 from modules.utils import fmt_bytes, fmt_ts, open_with_system, reveal_in_folder
@@ -34,6 +39,16 @@ from modules.widgets import (
     ThumbItemDelegate,
     build_tag_pill_stylesheet,
 )
+
+_REMOTE_SORT_MAP = {
+    "Posted (Newest)": "posted_desc",
+    "Posted (Oldest)": "posted_asc",
+    "Rating (High)": "rating_desc",
+    "Size (Largest)": "added_desc",
+    "Size (Smallest)": "added_asc",
+    "Title (A-Z)": "title_asc",
+    "Random": "added_desc",
+}
 
 URL_HOST_LABELS = {
     "e-hentai.org": "E-Hentai",
@@ -92,6 +107,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._tab_fullscreen_active = False
         self._state_restored = False
 
+        # Deluge-style Local / Thin Client mode state
+        self.client_mode: str = "local"
+        self.remote_client: RemoteClient | None = None
+        self._remote_libraries: list[dict[str, Any]] = []
+        self._remote_detail_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._remote_offset: int = 0
+        self._remote_limit: int = 150
+        self._remote_total: int = 0
+        self._remote_tmp_dir: str | None = None
+        self._pending_remote_pages: dict[int, tuple[int, int]] = {}
+
         self.setWindowTitle("pandashelf — Tag Browser & Reader")
         self.resize(1540, 920)
 
@@ -132,12 +158,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._setup_shortcuts()
         self._sync_search_completer()
 
-        cnt = self.conn.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
-        if cnt == 0:
-            self.start_rescan(force_full=False)
+        desired_mode = str(self.config.get("client", {}).get("mode") or "local").strip().lower()
+        if desired_mode == "remote":
+            self._apply_client_mode("remote", initial=True)
         else:
-            self._restore_browse_state()
-            self.refresh_results()
+            self._apply_client_mode("local", initial=True)
+            cnt = self.conn.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
+            if cnt == 0:
+                self.start_rescan(force_full=False)
+            else:
+                self._restore_browse_state()
+                self.refresh_results()
 
     def _abs_item_path(self, rel_path: str) -> str:
         return resolve_library_path(self.paths, rel_path, self.libraries)
@@ -179,6 +210,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._search_completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
         self.search_input.setCompleter(self._search_completer)
         top_bar.addWidget(self.search_input, stretch=4)
+
+        self.lib_combo = QtWidgets.QComboBox()
+        self.lib_combo.addItem("All Libraries", None)
+        self.lib_combo.setToolTip("Filter by library")
+        self.lib_combo.currentIndexChanged.connect(self._on_library_changed)
+        self.lib_combo.setVisible(False)
+        top_bar.addWidget(self.lib_combo)
 
         self.cat_combo = QtWidgets.QComboBox()
         self.cat_combo.addItems(
@@ -251,6 +289,13 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.btn_pregen.clicked.connect(self._on_pregen_clicked)
         top_bar.addWidget(self.btn_pregen)
+
+        self.btn_mode = QtWidgets.QPushButton("Mode: Local")
+        self.btn_mode.setToolTip(
+            "Switch between Local Mode and Thin Client Mode (Connection Settings)"
+        )
+        self.btn_mode.clicked.connect(self._open_connection_settings)
+        top_bar.addWidget(self.btn_mode)
 
         self.btn_settings = QtWidgets.QPushButton("Settings")
         self.btn_settings.clicked.connect(self._open_settings)
@@ -485,6 +530,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_split.addWidget(self.info_panel)
         self.main_split.setSizes([290, 910, 330])
 
+        # Remote pagination bar (visible only in Thin Client mode when total > page size)
+        self.remote_pager = QtWidgets.QWidget()
+        rp_layout = QtWidgets.QHBoxLayout(self.remote_pager)
+        rp_layout.setContentsMargins(0, 2, 0, 0)
+        rp_layout.setSpacing(8)
+        rp_layout.addStretch(1)
+        self.btn_remote_prev = QtWidgets.QPushButton("« Prev Page")
+        self.btn_remote_prev.clicked.connect(self._on_remote_prev_page)
+        rp_layout.addWidget(self.btn_remote_prev)
+        self.lbl_remote_page = QtWidgets.QLabel("")
+        rp_layout.addWidget(self.lbl_remote_page)
+        self.btn_remote_next = QtWidgets.QPushButton("Next Page »")
+        self.btn_remote_next.clicked.connect(self._on_remote_next_page)
+        rp_layout.addWidget(self.btn_remote_next)
+        rp_layout.addStretch(1)
+        self.remote_pager.setVisible(False)
+        root_layout.addWidget(self.remote_pager)
+
         self.tabs.addTab(lib_page, "Library")
         tb = self.tabs.tabBar()
         tb.setTabButton(0, QtWidgets.QTabBar.ButtonPosition.RightSide, None)
@@ -608,13 +671,152 @@ class MainWindow(QtWidgets.QMainWindow):
         ui_cfg["last_exclude_tags"] = sorted(self.exclude_tags)
         self._config_save_timer.start()
 
+    # ---- Local / Thin Client Mode Management ----
+    def _is_remote(self) -> bool:
+        return self.client_mode == "remote" and self.remote_client is not None
+
+    def _selected_library_id(self) -> int | None:
+        val = self.lib_combo.currentData()
+        return int(val) if isinstance(val, int) else None
+
+    def _sync_library_dropdown(self) -> None:
+        cur_val = self.lib_combo.currentData()
+        entries: list[tuple[str, int]] = []
+        if self._is_remote():
+            for lib in self._remote_libraries:
+                entries.append((f"{lib['name']} ({lib.get('item_count', 0):,})", int(lib["id"])))
+        else:
+            with contextlib.suppress(Exception):
+                rows = self.conn.execute(
+                    "SELECT id, name FROM libraries WHERE enabled = 1 ORDER BY id ASC;"
+                ).fetchall()
+                entries = [(str(r[1]), int(r[0])) for r in rows]
+
+        self.lib_combo.blockSignals(True)
+        self.lib_combo.clear()
+        self.lib_combo.addItem("All Libraries", None)
+        for label, lid in entries:
+            self.lib_combo.addItem(label, lid)
+        idx = self.lib_combo.findData(cur_val)
+        self.lib_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.lib_combo.blockSignals(False)
+        self.lib_combo.setVisible(len(entries) > 1 or self._is_remote())
+
+    def _close_all_viewers(self) -> None:
+        for w in list(self._viewer_windows.values()):
+            w.close()
+        self._viewer_windows.clear()
+        while self.tabs.count() > 1:
+            self._close_tab(self.tabs.count() - 1)
+        self._viewer_tabs.clear()
+
+    def _apply_client_mode(self, mode: str, *, initial: bool = False) -> None:
+        self._flush_last_pages()
+        if not initial:
+            self._close_all_viewers()
+        self._remote_detail_cache.clear()
+        self._remote_offset = 0
+        self._remote_total = 0
+        self._info_item = None
+
+        if mode == "remote":
+            ccfg = self.config.get("client", DEFAULT_CONFIG["client"])
+            try:
+                client = RemoteClient(
+                    str(ccfg.get("server_url") or "http://127.0.0.1:8080"),
+                    str(ccfg.get("api_key") or ""),
+                    verify_tls=bool(ccfg.get("verify_tls", True)),
+                )
+                libs_resp = client.list_libraries()
+            except (ValueError, RemoteClientError) as exc:
+                self.client_mode = "local"
+                self.remote_client = None
+                self.thumb_mgr.set_remote_client(None)
+                self._update_mode_ui()
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Remote Connection Failed",
+                    f"Could not connect to remote server:\n{exc}\n\n"
+                    "Falling back to Local Mode. Open Settings → Connection to edit server details.",
+                )
+                self.config.setdefault("client", {})["mode"] = "local"
+                self._save_current_config()
+                self._sync_library_dropdown()
+                if initial:
+                    self._restore_browse_state()
+                self.refresh_results()
+                return
+
+            self.client_mode = "remote"
+            self.remote_client = client
+            self._remote_libraries = list(libs_resp.get("libraries") or [])
+            self.thumb_mgr.set_remote_client(client)
+            self._update_mode_ui()
+            self._sync_library_dropdown()
+            self._sync_category_dropdown()
+            self.refresh_results()
+            return
+
+        self.client_mode = "local"
+        self.remote_client = None
+        self._remote_libraries = []
+        self.thumb_mgr.set_remote_client(None)
+        self._update_mode_ui()
+        self._sync_library_dropdown()
+        self._sync_category_dropdown()
+        if not initial:
+            self.refresh_results()
+
+    def _update_mode_ui(self) -> None:
+        remote = self._is_remote()
+        if remote and self.remote_client is not None:
+            host = urlparse(self.remote_client.server_url).netloc or self.remote_client.server_url
+            self.setWindowTitle(f"pandashelf — Thin Client ({host})")
+            self.btn_mode.setText("Mode: Remote")
+            self.btn_mode.setStyleSheet("font-weight: bold; color: #7aaeff;")
+            self.btn_pregen.setEnabled(False)
+            self.btn_pregen.setToolTip("Server generates thumbnails on demand in Thin Client mode")
+            self.btn_rescan.setToolTip(
+                "Trigger library scan on remote server (Shift-click: full rebuild)"
+            )
+            self.btn_info_dir.setEnabled(False)
+        else:
+            self.setWindowTitle("pandashelf — Tag Browser & Reader (Local)")
+            self.btn_mode.setText("Mode: Local")
+            self.btn_mode.setStyleSheet("")
+            self.btn_pregen.setEnabled(True)
+            self.btn_pregen.setToolTip(
+                "Pre-generate missing cover thumbnails for library (Shift-click: filtered items only)"
+            )
+            self.btn_rescan.setToolTip(
+                "Incremental scan of configured libraries (Shift-click for full rebuild)"
+            )
+            self.remote_pager.setVisible(False)
+
+    def _on_library_changed(self, _idx: int) -> None:
+        self._remote_offset = 0
+        self._sync_category_dropdown()
+        self.refresh_results()
+
+    def _on_remote_prev_page(self) -> None:
+        if self._remote_offset > 0:
+            self._remote_offset = max(0, self._remote_offset - self._remote_limit)
+            self.refresh_results()
+
+    def _on_remote_next_page(self) -> None:
+        if self._remote_offset + self._remote_limit < self._remote_total:
+            self._remote_offset += self._remote_limit
+            self.refresh_results()
+
     def _on_sort_changed(self, _idx: int) -> None:
+        self._remote_offset = 0
         if self.config["ui"].get("remember_sort", True):
             self.config["ui"]["last_sort"] = self.sort_combo.currentText()
             self._config_save_timer.start()
         self.refresh_results()
 
     def _on_category_changed(self, _idx: int) -> None:
+        self._remote_offset = 0
         self._persist_filter_state()
         self.refresh_results()
 
@@ -726,11 +928,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_bar.showMessage(msg, 12000)
         self.thumb_view.viewport().update()
 
-    def _open_settings(self) -> None:
+    def _open_connection_settings(self) -> None:
+        self._open_settings(initial_tab=4)
+
+    def _open_settings(self, *, initial_tab: int = 0) -> None:
         old_paths = dict(self.config["paths"])
+        old_client = dict(self.config.get("client", DEFAULT_CONFIG["client"]))
         self._sc_quit.setEnabled(False)
         try:
-            dlg = SettingsDialog(self.config, self.config_path, self)
+            dlg = SettingsDialog(self.config, self.config_path, self, initial_tab=initial_tab)
             accepted = dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
         finally:
             self._sc_quit.setEnabled(True)
@@ -754,7 +960,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 v.settings = self.config
             for w in list(self._viewer_windows.values()):
                 w.viewer.settings = self.config
-            if self.config["paths"] != old_paths:
+
+            new_client = dict(self.config.get("client", DEFAULT_CONFIG["client"]))
+            if new_client != old_client:
+                target_mode = str(new_client.get("mode") or "local").strip().lower()
+                self._apply_client_mode(target_mode, initial=False)
+                self.status_bar.showMessage(
+                    f"Switched to {'Thin Client' if self._is_remote() else 'Local'} mode.",
+                    6000,
+                )
+            elif self.config["paths"] != old_paths:
                 self.status_bar.showMessage(
                     f"Saved to {self.config_path}. Restart pandashelf to apply changed paths.",
                     10000,
@@ -766,6 +981,23 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_rescan_clicked(self) -> None:
         mods = QtWidgets.QApplication.keyboardModifiers()
         force = bool(mods & QtCore.Qt.KeyboardModifier.ShiftModifier)
+        if self._is_remote() and self.remote_client is not None:
+            try:
+                res = self.remote_client.trigger_scan(force=force)
+                started = bool(res.get("started"))
+                self.status_bar.showMessage(
+                    "Remote library scan started."
+                    if started
+                    else "A scan is already running on the remote server.",
+                    8000,
+                )
+                libs_resp = self.remote_client.list_libraries()
+                self._remote_libraries = list(libs_resp.get("libraries") or [])
+                self._sync_library_dropdown()
+                self.refresh_results()
+            except RemoteClientError as exc:
+                QtWidgets.QMessageBox.warning(self, "Remote Scan Error", str(exc))
+            return
         self.start_rescan(force_full=force)
 
     def start_rescan(self, force_full: bool = False) -> None:
@@ -874,6 +1106,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.chk_fav_only.isChecked():
             clauses.append("COALESCE(uf.favorite, 0) = 1")
 
+        lib_id = self._selected_library_id()
+        if lib_id is not None:
+            clauses.append("i.library_id = ?")
+            params.append(lib_id)
+
         cat = self.cat_combo.currentText()
         if cat != "All Categories":
             clauses.append("i.category = ?")
@@ -915,7 +1152,100 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
 
+    @staticmethod
+    def _normalize_remote_item(it: dict[str, Any]) -> dict[str, Any]:
+        prog_page = int(it.get("progress_page") or 0)
+        return {
+            "id": int(it["id"]),
+            "library_id": int(it.get("library_id") or 1),
+            "rel_path": str(it.get("rel_path") or f"remote/{it['id']}"),
+            "name": str(it.get("name") or it.get("title") or f"item_{it['id']}"),
+            "is_dir": 1 if it.get("is_dir") else 0,
+            "media_type": str(it.get("media_type") or "comic"),
+            "size_bytes": int(it.get("size_bytes") or 0),
+            "fingerprint": "",
+            "source": str(it.get("source") or "remote"),
+            "source_id": str(it.get("source_id") or ""),
+            "gid": None,
+            "token": "",
+            "title": str(it.get("title") or it.get("name") or ""),
+            "alt_title": str(it.get("alt_title") or ""),
+            "series": str(it.get("series") or ""),
+            "volume": str(it.get("volume") or ""),
+            "number": str(it.get("number") or ""),
+            "category": str(it.get("category") or ""),
+            "summary": str(it.get("summary") or ""),
+            "publisher": str(it.get("publisher") or ""),
+            "isbn": str(it.get("isbn") or ""),
+            "language_iso": str(it.get("language_iso") or ""),
+            "rtl": it.get("rtl"),
+            "age_rating": str(it.get("age_rating") or ""),
+            "posted": int(it.get("posted") or 0),
+            "rating": float(it.get("rating") or 0.0),
+            "filecount": int(it.get("page_count") or 0),
+            "artists_text": str(it.get("artists_text") or ""),
+            "urls_json": json.dumps(it.get("urls") or [], ensure_ascii=False),
+            "favorite": 1 if it.get("favorite") else 0,
+            "hidden": 1 if it.get("hidden") else 0,
+            "last_page": max(0, prog_page - 1) if prog_page > 0 else 0,
+        }
+
+    def _refresh_results_remote(self) -> None:
+        if self.remote_client is None:
+            return
+        sort_key = _REMOTE_SORT_MAP.get(self.sort_combo.currentText(), "posted_desc")
+        cat = self.cat_combo.currentText()
+        try:
+            data = self.remote_client.list_items(
+                library_id=self._selected_library_id(),
+                category="" if cat == "All Categories" else cat,
+                q=self.search_input.text().strip(),
+                include_tags=sorted(self.include_tags),
+                exclude_tags=sorted(self.exclude_tags),
+                fav_only=self.chk_fav_only.isChecked(),
+                include_hidden=self.chk_show_hidden.isChecked(),
+                sort=sort_key,
+                limit=self._remote_limit,
+                offset=self._remote_offset,
+            )
+        except RemoteClientError as exc:
+            self.status_bar.showMessage(f"Remote error: {exc}", 8000)
+            return
+
+        self._remote_total = int(data.get("total") or 0)
+        rows = [self._normalize_remote_item(r) for r in (data.get("items") or [])]
+        self.model.set_rows(rows)
+
+        show_pager = self._remote_total > self._remote_limit or self._remote_offset > 0
+        self.remote_pager.setVisible(show_pager)
+        if show_pager:
+            start = self._remote_offset + 1 if rows else 0
+            end = self._remote_offset + len(rows)
+            self.lbl_remote_page.setText(f"{start:,}–{end:,} of {self._remote_total:,}")
+            self.btn_remote_prev.setEnabled(self._remote_offset > 0)
+            self.btn_remote_next.setEnabled(
+                self._remote_offset + self._remote_limit < self._remote_total
+            )
+
+        total_bytes = sum(r["size_bytes"] for r in rows)
+        self.status_bar.showMessage(
+            f"[Remote] Showing {len(rows):,} of {self._remote_total:,} items ({fmt_bytes(total_bytes)})"
+        )
+
+        if rows and (
+            self._info_item is None or self.model.find_row_by_rel(self._info_item["rel_path"]) < 0
+        ):
+            self._populate_info_pane(rows[0])
+        elif not rows:
+            self._populate_info_pane(None)
+
+        self.refresh_facets_only()
+
     def refresh_results(self) -> None:
+        if self._is_remote():
+            self._refresh_results_remote()
+            return
+        self.remote_pager.setVisible(False)
         where_sql, params = self._build_where()
         sort_map = {
             "Posted (Newest)": "i.posted DESC, i.id DESC",
@@ -934,7 +1264,8 @@ class MainWindow(QtWidgets.QMainWindow):
                    i.title, i.alt_title, i.series, i.volume, i.number,
                    i.category, i.summary, i.language_iso, i.rtl, i.age_rating,
                    i.posted, i.rating, i.filecount, i.artists_text, i.urls_json,
-                   COALESCE(uf.favorite, 0), COALESCE(uf.hidden, 0), COALESCE(uf.last_page, 0)
+                   COALESCE(uf.favorite, 0), COALESCE(uf.hidden, 0), COALESCE(uf.last_page, 0),
+                   COALESCE(i.media_type, 'comic')
             FROM items i
             LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
             {where_sql}
@@ -971,6 +1302,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "favorite",
             "hidden",
             "last_page",
+            "media_type",
         )
         rows = [dict(zip(cols, r, strict=True)) for r in raw_rows]
         self.model.set_rows(rows)
@@ -993,12 +1325,27 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_facets_only()
 
     def _sync_category_dropdown(self) -> None:
-        cats = [
-            r[0]
-            for r in self.conn.execute(
-                "SELECT DISTINCT category FROM items WHERE category IS NOT NULL AND category != '' ORDER BY category COLLATE NOCASE;"
-            )
-        ]
+        lib_id = self._selected_library_id()
+        if self._is_remote() and self.remote_client is not None:
+            try:
+                cats = self.remote_client.list_categories(library_id=lib_id)
+            except RemoteClientError:
+                cats = []
+        elif lib_id is not None:
+            cats = [
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT DISTINCT category FROM items WHERE library_id = ? AND category IS NOT NULL AND category != '' ORDER BY category COLLATE NOCASE;",
+                    (lib_id,),
+                )
+            ]
+        else:
+            cats = [
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT DISTINCT category FROM items WHERE category IS NOT NULL AND category != '' ORDER BY category COLLATE NOCASE;"
+                )
+            ]
         desired = ["All Categories", *cats]
         current_items = [self.cat_combo.itemText(i) for i in range(self.cat_combo.count())]
         if desired == current_items:
@@ -1016,30 +1363,45 @@ class MainWindow(QtWidgets.QMainWindow):
     def refresh_facets_only(self) -> None:
         ns = self.ns_combo.currentText()
         q = self.tag_filter_input.text().strip().lower()
-        f_clauses: list[str] = []
-        f_params: list[str] = []
-        if ns != "All Tags":
-            f_clauses.append("it.ns = ?")
-            f_params.append(ns)
-        if q:
-            f_clauses.append("it.full_tag LIKE ?")
-            f_params.append(f"%{q}%")
-        f_where = ("WHERE " + " AND ".join(f_clauses)) if f_clauses else ""
 
-        cur = self.conn.cursor()
-        cur.execute("CREATE TEMP TABLE IF NOT EXISTS _matched (id INTEGER PRIMARY KEY);")
-        facet_rows = cur.execute(
-            f"""
-            SELECT it.full_tag, it.tag, COUNT(*) AS cnt
-            FROM item_tags it
-            JOIN _matched m ON m.id = it.item_id
-            {f_where}
-            GROUP BY it.full_tag
-            ORDER BY cnt DESC, it.full_tag ASC
-            LIMIT 500
-            """,
-            f_params,
-        ).fetchall()
+        if self._is_remote() and self.remote_client is not None:
+            try:
+                remote_tags = self.remote_client.list_tags(
+                    library_id=self._selected_library_id(),
+                    ns="" if ns == "All Tags" else ns,
+                    q=q,
+                    limit=300,
+                )
+                facet_rows = [
+                    (str(t["full_tag"]), str(t["tag"]), int(t["count"])) for t in remote_tags
+                ]
+            except RemoteClientError:
+                facet_rows = []
+        else:
+            f_clauses: list[str] = []
+            f_params: list[str] = []
+            if ns != "All Tags":
+                f_clauses.append("it.ns = ?")
+                f_params.append(ns)
+            if q:
+                f_clauses.append("it.full_tag LIKE ?")
+                f_params.append(f"%{q}%")
+            f_where = ("WHERE " + " AND ".join(f_clauses)) if f_clauses else ""
+
+            cur = self.conn.cursor()
+            cur.execute("CREATE TEMP TABLE IF NOT EXISTS _matched (id INTEGER PRIMARY KEY);")
+            facet_rows = cur.execute(
+                f"""
+                SELECT it.full_tag, it.tag, COUNT(*) AS cnt
+                FROM item_tags it
+                JOIN _matched m ON m.id = it.item_id
+                {f_where}
+                GROUP BY it.full_tag
+                ORDER BY cnt DESC, it.full_tag ASC
+                LIMIT 500
+                """,
+                f_params,
+            ).fetchall()
 
         self.facet_tree.setUpdatesEnabled(False)
         self.facet_tree.clear()
@@ -1133,7 +1495,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_info_thumbnail(self, item: dict[str, Any]) -> None:
         if not self.chk_hover_thumb.isChecked():
             return
-        abs_p = self._abs_item_path(item["rel_path"])
+        abs_p = "" if self._is_remote() else self._abs_item_path(item["rel_path"])
         pix = self.thumb_mgr.get_pixmap(item["id"], item["rel_path"], abs_p)
         if pix and not pix.isNull():
             target = QtCore.QSize(max(180, self.info_thumb_label.width() - 8), 340)
@@ -1174,8 +1536,33 @@ class MainWindow(QtWidgets.QMainWindow):
 
         for b in btns:
             b.setEnabled(True)
+        if self._is_remote():
+            self.btn_info_dir.setEnabled(False)
         self.btn_info_fav.setChecked(bool(item["favorite"]))
         self.btn_info_hide.setChecked(bool(item["hidden"]))
+
+        remote_tags: list[tuple[str, str, str]] | None = None
+        if self._is_remote() and self.remote_client is not None:
+            iid = int(item["id"])
+            detail = self._remote_detail_cache.get(iid)
+            if detail is None:
+                with contextlib.suppress(RemoteClientError):
+                    detail = self.remote_client.get_item_detail(iid)
+                    self._remote_detail_cache[iid] = detail
+                    while len(self._remote_detail_cache) > 64:
+                        self._remote_detail_cache.popitem(last=False)
+            else:
+                self._remote_detail_cache.move_to_end(iid)
+            if detail is not None:
+                item = dict(item)
+                item["summary"] = str(detail.get("summary") or "")
+                item["source"] = str(detail.get("source") or item.get("source") or "remote")
+                item["source_id"] = str(detail.get("source_id") or "")
+                item["urls_json"] = json.dumps(detail.get("urls") or [], ensure_ascii=False)
+                remote_tags = [
+                    (str(t["ns"]), str(t["tag"]), str(t["full_tag"]))
+                    for t in (detail.get("tags") or [])
+                ]
 
         if self.info_panel.isVisible() and self.chk_hover_thumb.isChecked():
             self._update_info_thumbnail(item)
@@ -1233,9 +1620,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_info_links.setText("")
             self.lbl_info_links.setVisible(False)
 
-        tags = self.conn.execute(
-            "SELECT ns, tag, full_tag FROM item_tags WHERE item_id = ?;", (item["id"],)
-        ).fetchall()
+        if remote_tags is not None:
+            tags = remote_tags
+        elif self._is_remote():
+            tags = []
+        else:
+            tags = self.conn.execute(
+                "SELECT ns, tag, full_tag FROM item_tags WHERE item_id = ?;", (item["id"],)
+            ).fetchall()
         ns_rank = {ns: idx for idx, ns in enumerate(NS_ORDER)}
         tags.sort(key=lambda t: (ns_rank.get(t[0], 99), t[2]))
 
@@ -1260,17 +1652,53 @@ class MainWindow(QtWidgets.QMainWindow):
             self._record_search_history(self.search_input.text())
         mode = mode_override or self.config["ui"].get("open_mode", "tab")
         rel = item["rel_path"]
-        abs_p = self._abs_item_path(rel)
-        if not os.path.exists(abs_p):
-            QtWidgets.QMessageBox.warning(self, "Missing File", f"Path not found:\n{abs_p}")
+        mtype = str(item.get("media_type") or "comic").lower()
+
+        # Reflowable EPUBs open externally (local) or in web reader / external app (remote)
+        if mtype == "epub":
+            if self._is_remote() and self.remote_client is not None:
+                box = QtWidgets.QMessageBox(self)
+                box.setWindowTitle("Open EPUB")
+                box.setText(f"How would you like to read '{item.get('title') or item['name']}'?")
+                btn_web = box.addButton(
+                    "Open Web Reader", QtWidgets.QMessageBox.ButtonRole.AcceptRole
+                )
+                btn_dl = box.addButton(
+                    "Download && Open Externally", QtWidgets.QMessageBox.ButtonRole.ActionRole
+                )
+                box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+                box.exec()
+                if box.clickedButton() == btn_web:
+                    QtGui.QDesktopServices.openUrl(QtCore.QUrl(f"{self.remote_client.server_url}/"))
+                elif box.clickedButton() == btn_dl:
+                    self.open_externally(item)
+                return
+            self.open_externally(item)
             return
 
-        frow = self.conn.execute(
-            "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;", (rel,)
-        ).fetchone()
         item_copy = dict(item)
-        if frow:
-            item_copy["favorite"], item_copy["hidden"], item_copy["last_page"] = frow
+        source_obj: Any | None = None
+        if self._is_remote() and self.remote_client is not None:
+            abs_p = f"{self.remote_client.server_url}/api/items/{item['id']}/download"
+            if (mode == "tab" and rel not in self._viewer_tabs) or (
+                mode != "tab" and rel not in self._viewer_windows
+            ):
+                source_obj = RemoteGallerySource(
+                    self.remote_client,
+                    int(item["id"]),
+                    item_name=str(item.get("name") or ""),
+                    media_type=mtype,
+                )
+        else:
+            abs_p = self._abs_item_path(rel)
+            if not os.path.exists(abs_p):
+                QtWidgets.QMessageBox.warning(self, "Missing File", f"Path not found:\n{abs_p}")
+                return
+            frow = self.conn.execute(
+                "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;", (rel,)
+            ).fetchone()
+            if frow:
+                item_copy["favorite"], item_copy["hidden"], item_copy["last_page"] = frow
 
         if mode == "tab":
             if rel in self._viewer_tabs:
@@ -1279,7 +1707,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.tabs.setCurrentIndex(idx)
                     self._viewer_tabs[rel].setFocus()
                     return
-            viewer = ViewerWidget(item_copy, abs_p, self.config, is_tab=True)
+            viewer = ViewerWidget(item_copy, abs_p, self.config, is_tab=True, source=source_obj)
             viewer.flags_changed.connect(self._on_viewer_flags_changed)
             viewer.last_page_changed.connect(self._on_last_page_changed)
             viewer.pop_out_requested.connect(self._pop_out_viewer_tab)
@@ -1301,7 +1729,7 @@ class MainWindow(QtWidgets.QMainWindow):
             w.raise_()
             w.activateWindow()
             return
-        viewer = ViewerWidget(item_copy, abs_p, self.config, is_tab=False)
+        viewer = ViewerWidget(item_copy, abs_p, self.config, is_tab=False, source=source_obj)
         viewer.flags_changed.connect(self._on_viewer_flags_changed)
         viewer.last_page_changed.connect(self._on_last_page_changed)
         win = ViewerWindow(viewer)
@@ -1391,23 +1819,49 @@ class MainWindow(QtWidgets.QMainWindow):
         super().keyPressEvent(event)
 
     # ---- Flags & Last-Read Persistence ----
+    def _find_item_meta_by_rel(self, rel_path: str) -> tuple[int | None, int]:
+        row_idx = self.model.find_row_by_rel(rel_path)
+        if row_idx >= 0:
+            row = self.model.get_row(row_idx)
+            if row:
+                return int(row["id"]), int(row.get("filecount") or 0)
+        if self._info_item and self._info_item["rel_path"] == rel_path:
+            return int(self._info_item["id"]), int(self._info_item.get("filecount") or 0)
+        if rel_path in self._viewer_tabs:
+            v = self._viewer_tabs[rel_path]
+            return int(v.item["id"]), v.source.page_count()
+        if rel_path in self._viewer_windows:
+            v = self._viewer_windows[rel_path].viewer
+            return int(v.item["id"]), v.source.page_count()
+        return None, 0
+
     def _persist_flags(self, rel_path: str, fav: int, hid: int) -> None:
-        fp_row = self.conn.execute(
-            "SELECT fingerprint FROM items WHERE rel_path = ?;", (rel_path,)
-        ).fetchone()
-        fp = fp_row[0] if fp_row and fp_row[0] else ""
-        self.conn.execute(
-            """
-            INSERT INTO user_flags (rel_path, favorite, hidden, fingerprint)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(rel_path) DO UPDATE SET
-                favorite = excluded.favorite,
-                hidden = excluded.hidden,
-                fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint)
-            """,
-            (rel_path, int(fav), int(hid), fp),
-        )
-        self.conn.commit()
+        if self._is_remote() and self.remote_client is not None:
+            iid, _ = self._find_item_meta_by_rel(rel_path)
+            if iid is None:
+                return
+            try:
+                self.remote_client.set_flags(iid, favorite=bool(fav), hidden=bool(hid))
+            except RemoteClientError as exc:
+                self.status_bar.showMessage(f"Failed to update remote flags: {exc}", 6000)
+                return
+        else:
+            fp_row = self.conn.execute(
+                "SELECT fingerprint FROM items WHERE rel_path = ?;", (rel_path,)
+            ).fetchone()
+            fp = fp_row[0] if fp_row and fp_row[0] else ""
+            self.conn.execute(
+                """
+                INSERT INTO user_flags (rel_path, favorite, hidden, fingerprint)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    favorite = excluded.favorite,
+                    hidden = excluded.hidden,
+                    fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint)
+                """,
+                (rel_path, int(fav), int(hid), fp),
+            )
+            self.conn.commit()
 
         row_idx = self.model.find_row_by_rel(rel_path)
         if row_idx >= 0:
@@ -1433,8 +1887,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._persist_flags(rel_path, fav, hid)
 
     def _on_last_page_changed(self, rel_path: str, page_idx: int) -> None:
-        self._pending_last_pages[rel_path] = int(page_idx)
-        self._last_page_timer.start()
+        if self._is_remote():
+            iid, total = self._find_item_meta_by_rel(rel_path)
+            if iid is not None:
+                self._pending_remote_pages[iid] = (int(page_idx), max(0, total))
+                self._last_page_timer.start()
+        else:
+            self._pending_last_pages[rel_path] = int(page_idx)
+            self._last_page_timer.start()
         row_idx = self.model.find_row_by_rel(rel_path)
         if row_idx >= 0:
             row = self.model.get_row(row_idx)
@@ -1442,6 +1902,22 @@ class MainWindow(QtWidgets.QMainWindow):
                 row["last_page"] = int(page_idx)
 
     def _flush_last_pages(self) -> None:
+        if self._pending_remote_pages and self.remote_client is not None:
+            rbatch = list(self._pending_remote_pages.items())
+            self._pending_remote_pages.clear()
+            for iid, (page_idx, total) in rbatch:
+                page_num = page_idx + 1
+                pct = min(100.0, round((page_num / total) * 100.0, 2)) if total > 0 else 0.0
+                with contextlib.suppress(RemoteClientError):
+                    self.remote_client.save_progress(
+                        iid,
+                        page=page_num,
+                        total_pages=total,
+                        location=f"page:{page_num}",
+                        progress_pct=pct,
+                        completed=total > 0 and page_num >= total,
+                    )
+
         if not self._pending_last_pages:
             return
         batch = list(self._pending_last_pages.items())
@@ -1488,6 +1964,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- External Actions & Context Menu ----
     def open_externally(self, item: dict[str, Any]) -> None:
+        if self._is_remote() and self.remote_client is not None:
+            self.status_bar.showMessage(f"Downloading '{item.get('title') or item['name']}'...")
+            QtWidgets.QApplication.processEvents()
+            try:
+                if not self._remote_tmp_dir or not os.path.isdir(self._remote_tmp_dir):
+                    self._remote_tmp_dir = tempfile.mkdtemp(prefix="ps_remote_dl_")
+                path = self.remote_client.download_item_to_file(
+                    int(item["id"]),
+                    self._remote_tmp_dir,
+                    fallback_name=str(item.get("name") or ""),
+                )
+            except RemoteClientError as exc:
+                self.status_bar.showMessage(f"Download failed: {exc}", 6000)
+                QtWidgets.QMessageBox.warning(self, "Download Failed", str(exc))
+                return
+            self.status_bar.showMessage(f"Opened downloaded file: {os.path.basename(path)}", 5000)
+            if not open_with_system(path):
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+            return
+
         path = self._abs_item_path(item["rel_path"])
         if not os.path.exists(path):
             QtWidgets.QMessageBox.warning(self, "Missing File", f"Path not found:\n{path}")
@@ -1496,6 +1992,8 @@ class MainWindow(QtWidgets.QMainWindow):
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
 
     def reveal_item(self, item: dict[str, Any]) -> None:
+        if self._is_remote():
+            return
         path = self._abs_item_path(item["rel_path"])
         if not os.path.exists(path):
             QtWidgets.QMessageBox.warning(self, "Missing File", f"Path not found:\n{path}")
@@ -1513,13 +2011,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._info_item is None or self._info_item["rel_path"] != row["rel_path"]:
             self._populate_info_pane(row)
 
+        remote = self._is_remote()
         menu = QtWidgets.QMenu(self)
         act_tab = menu.addAction("Open in Tab")
         act_win = menu.addAction("Open in Separate Window")
         menu.addSeparator()
-        act_ext = menu.addAction("Open Externally (Default App)")
+        act_ext = menu.addAction(
+            "Download & Open Externally" if remote else "Open Externally (Default App)"
+        )
         act_reveal = menu.addAction("Show in Folder")
-        act_copy = menu.addAction("Copy Full Path")
+        act_reveal.setEnabled(not remote)
+        act_copy = menu.addAction("Copy Remote Download URL" if remote else "Copy Full Path")
         menu.addSeparator()
         keys = self._get_keys()
         fav_k = keys.get("toggle_fav") or ""
@@ -1531,10 +2033,18 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         act_hide = menu.addAction(f"Unhide{hide_hint}" if row["hidden"] else f"Hide{hide_hint}")
 
-        quick_tags = self.conn.execute(
-            "SELECT full_tag FROM item_tags WHERE item_id = ? AND ns IN ('artist', 'character', 'parody') ORDER BY ns, tag;",
-            (row["id"],),
-        ).fetchall()
+        if remote:
+            cached = self._remote_detail_cache.get(int(row["id"])) or {}
+            quick_tags = [
+                (str(t["full_tag"]),)
+                for t in (cached.get("tags") or [])
+                if t.get("ns") in ("author", "artist", "character", "parody")
+            ]
+        else:
+            quick_tags = self.conn.execute(
+                "SELECT full_tag FROM item_tags WHERE item_id = ? AND ns IN ('author', 'artist', 'character', 'parody') ORDER BY ns, tag;",
+                (row["id"],),
+            ).fetchall()
         quick_map: dict[QtGui.QAction, str] = {}
         if quick_tags:
             menu.addSeparator()
@@ -1555,7 +2065,11 @@ class MainWindow(QtWidgets.QMainWindow):
         elif chosen == act_reveal:
             self.reveal_item(row)
         elif chosen == act_copy:
-            QtWidgets.QApplication.clipboard().setText(self._abs_item_path(row["rel_path"]))
+            if remote and self.remote_client is not None:
+                copy_txt = f"{self.remote_client.server_url}/api/items/{row['id']}/download"
+            else:
+                copy_txt = self._abs_item_path(row["rel_path"])
+            QtWidgets.QApplication.clipboard().setText(copy_txt)
         elif chosen == act_fav:
             self._persist_flags(row["rel_path"], 0 if row["favorite"] else 1, int(row["hidden"]))
         elif chosen == act_hide:
@@ -1587,5 +2101,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._config_save_timer.stop()
             self._save_current_config()
         self._flush_last_pages()
+        if self._remote_tmp_dir and os.path.isdir(self._remote_tmp_dir):
+            shutil.rmtree(self._remote_tmp_dir, ignore_errors=True)
         self.conn.close()
         super().closeEvent(event)

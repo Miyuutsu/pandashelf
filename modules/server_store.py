@@ -47,7 +47,8 @@ def list_libraries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             l.id, l.slug, l.name, l.root_dir, l.lib_type, l.series_mode,
             l.enabled, l.last_scanned,
             (SELECT COUNT(*) FROM items i WHERE i.library_id = l.id) AS item_count,
-            (SELECT COUNT(*) FROM series s WHERE s.library_id = l.id) AS series_count
+            (SELECT COUNT(*) FROM series s WHERE s.library_id = l.id) AS series_count,
+            l.external_providers_json
         FROM libraries l
         WHERE l.enabled = 1
         ORDER BY l.id ASC;
@@ -65,6 +66,7 @@ def list_libraries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "last_scanned": int(r[7]),
             "item_count": int(r[8]),
             "series_count": int(r[9]),
+            "external_providers": _safe_json_loads(r[10], []),
         }
         for r in rows
     ]
@@ -200,6 +202,7 @@ def list_items(
     library_id: int | None = None,
     series_id: int | None = None,
     media_type: str = "",
+    category: str = "",
     q: str = "",
     include_tags: list[str] | None = None,
     exclude_tags: list[str] | None = None,
@@ -225,6 +228,11 @@ def list_items(
     if clean_mtype:
         where.append("i.media_type = ?")
         params.append(clean_mtype)
+
+    clean_cat = category.strip()
+    if clean_cat:
+        where.append("i.category = ?")
+        params.append(clean_cat)
 
     if fav_only:
         where.append("COALESCE(uf.favorite, 0) = 1")
@@ -413,6 +421,23 @@ def get_item_detail(
         )
     ]
     return item
+
+
+def list_categories(
+    conn: sqlite3.Connection,
+    *,
+    library_id: int | None = None,
+) -> list[str]:
+    where = ["category IS NOT NULL", "category != ''"]
+    params: list[Any] = []
+    if library_id is not None:
+        where.append("library_id = ?")
+        params.append(library_id)
+    rows = conn.execute(
+        f"SELECT DISTINCT category FROM items WHERE {' AND '.join(where)} ORDER BY category COLLATE NOCASE;",
+        params,
+    ).fetchall()
+    return [str(r[0]) for r in rows]
 
 
 def list_tags(
