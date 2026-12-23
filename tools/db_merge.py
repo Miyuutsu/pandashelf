@@ -9,6 +9,8 @@ from typing import Any
 
 from modules.config import AppPaths
 
+_SUPPORTED_TABLES = {"gallery", "tag", "gid_tid", "thumbnail", "torrent"}
+
 
 def _iter_mysql_tuples(
     first_chunk: str, file_iter: Iterator[str], expected_cols: int
@@ -278,6 +280,8 @@ def _stream_sql_dump(conn: sqlite3.Connection, sql_path: str) -> None:
         return
     print(f"[*] Streaming SQL dump: {sql_path}")
     cur = conn.cursor()
+    table_cols_cache: dict[str, list[str]] = {}
+    warned_tables: set[str] = set()
     row_counter = 0
     with open(sql_path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -286,19 +290,28 @@ def _stream_sql_dump(conn: sqlite3.Connection, sql_path: str) -> None:
             parts = line.split("`")
             table = parts[1] if len(parts) > 1 else None
             val_idx = line.find("VALUES")
-            if not table or val_idx == -1:
+            if not table or table not in _SUPPORTED_TABLES or val_idx == -1:
                 continue
             hdr = line[:val_idx]
             c_start, c_end = hdr.find("("), hdr.find(")")
-            if c_start == -1 or c_end == -1:
-                continue
-            cols = [c.strip(" `") for c in hdr[c_start + 1 : c_end].split(",")]
-            sql = _upsert_sql_for_table(table, cols)
+            inferred_cols = False
+            if c_start != -1 and c_end != -1 and c_end > c_start:
+                cols = [c.strip(" `") for c in hdr[c_start + 1 : c_end].split(",")]
+            else:
+                if table not in table_cols_cache:
+                    table_cols_cache[table] = [
+                        str(r[1]) for r in cur.execute(f"PRAGMA table_info(`{table}`);")
+                    ]
+                cols = table_cols_cache[table]
+                inferred_cols = True
+            sql = _upsert_sql_for_table(table, cols) if cols else None
             if not sql:
                 continue
             batch: list[tuple[Any, ...]] = []
+            stmt_rows = 0
             for row in _iter_mysql_tuples(line[val_idx + 6 :], f, len(cols)):
                 batch.append(row)
+                stmt_rows += 1
                 row_counter += 1
                 if len(batch) >= 10000:
                     cur.executemany(sql, batch)
@@ -306,6 +319,12 @@ def _stream_sql_dump(conn: sqlite3.Connection, sql_path: str) -> None:
                     print(f"    ({table}) {row_counter:,} rows...", end="\r")
             if batch:
                 cur.executemany(sql, batch)
+            if inferred_cols and stmt_rows == 0 and table not in warned_tables:
+                warned_tables.add(table)
+                print(
+                    f"\n[WARN] {os.path.basename(sql_path)}: INSERT INTO `{table}` has no column "
+                    f"list and did not match target schema ({len(cols)} cols) — rows skipped."
+                )
     conn.commit()
     print(f"    Finished {os.path.basename(sql_path)}: {row_counter:,} rows.          ")
 

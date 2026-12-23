@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import threading
@@ -117,6 +118,14 @@ def _parse_sort_order(rec: MetadataRecord) -> float:
     return 0.0
 
 
+def _rel_dir_stem(rel_path: str, is_dir: bool) -> tuple[str, str]:
+    norm = rel_path.replace("\\", "/").strip("/")
+    parent = posixpath.dirname(norm)
+    base = posixpath.basename(norm)
+    stem = base if is_dir else os.path.splitext(base)[0]
+    return parent, stem
+
+
 def _discover_gallery_entries(
     lib: LibraryConfig, paths: AppPaths
 ) -> list[tuple[str, str, str, bool, int, int | None]]:
@@ -192,6 +201,18 @@ def _discover_book_entries(
     return entries
 
 
+def _subtree_has_books_or_archives(root_dir: str, subdirs: list[str]) -> bool:
+    for sub in subdirs:
+        for _, dnames, fnames in os.walk(os.path.join(root_dir, sub)):
+            dnames[:] = [d for d in dnames if not d.startswith(".")]
+            for fn in fnames:
+                if fn.startswith(".") or fn.endswith((".aria2", ".tmp")):
+                    continue
+                if os.path.splitext(fn)[1].lower() in (BOOK_EXTS | _ALL_ARCHIVE_EXTS):
+                    return True
+    return False
+
+
 def _discover_mixed_entries(
     lib: LibraryConfig, paths: AppPaths
 ) -> list[tuple[str, str, str, bool, int, int | None]]:
@@ -251,8 +272,13 @@ def _discover_mixed_entries(
         ]
         direct_media = [fn for fn in clean_files if os.path.splitext(fn)[1].lower() in _MEDIA_EXTS]
 
-        # Treat a folder of loose images (with no nested books/archives) as one gallery item
-        if os.path.abspath(root) != root_abs and direct_media and not direct_items:
+        # Treat a folder of loose images as one gallery only if no subfolder holds books/archives
+        if (
+            os.path.abspath(root) != root_abs
+            and direct_media
+            and not direct_items
+            and (not dirs or not _subtree_has_books_or_archives(root, dirs))
+        ):
             rel = make_library_rel_path(root, paths, lib)
             entries.append((rel, root, os.path.basename(root), True, rst.st_mtime_ns, None))
             dirs[:] = []
@@ -311,7 +337,9 @@ def _build_provider_config(
     return {**config, "providers": pcfg}
 
 
-def _sync_library_series(conn: sqlite3.Connection, lib_id: int, lib_type: str) -> None:
+def sync_library_series(
+    conn: sqlite3.Connection, lib_id: int, lib_type: str, series_mode: str = "auto"
+) -> None:
     cur = conn.cursor()
     rows = cur.execute(
         """
@@ -328,7 +356,9 @@ def _sync_library_series(conn: sqlite3.Connection, lib_id: int, lib_type: str) -
     for row in rows:
         iid, name, title, alt_title, series_name, summary, publisher, sort_order = row
         s_title = str(series_name or "").strip()
-        if not s_title and lib_type == "book":
+        if series_mode == "flat":
+            s_title = ""
+        elif not s_title and lib_type == "book" and series_mode != "metadata_only":
             s_title = str(title or name or "").strip()
         if not s_title:
             ungrouped_ids.append(int(iid))
@@ -446,6 +476,67 @@ def _sync_library_series(conn: sqlite3.Connection, lib_id: int, lib_type: str) -
             cur.execute(f"DELETE FROM series WHERE id IN ({qm});", chunk)
 
 
+_sync_library_series = sync_library_series
+
+
+def _capture_removed_state(
+    lcur: sqlite3.Cursor, removed_rows: list[tuple[int, str, int, str]]
+) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], str]]:
+    """Captures progress, locks, locked values, and tags for removed items before deletion."""
+    by_rel: dict[str, dict[str, Any]] = {}
+    stem_counts: dict[tuple[str, str], int] = defaultdict(int)
+    stem_to_rel: dict[tuple[str, str], str] = {}
+
+    for old_id, old_rel, old_is_dir, old_fp in removed_rows:
+        norm_rel = old_rel.replace("\\", "/")
+        dstem = _rel_dir_stem(norm_rel, bool(old_is_dir))
+        stem_counts[dstem] += 1
+        stem_to_rel[dstem] = norm_rel
+
+        prog = lcur.execute(
+            """
+            SELECT user_id, page, total_pages, location, progress_pct, completed, updated_at
+            FROM reading_progress
+            WHERE item_id = ?;
+            """,
+            (old_id,),
+        ).fetchall()
+        locks = lcur.execute(
+            "SELECT field_name, locked_at FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
+            (old_id,),
+        ).fetchall()
+        flag_row = lcur.execute(
+            "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;",
+            (norm_rel,),
+        ).fetchone()
+        prev_fields = lcur.execute(
+            f"SELECT {', '.join(_LOCKABLE_ITEM_FIELDS)}, artists_text, urls_json, extra_json "
+            "FROM items WHERE id = ?;",
+            (old_id,),
+        ).fetchone()
+        prev_tags = (
+            lcur.execute(
+                "SELECT ns, tag, full_tag FROM item_tags WHERE item_id = ?;", (old_id,)
+            ).fetchall()
+            if any(str(f[0]) == "tags" for f in locks)
+            else []
+        )
+
+        by_rel[norm_rel] = {
+            "old_id": old_id,
+            "rel_path": norm_rel,
+            "fingerprint": old_fp or "",
+            "progress": prog,
+            "locks": locks,
+            "flag": flag_row,
+            "prev_fields": prev_fields,
+            "prev_tags": prev_tags,
+        }
+
+    unique_stems = {k: v for k, v in stem_to_rel.items() if stem_counts[k] == 1}
+    return by_rel, unique_stems
+
+
 def index_libraries(
     paths: AppPaths,
     config: dict[str, Any],
@@ -540,18 +631,35 @@ def index_libraries(
                     )
 
             disk_rel_set = {e[0] for e in raw_entries}
-            removed_ids = [
-                int(row[0])
+            removed_rows = [
+                (int(row[0]), str(row[1]), int(row[2] or 0), str(row[3] or ""))
                 for row in lcur.execute(
-                    "SELECT id, rel_path FROM items WHERE library_id = ?;", (lib_id,)
+                    "SELECT id, rel_path, is_dir, fingerprint FROM items WHERE library_id = ?;",
+                    (lib_id,),
                 )
                 if row[1].replace("\\", "/") not in disk_rel_set
             ]
-            if removed_ids:
+            removed_state_by_rel: dict[str, dict[str, Any]] = {}
+            removed_unique_stems: dict[tuple[str, str], str] = {}
+            removed_by_fp: dict[str, str] = {}
+            if removed_rows:
+                removed_state_by_rel, removed_unique_stems = _capture_removed_state(
+                    lcur, removed_rows
+                )
+                for rrel, info in removed_state_by_rel.items():
+                    if info["fingerprint"]:
+                        removed_by_fp[info["fingerprint"]] = rrel
+
+                removed_ids = [r[0] for r in removed_rows]
                 for i in range(0, len(removed_ids), 900):
                     chunk = removed_ids[i : i + 900]
                     qm = ",".join("?" for _ in chunk)
                     lcur.execute(f"DELETE FROM item_tags WHERE item_id IN ({qm});", chunk)
+                    lcur.execute(f"DELETE FROM reading_progress WHERE item_id IN ({qm});", chunk)
+                    lcur.execute(
+                        f"DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id IN ({qm});",
+                        chunk,
+                    )
                     lcur.execute(f"DELETE FROM items WHERE id IN ({qm});", chunk)
                 local_conn.commit()
                 total_removed += len(removed_ids)
@@ -566,7 +674,7 @@ def index_libraries(
                 to_process_raw.append(e)
 
             if not to_process_raw:
-                _sync_library_series(local_conn, lib_id, lib.lib_type)
+                sync_library_series(local_conn, lib_id, lib.lib_type, lib.series_mode)
                 lcur.execute(
                     "UPDATE libraries SET last_scanned = ? WHERE id = ?;",
                     (int(time.time()), lib_id),
@@ -608,6 +716,24 @@ def index_libraries(
                         series_mode=lib.series_mode,
                     )
                 )
+
+            # Match newly added items to removed items (same fingerprint or same-dir stem after repack)
+            migrated_from: dict[str, dict[str, Any]] = {}
+            if removed_state_by_rel:
+                new_stem_counts: dict[tuple[str, str], int] = defaultdict(int)
+                for it in disk_items:
+                    new_stem_counts[_rel_dir_stem(it.rel_path, it.is_dir)] += 1
+
+                for it in disk_items:
+                    matched_old_rel = ""
+                    if it.fingerprint and it.fingerprint in removed_by_fp:
+                        matched_old_rel = removed_by_fp.pop(it.fingerprint)
+                    else:
+                        dstem = _rel_dir_stem(it.rel_path, it.is_dir)
+                        if new_stem_counts[dstem] == 1 and dstem in removed_unique_stems:
+                            matched_old_rel = removed_unique_stems.pop(dstem)
+                    if matched_old_rel and matched_old_rel in removed_state_by_rel:
+                        migrated_from[it.rel_path] = removed_state_by_rel.pop(matched_old_rel)
 
             # Carry over user_flags across renamed/moved files via fingerprint
             if want_fp:
@@ -722,11 +848,13 @@ def index_libraries(
                 creators = sorted({val for ns, val in rec.tags if ns in ("artist", "author")})
                 artists_text = ", ".join(creators[:6]) + ("..." if len(creators) > 6 else "")
                 rtl_int = None if rec.rtl is None else (1 if rec.rtl else 0)
-                gid_int = (
-                    int(rec.source_id)
-                    if (rec.source == "ehentai" and rec.source_id.isdigit())
-                    else None
-                )
+                raw_extra_gid = rec.extra.get("gid")
+                if isinstance(raw_extra_gid, int) and raw_extra_gid > 0:
+                    gid_int: int | None = raw_extra_gid
+                elif rec.source == "ehentai" and rec.source_id.isdigit():
+                    gid_int = int(rec.source_id)
+                else:
+                    gid_int = None
                 sort_order = _parse_sort_order(rec)
 
                 values: dict[str, Any] = {
@@ -746,20 +874,62 @@ def index_libraries(
                     "isbn": rec.isbn,
                     "sort_order": sort_order,
                 }
+                merged_urls = list(rec.urls)
+                merged_extra = dict(rec.extra)
 
-                # Preserve any user-locked fields on existing items
+                # Preserve any user-locked fields and external_ids on existing or repacked items
+                mig = migrated_from.get(it.rel_path)
                 prev_row = lcur.execute(
-                    f"SELECT id, {', '.join(_LOCKABLE_ITEM_FIELDS)} FROM items WHERE rel_path = ?;",
+                    f"SELECT id, {', '.join(_LOCKABLE_ITEM_FIELDS)}, artists_text, urls_json, extra_json "
+                    "FROM items WHERE rel_path = ?;",
                     (it.rel_path,),
                 ).fetchone()
+
                 locked: set[str] = set()
+                prev_field_tuple: tuple[Any, ...] | None = None
                 if prev_row:
                     locked = item_locks.get(int(prev_row[0]), set())
-                    if locked:
-                        prev_vals = dict(zip(_LOCKABLE_ITEM_FIELDS, prev_row[1:], strict=True))
-                        for fld in locked:
-                            if fld in values:
-                                values[fld] = prev_vals[fld]
+                    prev_field_tuple = prev_row[1:]
+                elif mig is not None:
+                    locked = {str(f[0]) for f in mig["locks"]}
+                    prev_field_tuple = mig["prev_fields"]
+
+                if prev_field_tuple is not None:
+                    n_lock = len(_LOCKABLE_ITEM_FIELDS)
+                    prev_vals = dict(
+                        zip(_LOCKABLE_ITEM_FIELDS, prev_field_tuple[:n_lock], strict=True)
+                    )
+                    prev_artists_text = str(prev_field_tuple[n_lock] or "")
+                    prev_urls_json = str(prev_field_tuple[n_lock + 1] or "[]")
+                    prev_extra_json = str(prev_field_tuple[n_lock + 2] or "{}")
+
+                    for fld in locked:
+                        if fld in values:
+                            values[fld] = prev_vals[fld]
+                    if "tags" in locked:
+                        artists_text = prev_artists_text
+
+                    with contextlib.suppress(ValueError, TypeError):
+                        prev_extra = json.loads(prev_extra_json)
+                        if (
+                            isinstance(prev_extra, dict)
+                            and isinstance(prev_extra.get("external_ids"), dict)
+                            and "external_ids" not in merged_extra
+                        ):
+                            merged_extra["external_ids"] = prev_extra["external_ids"]
+                            for info in prev_extra["external_ids"].values():
+                                u = (
+                                    str(info.get("url") or "").strip()
+                                    if isinstance(info, dict)
+                                    else ""
+                                )
+                                if u and u not in merged_urls:
+                                    merged_urls.append(u)
+                    if not merged_urls:
+                        with contextlib.suppress(ValueError, TypeError):
+                            prev_u = json.loads(prev_urls_json)
+                            if isinstance(prev_u, list) and prev_u:
+                                merged_urls = [str(u) for u in prev_u if u]
 
                 lcur.execute(
                     """
@@ -820,7 +990,7 @@ def index_libraries(
                         rec.source or "local",
                         rec.source_id,
                         gid_int,
-                        str(rec.extra.get("token") or ""),
+                        str(merged_extra.get("token") or ""),
                         values["title"],
                         values["alt_title"],
                         values["alt_title"],
@@ -836,9 +1006,9 @@ def index_libraries(
                         values["rating"],
                         int(rec.page_count or 0),
                         artists_text,
-                        json.dumps(rec.urls, ensure_ascii=False),
-                        json.dumps(rec.extra, ensure_ascii=False),
-                        str(rec.extra.get("info_hash") or ""),
+                        json.dumps(merged_urls, ensure_ascii=False),
+                        json.dumps(merged_extra, ensure_ascii=False),
+                        str(merged_extra.get("info_hash") or ""),
                         lib_id,
                         media_type,
                         values["publisher"],
@@ -851,6 +1021,50 @@ def index_libraries(
                         "SELECT id FROM items WHERE rel_path = ?;", (it.rel_path,)
                     ).fetchone()[0]
                 )
+
+                # Re-attach migrated flags, progress, and locks from repacked/renamed predecessor
+                if mig is not None:
+                    if mig["flag"] is not None:
+                        fav, hid, lp = mig["flag"]
+                        lcur.execute(
+                            """
+                            INSERT OR REPLACE INTO user_flags
+                                (rel_path, favorite, hidden, last_page, fingerprint)
+                            VALUES (?, ?, ?, ?, ?);
+                            """,
+                            (it.rel_path, fav, hid, lp, it.fingerprint),
+                        )
+                        lcur.execute(
+                            "DELETE FROM user_flags WHERE rel_path = ?;", (mig["rel_path"],)
+                        )
+                    if mig["progress"]:
+                        lcur.executemany(
+                            """
+                            INSERT OR REPLACE INTO reading_progress (
+                                user_id, item_id, rel_path, page, total_pages,
+                                location, progress_pct, completed, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            [
+                                (uid, item_id, it.rel_path, pg, tot, loc, pct, done, upd)
+                                for uid, pg, tot, loc, pct, done, upd in mig["progress"]
+                            ],
+                        )
+                    if mig["locks"]:
+                        lcur.executemany(
+                            """
+                            INSERT OR REPLACE INTO metadata_locks
+                                (entity_type, entity_id, field_name, locked_at)
+                            VALUES ('item', ?, ?, ?);
+                            """,
+                            [(item_id, fn, lat) for fn, lat in mig["locks"]],
+                        )
+                    if "tags" in locked and mig["prev_tags"]:
+                        lcur.executemany(
+                            "INSERT OR IGNORE INTO item_tags (item_id, ns, tag, full_tag) "
+                            "VALUES (?, ?, ?, ?);",
+                            [(item_id, ns, tg, ft) for ns, tg, ft in mig["prev_tags"]],
+                        )
 
                 if "tags" not in locked:
                     lcur.execute("DELETE FROM item_tags WHERE item_id = ?;", (item_id,))
@@ -869,7 +1083,7 @@ def index_libraries(
                 total_indexed += 1
 
             emit(f"[{lib.name}] Grouping series...")
-            _sync_library_series(local_conn, lib_id, lib.lib_type)
+            sync_library_series(local_conn, lib_id, lib.lib_type, lib.series_mode)
             lcur.execute(
                 "UPDATE libraries SET last_scanned = ? WHERE id = ?;",
                 (int(time.time()), lib_id),

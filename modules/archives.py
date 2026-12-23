@@ -1,6 +1,7 @@
-"""Read-only random-access reader for folders, ZIP/CBZ, RAR/CBR, 7Z/CB7, and nested archives."""
+"""Read-only random-access reader for folders, ZIP/CBZ, RAR/CBR, 7Z/CB7, PDF, and nested archives."""
 
 import contextlib
+import importlib.util
 import io
 import os
 import re
@@ -15,7 +16,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
-from modules.config import ARCHIVE_EXTS, IMAGE_EXTS, VIDEO_EXTS, ZIP_EXTS
+from modules.config import ARCHIVE_EXTS, IMAGE_EXTS, PDF_EXTS, VIDEO_EXTS, ZIP_EXTS
+from modules.ebooks import read_pdf_metadata, render_pdf_page_bytes
 from modules.utils import clean_archive_basename, natural_path_key
 
 BSDTAR_GLOB_RE = re.compile(r"([\\\[\]\*\?])")
@@ -448,6 +450,7 @@ class GallerySource:
       - Folders (recursing subdirectories and nested archives)
       - .zip/.cbz (cached central directory + lock-free os.pread reads)
       - .rar/.cbr/.7z/.cb7 (multi-tool fallback: unrar / bsdtar / 7z)
+      - .pdf (rendered per page via pypdfium2 when installed)
       - Single image/video files
     """
 
@@ -491,6 +494,10 @@ class GallerySource:
             return
 
         ext = os.path.splitext(self.abs_path)[1].lower()
+        if ext in PDF_EXTS:
+            self._open_pdf()
+            return
+
         if ext in ZIP_EXTS or zipfile.is_zipfile(self.abs_path):
             if zipfile.is_zipfile(self.abs_path):
                 self._open_zip()
@@ -515,6 +522,29 @@ class GallerySource:
             return
 
         self.error = f"Unsupported file type: {ext or '(none)'}"
+
+    def _open_pdf(self) -> None:
+        if importlib.util.find_spec("pypdfium2") is None:
+            self.error = (
+                "PDF viewing requires pypdfium2.\n"
+                "Install it with: uv sync --extra server  (or: uv sync --all-extras)"
+            )
+            return
+        meta = read_pdf_metadata(self.abs_path)
+        page_count = int(meta.get("page_count") or 0)
+        if page_count <= 0:
+            self.error = f"Failed to read PDF or PDF has no pages:\n{self.abs_path}"
+            return
+        self.entries = [
+            {
+                "src": "pdf",
+                "page_index": idx,
+                "display": f"Page {idx + 1}",
+                "ext": ".jpg",
+                "is_video": False,
+            }
+            for idx in range(page_count)
+        ]
 
     def _open_dir(self) -> None:
         raw: list[dict[str, Any]] = []
@@ -691,6 +721,14 @@ class GallerySource:
         ent = self.entries[index]
         src = ent["src"]
 
+        if src == "pdf":
+            return render_pdf_page_bytes(
+                self.abs_path,
+                page_index=int(ent["page_index"]),
+                max_size=(2000, 2800),
+                fmt="JPEG",
+            )
+
         if src == "file":
             try:
                 with open(ent["path"], "rb") as f:
@@ -756,6 +794,8 @@ class GallerySource:
                 self._temp_dir = tempfile.TemporaryDirectory(prefix="pandashelf_")
             bn = clean_archive_basename(ent["display"])
             safe_bn = re.sub(r"[^A-Za-z0-9._-]", "_", bn) or f"page_{index}{ent['ext']}"
+            if not os.path.splitext(safe_bn)[1]:
+                safe_bn += ent["ext"]
             out_path = os.path.join(self._temp_dir.name, f"{index:05d}_{safe_bn}")
         data = self.read_raw_bytes(index)
         if not data:
@@ -775,6 +815,20 @@ class GallerySource:
         if not (0 <= index < len(self.entries)):
             return {"image": QtGui.QImage(), "kind": "image", "display": "", "index": index}
         ent = self.entries[index]
+        if ent["src"] == "pdf":
+            data = render_pdf_page_bytes(
+                self.abs_path,
+                page_index=int(ent["page_index"]),
+                max_size=max_size or (2000, 2800),
+                fmt="JPEG",
+            )
+            img, _ = _decode_image_bytes(data, ".jpg", max_size=max_size)
+            return {
+                "image": img,
+                "kind": "image",
+                "display": ent["display"],
+                "index": index,
+            }
         if ent["is_video"]:
             preview = QtGui.QImage()
             if ent["src"] == "file":

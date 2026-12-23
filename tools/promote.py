@@ -9,11 +9,21 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
-from modules.config import AppPaths, make_library_rel_path
+from modules.config import AppPaths, LibraryConfig, make_library_rel_path, resolve_libraries
 from modules.database import open_master_ro
 from modules.providers import compute_fingerprint
 from modules.state_db import init_ledger_db, init_pipeline_db, upsert_ledger_record
 from modules.utils import COLLISION_GID_RE, fmt_bytes
+
+
+def _find_completed_library(paths: AppPaths, config: dict[str, Any] | None) -> LibraryConfig | None:
+    if not config:
+        return None
+    comp_real = os.path.realpath(paths.completed_dir)
+    for lib in resolve_libraries(config, paths):
+        if os.path.realpath(lib.root_dir) == comp_real:
+            return lib
+    return None
 
 
 def get_payload_stats(path: str) -> tuple[int, int]:
@@ -87,6 +97,8 @@ def promote_single_item(
     expected_files: int,
     compute_fp: bool = True,
     dry_run: bool = False,
+    config: dict[str, Any] | None = None,
+    comp_lib: LibraryConfig | None = None,
 ) -> tuple[str, str]:
     """
     Verifies and promotes a single finished download.
@@ -134,7 +146,8 @@ def promote_single_item(
     if verified:
         is_dir = os.path.isdir(dst_path)
         fp = compute_fingerprint(dst_path, is_dir)[0] if compute_fp else ""
-        rel_final = make_library_rel_path(dst_path, paths)
+        lib = comp_lib if comp_lib is not None else _find_completed_library(paths, config)
+        rel_final = make_library_rel_path(dst_path, paths, lib)
         upsert_ledger_record(
             lconn,
             {
@@ -218,6 +231,7 @@ def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         print("[✓] No completed (non-.aria2) items waiting in Downloads/.")
         return
 
+    comp_lib = _find_completed_library(paths, config)
     pconn = init_pipeline_db(paths.pipeline_db)
     lconn = init_ledger_db(paths.ledger_db)
 
@@ -313,6 +327,7 @@ def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             expected_files=int(exp_f or 0),
             compute_fp=compute_fp,
             dry_run=args.dry_run,
+            comp_lib=comp_lib,
         )
         counts[outcome] += 1
         if outcome != "completed" or args.verbose:

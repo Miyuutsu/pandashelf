@@ -17,7 +17,7 @@ services:
       - ./data:/data:rw
       - ./deploy/pandashelf.container.toml:/config/pandashelf.toml:ro
       # Mount your media roots read-only so the web backend can never alter library files:
-      - /mnt/tv2/data/PandaBrowser/Completed:/media/completed:ro
+      - /path/to/Completed:/media/completed:ro
       # - /path/to/your/books:/media/books:ro
     security_opt:
       - no-new-privileges:true

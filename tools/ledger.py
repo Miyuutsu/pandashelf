@@ -9,7 +9,13 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
-from modules.config import AppPaths, make_library_rel_path, resolve_library_path
+from modules.config import (
+    AppPaths,
+    LibraryConfig,
+    make_library_rel_path,
+    resolve_libraries,
+    resolve_library_path,
+)
 from modules.database import open_master_ro
 from modules.providers import compute_fingerprint
 from modules.state_db import (
@@ -18,6 +24,16 @@ from modules.state_db import (
     upsert_ledger_record,
 )
 from modules.utils import COLLISION_GID_RE, fmt_bytes, get_path_size
+
+
+def _find_completed_library(
+    paths: AppPaths, libraries: tuple[LibraryConfig, ...]
+) -> LibraryConfig | None:
+    comp_real = os.path.realpath(paths.completed_dir)
+    for lib in libraries:
+        if os.path.realpath(lib.root_dir) == comp_real:
+            return lib
+    return None
 
 
 def _count_files_and_size(abs_path: str, is_dir: bool) -> tuple[int, int]:
@@ -38,7 +54,9 @@ def _count_files_and_size(abs_path: str, is_dir: bool) -> tuple[int, int]:
     return total_size, total_files
 
 
-def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
+def _discover_completed(
+    paths: AppPaths, comp_lib: LibraryConfig | None = None
+) -> list[dict[str, Any]]:
     """Discovers all gallery payloads in Completed/ and Completed/_collisions/gid_*/."""
     items: list[dict[str, Any]] = []
     with os.scandir(paths.completed_dir) as top_iter:
@@ -61,7 +79,7 @@ def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
                                     is_d = payload.is_dir()
                                 except OSError:
                                     continue
-                                rel = make_library_rel_path(payload.path, paths)
+                                rel = make_library_rel_path(payload.path, paths, comp_lib)
                                 items.append(
                                     {
                                         "rel_path": rel,
@@ -80,7 +98,7 @@ def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
                 is_d = entry.is_dir()
             except OSError:
                 continue
-            rel = make_library_rel_path(entry.path, paths)
+            rel = make_library_rel_path(entry.path, paths, comp_lib)
             items.append(
                 {
                     "rel_path": rel,
@@ -174,14 +192,15 @@ def _load_audit_csv(paths: AppPaths) -> dict[str, tuple[int | None, str, int, in
     return out
 
 
-def _seed_ledger(paths: AppPaths, args: Any) -> None:
+def _seed_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...], args: Any) -> None:
     if not os.path.isdir(paths.completed_dir):
         print(f"[ERROR] Completed directory not found: {paths.completed_dir}")
         return
 
+    comp_lib = _find_completed_library(paths, libraries)
     t0 = time.monotonic()
     print(f"[*] Scanning {paths.completed_dir} (read-only)...")
-    items = _discover_completed(paths)
+    items = _discover_completed(paths, comp_lib)
     print(f"    Found {len(items):,} items on disk.")
     if not items:
         return
@@ -409,7 +428,7 @@ def _seed_ledger(paths: AppPaths, args: Any) -> None:
     print(f"Total ledger records  : {total_in_db:,} (elapsed {time.monotonic() - t0:.2f}s)")
 
 
-def _verify_ledger(paths: AppPaths) -> None:
+def _verify_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...]) -> None:
     if not os.path.isfile(paths.ledger_db):
         print(f"[ERROR] Ledger DB not found: {paths.ledger_db}")
         return
@@ -423,7 +442,7 @@ def _verify_ledger(paths: AppPaths) -> None:
     present = 0
     missing: list[str] = []
     for _, rel_path, _, _, _ in rows:
-        abs_p = resolve_library_path(paths, rel_path)
+        abs_p = resolve_library_path(paths, rel_path, libraries)
         if os.path.exists(abs_p):
             present += 1
         else:
@@ -462,10 +481,11 @@ def _stats_ledger(paths: AppPaths) -> None:
     print("By state   :", dict(by_pkg.most_common()))
 
 
-def run_ledger(paths: AppPaths, _config: dict[str, Any], args: Any) -> None:
+def run_ledger(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
+    libraries = resolve_libraries(config, paths)
     if args.action == "seed":
-        _seed_ledger(paths, args)
+        _seed_ledger(paths, libraries, args)
     elif args.action == "verify":
-        _verify_ledger(paths)
+        _verify_ledger(paths, libraries)
     elif args.action == "stats":
         _stats_ledger(paths)

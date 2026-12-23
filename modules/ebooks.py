@@ -2,11 +2,13 @@
 
 import contextlib
 import html
+import html.entities
 import io
 import mimetypes
 import os
 import posixpath
 import re
+import threading
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -31,6 +33,9 @@ _COVER_IMG_SRC_RE = re.compile(
     r"""(?:src|xlink:href|href)\s*=\s*["']([^"']+\.(?:jpe?g|png|webp|gif|avif))["']""",
     re.IGNORECASE,
 )
+_NAMED_ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]+);")
+_XML_BUILTIN_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
+_PDFIUM_LOCK = threading.Lock()
 
 # Retailer / edition tags stripped from filenames and ignored as publisher hints
 _NOISE_BRACKETS = {
@@ -81,6 +86,31 @@ def _clean_html_text(raw: str) -> str:
     text = _HTML_TAG_RE.sub(" ", raw)
     text = html.unescape(text)
     return _WS_RE.sub(" ", text).strip()
+
+
+def _normalize_xhtml_entities(data: bytes) -> bytes | None:
+    """Replaces HTML named entities (e.g. &nbsp;, &mdash;) with numeric XML refs if valid XML."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    def _sub(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in _XML_BUILTIN_ENTITIES:
+            return match.group(0)
+        cp = html.entities.name2codepoint.get(name)
+        return f"&#{cp};" if cp is not None else match.group(0)
+
+    fixed = _NAMED_ENTITY_RE.sub(_sub, text)
+    if fixed == text:
+        return None
+    fixed_bytes = fixed.encode("utf-8")
+    try:
+        ET.fromstring(fixed_bytes)
+    except ET.ParseError:
+        return None
+    return fixed_bytes
 
 
 def _parse_iso_date(raw: str) -> int:
@@ -637,12 +667,16 @@ def read_epub_member(abs_path: str, member_path: str) -> tuple[bytes, str] | Non
         if mime is None:
             guessed, _ = mimetypes.guess_type(resolved)
             mime = guessed or "application/octet-stream"
-        # Fall back to text/html if a quirky .xhtml file isn't strictly well-formed XML
+        # Preserve application/xhtml+xml for EPUB 2 files with HTML named entities; only fall back on broken XML
         if ext == ".xhtml":
             try:
                 ET.fromstring(data)
             except ET.ParseError:
-                mime = "text/html; charset=utf-8"
+                normalized = _normalize_xhtml_entities(data)
+                if normalized is not None:
+                    data = normalized
+                else:
+                    mime = "text/html; charset=utf-8"
         return data, mime
     return None
 
@@ -654,31 +688,34 @@ def read_pdf_metadata(abs_path: str) -> dict[str, Any]:
     except ImportError:
         return {}
 
-    pdf = None
-    try:
-        pdf = pdfium.PdfDocument(abs_path)
-        raw_meta = pdf.get_metadata_dict(skip_empty=True)
-        out: dict[str, Any] = {
-            "title": str(raw_meta.get("Title") or "").strip(),
-            "authors": [
-                a.strip() for a in re.split(r"[;,]", str(raw_meta.get("Author") or "")) if a.strip()
-            ],
-            "summary": str(raw_meta.get("Subject") or "").strip(),
-            "subjects": [
-                k.strip()
-                for k in re.split(r"[;,]", str(raw_meta.get("Keywords") or ""))
-                if k.strip()
-            ],
-            "posted": _parse_pdf_date(str(raw_meta.get("CreationDate") or "")),
-            "page_count": len(pdf),
-        }
-        return out
-    except Exception:
-        return {}
-    finally:
-        if pdf is not None:
-            with contextlib.suppress(Exception):
-                pdf.close()
+    with _PDFIUM_LOCK:
+        pdf = None
+        try:
+            pdf = pdfium.PdfDocument(abs_path)
+            raw_meta = pdf.get_metadata_dict(skip_empty=True)
+            out: dict[str, Any] = {
+                "title": str(raw_meta.get("Title") or "").strip(),
+                "authors": [
+                    a.strip()
+                    for a in re.split(r"[;,]", str(raw_meta.get("Author") or ""))
+                    if a.strip()
+                ],
+                "summary": str(raw_meta.get("Subject") or "").strip(),
+                "subjects": [
+                    k.strip()
+                    for k in re.split(r"[;,]", str(raw_meta.get("Keywords") or ""))
+                    if k.strip()
+                ],
+                "posted": _parse_pdf_date(str(raw_meta.get("CreationDate") or "")),
+                "page_count": len(pdf),
+            }
+            return out
+        except Exception:
+            return {}
+        finally:
+            if pdf is not None:
+                with contextlib.suppress(Exception):
+                    pdf.close()
 
 
 def render_pdf_page_bytes(
@@ -693,20 +730,30 @@ def render_pdf_page_bytes(
     except ImportError:
         return b""
 
-    pdf = None
-    page = None
-    bitmap = None
-    try:
-        pdf = pdfium.PdfDocument(abs_path)
-        if not (0 <= page_index < len(pdf)):
+    with _PDFIUM_LOCK:
+        pdf = None
+        page = None
+        bitmap = None
+        try:
+            pdf = pdfium.PdfDocument(abs_path)
+            if not (0 <= page_index < len(pdf)):
+                return b""
+            page = pdf[page_index]
+            pw, ph = page.get_size()
+            scale = 1.5
+            if max_size is not None and pw > 0 and ph > 0:
+                scale = max(0.25, min(3.0, max_size[0] / pw, max_size[1] / ph))
+            bitmap = page.render(scale=scale)
+            pil_img = bitmap.to_pil()
+        except Exception:
             return b""
-        page = pdf[page_index]
-        pw, ph = page.get_size()
-        scale = 1.5
-        if max_size is not None and pw > 0 and ph > 0:
-            scale = max(0.25, min(3.0, max_size[0] / pw, max_size[1] / ph))
-        bitmap = page.render(scale=scale)
-        pil_img = bitmap.to_pil()
+        finally:
+            for obj in (bitmap, page, pdf):
+                if obj is not None:
+                    with contextlib.suppress(Exception):
+                        obj.close()
+
+    try:
         if fmt.upper() == "JPEG" and pil_img.mode != "RGB":
             pil_img = pil_img.convert("RGB")
         buf = io.BytesIO()
@@ -717,11 +764,6 @@ def render_pdf_page_bytes(
         return buf.getvalue()
     except Exception:
         return b""
-    finally:
-        for obj in (bitmap, page, pdf):
-            if obj is not None:
-                with contextlib.suppress(Exception):
-                    obj.close()
 
 
 def _clean_folder_name(name: str) -> str:

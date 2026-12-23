@@ -17,18 +17,28 @@ from plugins.files_sqlite import init_files_db, upsert_entry
 def run_export_manifest(paths: AppPaths, _config: dict[str, Any], args: Any) -> None:
     if not os.path.isfile(paths.local_db):
         print(
-            f"[ERROR] Local library DB not found: {paths.local_db}. Run pandashelf.py once to index."
+            f"[ERROR] Local library DB not found: {paths.local_db}. "
+            "Run `pandashelf_cli.py scan` or `pandashelf_ui.py` once to index."
         )
         return
 
     t0 = time.monotonic()
     conn = open_master_ro(paths.local_db)
+    avail_cols = {r[1] for r in conn.execute("PRAGMA table_info(items);")}
+
+    def _opt(col: str, default_sql: str) -> str:
+        return col if col in avail_cols else default_sql
+
     items = conn.execute(
-        """
+        f"""
         SELECT id, rel_path, name, fingerprint, source, source_id,
                title, alt_title, series, volume, number,
                category, summary, language_iso, rtl, posted,
-               rating, filecount, age_rating, urls_json, extra_json
+               rating, filecount, age_rating, urls_json, extra_json,
+               {_opt("publisher", "''")},
+               {_opt("isbn", "''")},
+               {_opt("media_type", "'comic'")},
+               {_opt("sort_order", "0.0")}
         FROM items
         ORDER BY rel_path;
         """
@@ -88,6 +98,10 @@ def run_export_manifest(paths: AppPaths, _config: dict[str, Any], args: Any) -> 
                     "rating": row[16],
                     "page_count": row[17],
                     "age_rating": row[18],
+                    "publisher": row[21],
+                    "isbn": row[22],
+                    "media_type": row[23],
+                    "sort_order": row[24],
                     "urls": urls,
                     "tags": tags_by_item.get(iid, []),
                     "extra": extra,
@@ -125,6 +139,10 @@ def run_export_manifest(paths: AppPaths, _config: dict[str, Any], args: Any) -> 
                     ("rating", row[16]),
                     ("page_count", row[17]),
                     ("age_rating", row[18]),
+                    ("publisher", row[21]),
+                    ("isbn", row[22]),
+                    ("media_type", row[23]),
+                    ("sort_order", row[24]),
                     ("urls", urls),
                     ("tags", tags_by_item.get(iid, [])),
                     ("extra", extra),

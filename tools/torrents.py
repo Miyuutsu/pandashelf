@@ -22,7 +22,7 @@ HEX40_RE = re.compile(r"^[a-fA-F0-9]{40}\.torrent$")
 
 
 def index_torrent_pools(paths: AppPaths, workers: int = 4, quiet: bool = False) -> int:
-    """Incrementally indexes all configured paths.torrent_dirs into pipeline.sqlite."""
+    """Incrementally indexes all configured paths.torrent_dirs (recursively) into pipeline.sqlite."""
     pconn = init_pipeline_db(paths.pipeline_db)
     pcur = pconn.cursor()
 
@@ -37,19 +37,35 @@ def index_torrent_pools(paths: AppPaths, workers: int = 4, quiet: bool = False) 
     for pool_prio, tdir in enumerate(paths.torrent_dirs):
         if not tdir or not os.path.isdir(tdir):
             continue
-        with os.scandir(tdir) as it:
-            for entry in it:
-                if not entry.is_file() or not entry.name.endswith(".torrent"):
+        visited_dirs: set[tuple[int, int]] = set()
+        for root, dirs, files in os.walk(tdir, followlinks=True):
+            try:
+                rst = os.stat(root)
+                dir_id = (rst.st_dev, rst.st_ino)
+                if dir_id in visited_dirs:
+                    dirs[:] = []
                     continue
+                visited_dirs.add(dir_id)
+            except OSError:
+                dirs[:] = []
+                continue
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for fn in files:
+                if not fn.endswith(".torrent"):
+                    continue
+                full = os.path.join(root, fn)
                 try:
-                    st = entry.stat()
+                    if not os.path.isfile(full):
+                        continue
+                    st = os.stat(full)
                 except OSError:
                     continue
-                abs_p = os.path.abspath(entry.path)
-                active_paths[abs_p] = pool_prio
-                prev = cached.get(abs_p)
-                if prev != (st.st_mtime_ns, st.st_size):
-                    to_parse.append((abs_p, pool_prio))
+                abs_p = os.path.abspath(full)
+                if abs_p not in active_paths:
+                    active_paths[abs_p] = pool_prio
+                    prev = cached.get(abs_p)
+                    if prev != (st.st_mtime_ns, st.st_size):
+                        to_parse.append((abs_p, pool_prio))
 
     stale_paths = [p for p in cached if p not in active_paths]
     if stale_paths:

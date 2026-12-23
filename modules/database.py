@@ -281,9 +281,11 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
 
 
 def sync_libraries_table(conn: sqlite3.Connection, libraries: Iterable[Any]) -> dict[str, int]:
-    """Upserts configured LibraryConfig objects into the libraries table and returns {slug: id}."""
+    """Upserts configured LibraryConfig objects, disables removed slugs, and returns {slug: id}."""
     mapping: dict[str, int] = {}
+    configured_slugs: list[str] = []
     for lib in libraries:
+        configured_slugs.append(lib.slug)
         ext_json = json.dumps(list(getattr(lib, "external_providers", ())), ensure_ascii=False)
         conn.execute(
             """
@@ -312,5 +314,15 @@ def sync_libraries_table(conn: sqlite3.Connection, libraries: Iterable[Any]) -> 
         row = conn.execute("SELECT id FROM libraries WHERE slug = ?;", (lib.slug,)).fetchone()
         if row:
             mapping[lib.slug] = int(row[0])
+
+    if configured_slugs:
+        qm = ",".join("?" for _ in configured_slugs)
+        conn.execute(
+            f"UPDATE libraries SET enabled = 0 WHERE slug NOT IN ({qm}) AND enabled != 0;",
+            configured_slugs,
+        )
+    else:
+        conn.execute("UPDATE libraries SET enabled = 0 WHERE enabled != 0;")
+
     conn.commit()
     return mapping

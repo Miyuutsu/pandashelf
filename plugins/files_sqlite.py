@@ -36,6 +36,10 @@ def init_files_db(db_path: str) -> sqlite3.Connection:
             rating REAL DEFAULT 0.0,
             page_count INTEGER DEFAULT 0,
             age_rating TEXT DEFAULT '',
+            publisher TEXT DEFAULT '',
+            isbn TEXT DEFAULT '',
+            media_type TEXT DEFAULT '',
+            sort_order REAL DEFAULT 0.0,
             urls_json TEXT DEFAULT '[]',
             extra_json TEXT DEFAULT '{}'
         );
@@ -58,6 +62,17 @@ def init_files_db(db_path: str) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_entries_fp ON entries(fingerprint);
         CREATE INDEX IF NOT EXISTS idx_entry_tags_entry ON entry_tags(entry_id);
     """)
+
+    existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(entries);")}
+    for col, col_def in (
+        ("publisher", "TEXT DEFAULT ''"),
+        ("isbn", "TEXT DEFAULT ''"),
+        ("media_type", "TEXT DEFAULT ''"),
+        ("sort_order", "REAL DEFAULT 0.0"),
+    ):
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {col_def};")
+
     conn.commit()
     return conn
 
@@ -85,6 +100,10 @@ def upsert_entry(conn: sqlite3.Connection, rec: dict[str, Any]) -> int:
     if series == title:
         series = ""
 
+    sort_order = 0.0
+    with contextlib.suppress(TypeError, ValueError):
+        sort_order = float(rec.get("sort_order") or 0.0)
+
     cur = conn.cursor()
     cur.execute(
         """
@@ -92,8 +111,9 @@ def upsert_entry(conn: sqlite3.Connection, rec: dict[str, Any]) -> int:
             path, filename, fingerprint, source, source_id,
             title, alt_title, series, volume, number,
             category, summary, language_iso, rtl, posted,
-            rating, page_count, age_rating, urls_json, extra_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            rating, page_count, age_rating, publisher, isbn,
+            media_type, sort_order, urls_json, extra_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             filename = excluded.filename,
             fingerprint = excluded.fingerprint,
@@ -112,6 +132,10 @@ def upsert_entry(conn: sqlite3.Connection, rec: dict[str, Any]) -> int:
             rating = excluded.rating,
             page_count = excluded.page_count,
             age_rating = excluded.age_rating,
+            publisher = excluded.publisher,
+            isbn = excluded.isbn,
+            media_type = excluded.media_type,
+            sort_order = excluded.sort_order,
             urls_json = excluded.urls_json,
             extra_json = excluded.extra_json
         """,
@@ -134,6 +158,10 @@ def upsert_entry(conn: sqlite3.Connection, rec: dict[str, Any]) -> int:
             float(rec.get("rating") or 0.0),
             int(rec.get("page_count") or 0),
             str(rec.get("age_rating") or ""),
+            str(rec.get("publisher") or ""),
+            str(rec.get("isbn") or ""),
+            str(rec.get("media_type") or ""),
+            sort_order,
             json.dumps(urls, ensure_ascii=False),
             json.dumps(extra, ensure_ascii=False),
         ),
@@ -187,7 +215,8 @@ class Provider(MetadataProvider):
         conn = open_master_ro(self.paths.files_db)
         cur = conn.cursor()
 
-        cols = (
+        avail = {r[1] for r in cur.execute("PRAGMA table_info(entries);")}
+        wanted_cols = (
             "id",
             "path",
             "filename",
@@ -207,13 +236,20 @@ class Provider(MetadataProvider):
             "rating",
             "page_count",
             "age_rating",
+            "publisher",
+            "isbn",
+            "media_type",
+            "sort_order",
             "urls_json",
             "extra_json",
         )
+        cols = [c for c in wanted_cols if c in avail]
         col_sql = ", ".join(cols)
         rows_by_id: dict[int, dict[str, Any]] = {}
 
         def fetch_by(field_name: str, values: list[str]) -> None:
+            if field_name not in avail:
+                return
             uniq = list({v for v in values if v})
             for i in range(0, len(uniq), 900):
                 chunk = uniq[i : i + 900]
@@ -253,43 +289,52 @@ class Provider(MetadataProvider):
         for eid, d in rows_by_id.items():
             urls: list[str] = []
             with contextlib.suppress(Exception):
-                parsed_u = json.loads(d["urls_json"] or "[]")
+                parsed_u = json.loads(d.get("urls_json") or "[]")
                 if isinstance(parsed_u, list):
                     urls = [str(u) for u in parsed_u if u]
 
             extra: dict[str, Any] = {}
             with contextlib.suppress(Exception):
-                parsed_e = json.loads(d["extra_json"] or "{}")
+                parsed_e = json.loads(d.get("extra_json") or "{}")
                 if isinstance(parsed_e, dict):
                     extra = parsed_e
+            if d.get("media_type"):
+                extra.setdefault("media_type", str(d["media_type"]))
 
-            rtl_val = None if d["rtl"] is None else bool(d["rtl"])
+            sort_order = 0.0
+            with contextlib.suppress(TypeError, ValueError):
+                sort_order = float(d.get("sort_order") or 0.0)
+
+            rtl_val = None if d.get("rtl") is None else bool(d["rtl"])
             rec = MetadataRecord(
-                source=d["source"] or "",
-                source_id=d["source_id"] or "",
-                title=d["title"] or "",
-                alt_title=d["alt_title"] or "",
-                series=d["series"] or "",
-                volume=d["volume"] or "",
-                number=d["number"] or "",
-                category=d["category"] or "",
-                summary=d["summary"] or "",
-                language_iso=d["language_iso"] or "",
+                source=d.get("source") or "",
+                source_id=d.get("source_id") or "",
+                title=d.get("title") or "",
+                alt_title=d.get("alt_title") or "",
+                series=d.get("series") or "",
+                volume=d.get("volume") or "",
+                number=d.get("number") or "",
+                category=d.get("category") or "",
+                summary=d.get("summary") or "",
+                language_iso=d.get("language_iso") or "",
                 rtl=rtl_val,
-                posted=int(d["posted"] or 0),
-                rating=float(d["rating"] or 0.0),
-                page_count=int(d["page_count"] or 0),
-                age_rating=d["age_rating"] or "",
+                posted=int(d.get("posted") or 0),
+                rating=float(d.get("rating") or 0.0),
+                page_count=int(d.get("page_count") or 0),
+                age_rating=d.get("age_rating") or "",
+                publisher=str(d.get("publisher") or ""),
+                isbn=str(d.get("isbn") or ""),
+                sort_order=sort_order,
                 urls=urls,
                 tags=tags_by_entry.get(eid, set()),
                 extra=extra,
             )
 
-            if d["path"]:
+            if d.get("path"):
                 self._by_path[str(d["path"]).replace("\\", "/")] = rec
-            if d["fingerprint"]:
+            if d.get("fingerprint"):
                 self._by_fp[str(d["fingerprint"])] = rec
-            if d["filename"]:
+            if d.get("filename"):
                 self._by_name.setdefault(str(d["filename"]), rec)
 
     def resolve(self, item: DiskItem) -> MetadataRecord | None:

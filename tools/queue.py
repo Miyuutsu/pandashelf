@@ -532,6 +532,7 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         seen_name_sizes[nm].add(sz)
 
     # Write human-readable inspection logs (never parsed by scripts)
+    pruned_stale = 0
     if not args.dry_run:
         if resume_filtered:
             lp = resolve_log_path(paths.logs_dir, None, "resume_filtered_out.txt")
@@ -563,6 +564,25 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             )
         else:
             pcur.execute("DELETE FROM queue_items WHERE status = 'pending';")
+
+        # Prune stalled / missing-torrent rows that no longer pass [filters] or were acquired
+        pcur.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS _active_queue_hashes (info_hash TEXT PRIMARY KEY);"
+        )
+        pcur.execute("DELETE FROM _active_queue_hashes;")
+        if queue_rows:
+            pcur.executemany(
+                "INSERT OR IGNORE INTO _active_queue_hashes (info_hash) VALUES (?);",
+                [(r["info_hash"],) for r in queue_rows],
+            )
+        pcur.execute(
+            """
+            DELETE FROM queue_items
+            WHERE (status = 'stalled' OR (status = 'skipped' AND last_error = 'missing .torrent'))
+              AND info_hash NOT IN (SELECT info_hash FROM _active_queue_hashes);
+            """
+        )
+        pruned_stale = max(0, int(pcur.rowcount or 0))
 
         pcur.executemany(
             """
@@ -638,6 +658,8 @@ def run_queue(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     print(f"Total queued payload            : {len(queue_rows):,} items ({fmt_bytes(total_bytes)})")
     if live_status_str:
         print(f"Live queue_items statuses       : {live_status_str}")
+    if pruned_stale:
+        print(f"Pruned stale stalled/skipped    : {pruned_stale:,}")
     print(f"Skipped (already acquired)      : {skipped_acquired:,} GIDs")
     print(f"Skipped (older in chain)        : {skipped_superseded:,} GIDs")
     print(f"Newer DB replacements available : {len(newer_urls):,} (logged to logs/)")

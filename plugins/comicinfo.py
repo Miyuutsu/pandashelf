@@ -3,13 +3,20 @@
 import calendar
 import contextlib
 import os
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
+from typing import Any
 
 from modules.archives import _list_cli_archive_with_fallback, _read_cli_archive_entry
 from modules.config import ARCHIVE_EXTS, ZIP_EXTS
 from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+
+EH_URL_RE = re.compile(
+    r"https?://(?:e-hentai|exhentai)\.org/g/(\d+)/([0-9a-fA-F]+)/?",
+    re.IGNORECASE,
+)
 
 CREATOR_ROLE_MAP = {
     "Writer": "artist",
@@ -143,13 +150,22 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
             page_count = int(fields["PageCount"])
 
     urls = [u for u in fields.get("Web", "").split() if u.startswith(("http://", "https://"))]
-    extra: dict[str, str] = {}
+    source_id = ""
+    extra: dict[str, Any] = {}
+    for u in urls:
+        m = EH_URL_RE.search(u)
+        if m:
+            source_id = m.group(1)
+            extra["gid"] = int(m.group(1))
+            extra["token"] = m.group(2).lower()
+            break
     for k in ("SeriesSort", "GTIN", "Format", "ScanInformation"):
         if k in fields:
             extra[k] = fields[k]
 
     rec = MetadataRecord(
         source="comicinfo",
+        source_id=source_id,
         title=title,
         alt_title=alt_title,
         series=series if series != title else "",

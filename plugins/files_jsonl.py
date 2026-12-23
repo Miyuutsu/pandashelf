@@ -47,9 +47,15 @@ def _dict_to_record(d: dict[str, Any]) -> MetadataRecord:
     if not posted and d.get("release_date"):
         posted = _parse_release_date(str(d["release_date"]))
 
+    sort_order = 0.0
+    with contextlib.suppress(TypeError, ValueError):
+        sort_order = float(d.get("sort_order") or 0.0)
+
     rtl_raw = d.get("rtl")
     rtl = None if rtl_raw is None else bool(rtl_raw)
-    extra = d.get("extra") if isinstance(d.get("extra"), dict) else {}
+    extra = dict(d.get("extra")) if isinstance(d.get("extra"), dict) else {}
+    if d.get("media_type"):
+        extra.setdefault("media_type", str(d["media_type"]))
 
     return MetadataRecord(
         source=str(d.get("source") or ""),
@@ -67,6 +73,9 @@ def _dict_to_record(d: dict[str, Any]) -> MetadataRecord:
         rating=float(d.get("rating") or 0.0),
         page_count=int(d.get("page_count") or d.get("filecount") or 0),
         age_rating=str(d.get("age_rating") or ""),
+        publisher=str(d.get("publisher") or ""),
+        isbn=str(d.get("isbn") or ""),
+        sort_order=sort_order,
         urls=urls,
         tags=tags,
         extra=extra,

@@ -66,10 +66,23 @@ const EPUB_WIDTHS = {
 const $ = (id) => document.getElementById(id);
 
 let activeKeys = { ...DEFAULT_KEYS };
+let canEditFlags = true;
+
+function withBase(url) {
+  const s = String(url || "");
+  if (!BASE || !s.startsWith("/")) return s;
+  if (s === BASE || s.startsWith(`${BASE}/`)) return s;
+  return `${BASE}${s}`;
+}
 
 export function setReaderKeys(keys) {
   activeKeys = { ...DEFAULT_KEYS, ...(keys || {}) };
   syncKeybindTooltips();
+}
+
+export function setReaderCanEditFlags(allowed) {
+  canEditFlags = Boolean(allowed);
+  syncFlagButtons();
 }
 
 export function matchesKeySequence(e, seq) {
@@ -247,10 +260,13 @@ function syncSettingsUI() {
 }
 
 function syncFlagButtons() {
-  const fav = Boolean(rstate.item?.favorite);
-  const hid = Boolean(rstate.item?.hidden);
   const favBtn = $("reader-btn-fav");
   const hideBtn = $("reader-btn-hide");
+  if (!favBtn || !hideBtn) return;
+  favBtn.classList.toggle("hidden", !canEditFlags);
+  hideBtn.classList.toggle("hidden", !canEditFlags);
+  const fav = Boolean(rstate.item?.favorite);
+  const hid = Boolean(rstate.item?.hidden);
   favBtn.innerHTML = fav ? "&#9733;" : "&#9734;";
   favBtn.classList.toggle("active-fav", fav);
   hideBtn.classList.toggle("active-hide", hid);
@@ -309,7 +325,7 @@ async function flushProgressSave() {
 }
 
 async function toggleReaderFlag(kind) {
-  if (!rstate.item) return;
+  if (!rstate.item || !canEditFlags) return;
   const payload =
     kind === "favorite"
       ? { favorite: !rstate.item.favorite }
@@ -922,7 +938,7 @@ export async function openReader(itemId) {
 
     if (rstate.mediaType === "epub") {
       const manifest = await apiJson(`/api/items/${itemId}/epub/manifest`);
-      rstate.epubFileBase = manifest.file_base;
+      rstate.epubFileBase = withBase(manifest.file_base);
       rstate.epubSpine = manifest.spine || [];
       rstate.epubToc = manifest.toc || [];
 
@@ -942,7 +958,7 @@ export async function openReader(itemId) {
       loadEpubChapter(startCh, startScroll);
     } else {
       const data = await apiJson(`/api/items/${itemId}/pages`);
-      rstate.pages = data.pages || [];
+      rstate.pages = (data.pages || []).map((p) => ({ ...p, url: withBase(p.url) }));
       rstate.pageIdx = Math.max(
         0,
         Math.min(Math.max(0, rstate.pages.length - 1), (item.progress_page || 1) - 1),
@@ -952,13 +968,19 @@ export async function openReader(itemId) {
     }
   } catch (err) {
     setLoading(false);
-    $("reader-comic-stage").classList.remove("hidden");
-    $("reader-comic-stage").innerHTML = `<div class="error-msg">${err.message}</div>`;
+    const stage = $("reader-comic-stage");
+    stage.classList.remove("hidden");
+    stage.replaceChildren();
+    const errDiv = document.createElement("div");
+    errDiv.className = "error-msg";
+    errDiv.textContent = err?.message || "Failed to open reader";
+    stage.appendChild(errDiv);
   }
 }
 
 export async function closeReader() {
   if (!rstate.open) return;
+  const closedItemId = rstate.item?.id ?? null;
   if (rstate.mediaType === "epub") {
     updateEpubHUD(true);
   }
@@ -976,7 +998,9 @@ export async function closeReader() {
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {});
   }
-  window.dispatchEvent(new CustomEvent("pandashelf:reader-closed"));
+  window.dispatchEvent(
+    new CustomEvent("pandashelf:reader-closed", { detail: { itemId: closedItemId } }),
+  );
 }
 
 function handleReaderKeydown(e) {
@@ -1028,13 +1052,13 @@ function handleReaderKeydown(e) {
     return;
   }
 
-  if (matchesKeySequence(e, activeKeys.toggle_fav)) {
+  if (canEditFlags && matchesKeySequence(e, activeKeys.toggle_fav)) {
     e.preventDefault();
     toggleReaderFlag("favorite");
     return;
   }
 
-  if (matchesKeySequence(e, activeKeys.toggle_hide)) {
+  if (canEditFlags && matchesKeySequence(e, activeKeys.toggle_hide)) {
     e.preventDefault();
     toggleReaderFlag("hidden");
     return;

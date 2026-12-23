@@ -4,6 +4,7 @@ import contextlib
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -19,7 +20,9 @@ from modules.config import (
     VIDEO_EXTS,
     ZIP_EXTS,
     AppPaths,
+    LibraryConfig,
     make_library_rel_path,
+    resolve_libraries,
 )
 from modules.providers import (
     DiskItem,
@@ -37,6 +40,94 @@ from modules.state_db import (
 from modules.utils import COLLISION_GID_RE, fmt_bytes, get_path_size, natural_path_key
 
 ALL_ARCHIVE_EXTS = ZIP_EXTS | ARCHIVE_EXTS
+
+
+def _find_completed_library(paths: AppPaths, config: dict[str, Any]) -> LibraryConfig | None:
+    comp_real = os.path.realpath(paths.completed_dir)
+    for lib in resolve_libraries(config, paths):
+        if os.path.realpath(lib.root_dir) == comp_real:
+            return lib
+    return None
+
+
+def _open_local_db_rw(local_db: str) -> sqlite3.Connection | None:
+    if not local_db or not os.path.isfile(local_db):
+        return None
+    with contextlib.suppress(sqlite3.Error):
+        conn = sqlite3.connect(local_db, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+    return None
+
+
+def _sync_local_db_packaged_file(
+    local_conn: sqlite3.Connection | None,
+    old_rel: str,
+    new_rel: str,
+    new_logical: str,
+    new_fp: str,
+    new_sz: int,
+) -> None:
+    """Updates rel_path/fingerprint in local_library.sqlite in place, preserving item ID and flags."""
+    if local_conn is None:
+        return
+    with contextlib.suppress(sqlite3.Error):
+        row = local_conn.execute("SELECT id FROM items WHERE rel_path = ?;", (old_rel,)).fetchone()
+        if row:
+            item_id = int(row[0])
+            if new_rel != old_rel:
+                local_conn.execute("DELETE FROM items WHERE rel_path = ?;", (new_rel,))
+            # Set mtime_ns = 0 so the next incremental scan refreshes ComicInfo.xml on this same ID
+            local_conn.execute(
+                """
+                UPDATE items
+                SET rel_path = ?, name = ?, is_dir = 0, mtime_ns = 0,
+                    size_bytes = ?, fingerprint = ?
+                WHERE id = ?;
+                """,
+                (new_rel, os.path.basename(new_logical), new_sz, new_fp, item_id),
+            )
+            with contextlib.suppress(sqlite3.Error):
+                local_conn.execute(
+                    "UPDATE reading_progress SET rel_path = ? WHERE item_id = ?;",
+                    (new_rel, item_id),
+                )
+
+        frow = local_conn.execute(
+            "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;",
+            (old_rel,),
+        ).fetchone()
+        if frow:
+            local_conn.execute(
+                """
+                INSERT OR REPLACE INTO user_flags
+                    (rel_path, favorite, hidden, last_page, fingerprint)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (new_rel, frow[0], frow[1], frow[2], new_fp),
+            )
+            if new_rel != old_rel:
+                local_conn.execute("DELETE FROM user_flags WHERE rel_path = ?;", (old_rel,))
+        local_conn.commit()
+
+
+def _sync_local_db_packaged_dir(
+    local_conn: sqlite3.Connection | None,
+    rel: str,
+    new_fp: str,
+) -> None:
+    if local_conn is None:
+        return
+    with contextlib.suppress(sqlite3.Error):
+        local_conn.execute(
+            "UPDATE items SET fingerprint = ?, mtime_ns = 0 WHERE rel_path = ?;",
+            (new_fp, rel),
+        )
+        local_conn.execute(
+            "UPDATE user_flags SET fingerprint = ? WHERE rel_path = ?;",
+            (new_fp, rel),
+        )
+        local_conn.commit()
 
 
 def build_comicinfo_xml(
@@ -336,7 +427,9 @@ def _append_comicinfo_inplace(src_real: str, xml_bytes: bytes) -> None:
         raise
 
 
-def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
+def _discover_completed(
+    paths: AppPaths, comp_lib: LibraryConfig | None = None
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     with os.scandir(paths.completed_dir) as top:
         for entry in top:
@@ -358,7 +451,7 @@ def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
                                     is_d = p.is_dir()
                                 except OSError:
                                     continue
-                                rel = make_library_rel_path(p.path, paths)
+                                rel = make_library_rel_path(p.path, paths, comp_lib)
                                 items.append(
                                     {
                                         "rel_path": rel,
@@ -376,7 +469,7 @@ def _discover_completed(paths: AppPaths) -> list[dict[str, Any]]:
                 is_d = entry.is_dir()
             except OSError:
                 continue
-            rel = make_library_rel_path(entry.path, paths)
+            rel = make_library_rel_path(entry.path, paths, comp_lib)
             items.append(
                 {
                     "rel_path": rel,
@@ -570,6 +663,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         print(f"[ERROR] Completed directory not found: {paths.completed_dir}")
         return
 
+    comp_lib = _find_completed_library(paths, config)
     pkg_cfg = config.get("package", {})
     verify_crc = False if args.no_verify_crc else bool(pkg_cfg.get("verify_crc", True))
     zip_mode = str(pkg_cfg.get("zip_mode", "append")).lower()
@@ -590,7 +684,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     }
 
     print(f"[*] Scanning {paths.completed_dir}...")
-    raw_items = _discover_completed(paths)
+    raw_items = _discover_completed(paths, comp_lib)
 
     worklist: list[tuple[dict[str, Any], str, list[str]]] = []
     skipped_pkg = 0
@@ -656,6 +750,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 size_bytes=it["size_bytes"],
                 fingerprint=fp,
                 collision_gid=it["collision_gid"],
+                library_slug=comp_lib.slug if comp_lib else "completed",
             )
         )
     if need_fp:
@@ -678,6 +773,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         pconn.close()
         return
 
+    local_conn = _open_local_db_rw(paths.local_db)
     stop_requested = False
 
     def _on_sig(_s: int, _f: Any) -> None:
@@ -716,6 +812,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 {
                     "source": rec.source or "local",
                     "source_id": rec.source_id,
+                    "info_hash": str(rec.extra.get("info_hash") or ""),
                     "orig_filename": it["name"],
                     "orig_size": it["size_bytes"],
                     "final_path": rel,
@@ -787,9 +884,8 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                                     sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False
                                 )
                         finally:
-                            if os.path.exists(tmp_cbz):
-                                with contextlib.suppress(OSError):
-                                    os.remove(tmp_cbz)
+                            with contextlib.suppress(OSError):
+                                os.remove(tmp_cbz)
 
                     new_fp, _ = compute_fingerprint(abs_p, True)
                     lconn.execute(
@@ -801,6 +897,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         (new_fp, int(time.time()), rel),
                     )
                     lconn.commit()
+                    _sync_local_db_packaged_dir(local_conn, rel, new_fp)
                     pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
                     pconn.commit()
                     stats["dir_multi"] += 1
@@ -854,7 +951,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         new_logical = _finalize_atomic_replace(
                             abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=it["is_dir"]
                         )
-                    new_rel = make_library_rel_path(new_logical, paths)
+                    new_rel = make_library_rel_path(new_logical, paths, comp_lib)
                     new_fp, new_sz = compute_fingerprint(new_logical, False)
                     if new_rel != rel:
                         lconn.execute("DELETE FROM acquired WHERE final_path = ?;", (new_rel,))
@@ -868,15 +965,17 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         (new_rel, new_fp, int(time.time()), rel),
                     )
                     lconn.commit()
+                    _sync_local_db_packaged_file(
+                        local_conn, rel, new_rel, new_logical, new_fp, new_sz
+                    )
                     pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
                     pconn.commit()
                     stats[kind] += 1
                     if args.verbose:
                         print(f"    -> {new_rel} ({fmt_bytes(new_sz)})")
                 finally:
-                    if os.path.exists(tmp_cbz):
-                        with contextlib.suppress(OSError):
-                            os.remove(tmp_cbz)
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp_cbz)
 
             except Exception as exc:
                 stats["failed"] += 1
@@ -892,6 +991,8 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     finally:
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
+        if local_conn is not None:
+            local_conn.close()
         lconn.close()
         pconn.close()
 

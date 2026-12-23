@@ -8,6 +8,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import time
 import urllib.request
@@ -82,6 +83,49 @@ def _stop_aria2(rpc: _Aria2RPC, proc: subprocess.Popen[bytes]) -> None:
         proc.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
+
+
+def _collect_stopped(
+    rpc: _Aria2RPC,
+    in_flight: dict[str, dict[str, Any]],
+    waiting_promote: dict[str, tuple[dict[str, Any], int]],
+    pconn: sqlite3.Connection,
+    stats: dict[str, int],
+) -> None:
+    try:
+        stopped = rpc.call(
+            "aria2.tellStopped", [0, 500, ["gid", "status", "errorCode", "errorMessage"]]
+        )
+    except Exception:
+        stopped = []
+
+    dirty = False
+    now = int(time.time())
+    for st_item in stopped or []:
+        rgid = str(st_item.get("gid") or "")
+        item = in_flight.pop(rgid, None)
+        with contextlib.suppress(Exception):
+            rpc.call("aria2.removeDownloadResult", [rgid], timeout=5.0)
+        if item is None:
+            continue
+
+        st_val = st_item.get("status")
+        if st_val == "complete":
+            waiting_promote[rgid] = (item, 0)
+        else:
+            err_msg = (
+                st_item.get("errorMessage")
+                or f"aria2 status={st_val} code={st_item.get('errorCode')}"
+            )
+            pconn.execute(
+                "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+                (str(err_msg), now, item["info_hash"]),
+            )
+            stats["stalled"] += 1
+            dirty = True
+
+    if dirty:
+        pconn.commit()
 
 
 def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
@@ -207,7 +251,8 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 print("\n[WARN] aria2c exited unexpectedly.")
                 break
 
-            # 1. Feed new torrents up to feed_limit
+            # 1. Feed new torrents up to feed_limit (batched DB commit)
+            feed_dirty = False
             while cursor < len(pending_rows) and len(in_flight) < feed_limit and not stop_requested:
                 row = pending_rows[cursor]
                 cursor += 1
@@ -226,8 +271,20 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         "UPDATE queue_items SET status = 'skipped', last_error = 'missing .torrent', updated_at = ? WHERE info_hash = ?;",
                         (int(time.time()), item["info_hash"]),
                     )
-                    pconn.commit()
                     stats["skipped"] += 1
+                    feed_dirty = True
+                    continue
+
+                try:
+                    with open(item["torrent_path"], "rb") as tf:
+                        b64_tor = base64.b64encode(tf.read()).decode("ascii")
+                except OSError as exc:
+                    pconn.execute(
+                        "UPDATE queue_items SET status = 'skipped', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+                        (f"unreadable .torrent: {exc}", int(time.time()), item["info_hash"]),
+                    )
+                    stats["skipped"] += 1
+                    feed_dirty = True
                     continue
 
                 target_dir = (
@@ -237,9 +294,6 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 )
                 os.makedirs(target_dir, exist_ok=True)
 
-                with open(item["torrent_path"], "rb") as tf:
-                    b64_tor = base64.b64encode(tf.read()).decode("ascii")
-
                 try:
                     rpc_gid = rpc.call("aria2.addTorrent", [b64_tor, [], {"dir": target_dir}])
                     in_flight[str(rpc_gid)] = item
@@ -247,47 +301,23 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         "UPDATE queue_items SET status = 'downloading', attempts = attempts + 1, updated_at = ? WHERE info_hash = ?;",
                         (int(time.time()), item["info_hash"]),
                     )
-                    pconn.commit()
+                    feed_dirty = True
                 except Exception as exc:
                     pconn.execute(
                         "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
                         (str(exc), int(time.time()), item["info_hash"]),
                     )
-                    pconn.commit()
                     stats["stalled"] += 1
+                    feed_dirty = True
 
-            # 2. Poll stopped downloads and promote immediately
-            try:
-                stopped = rpc.call(
-                    "aria2.tellStopped", [0, 500, ["gid", "status", "errorCode", "errorMessage"]]
-                )
-            except Exception:
-                stopped = []
+            if feed_dirty:
+                pconn.commit()
 
-            for st_item in stopped or []:
-                rgid = str(st_item.get("gid") or "")
-                item = in_flight.pop(rgid, None)
-                with contextlib.suppress(Exception):
-                    rpc.call("aria2.removeDownloadResult", [rgid], timeout=5.0)
-                if item is None:
-                    continue
-
-                st_val = st_item.get("status")
-                if st_val == "complete":
-                    waiting_promote[rgid] = (item, 0)
-                else:
-                    err_msg = (
-                        st_item.get("errorMessage")
-                        or f"aria2 status={st_val} code={st_item.get('errorCode')}"
-                    )
-                    pconn.execute(
-                        "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
-                        (str(err_msg), int(time.time()), item["info_hash"]),
-                    )
-                    pconn.commit()
-                    stats["stalled"] += 1
+            # 2. Poll stopped downloads and queue for promotion
+            _collect_stopped(rpc, in_flight, waiting_promote, pconn, stats)
 
             # 3. Run promotion for completed items (retrying briefly if .aria2 unlink lags)
+            promote_dirty = False
             for rgid in list(waiting_promote.keys()):
                 item, tries = waiting_promote[rgid]
                 outcome, detail = promote_single_item(
@@ -303,6 +333,7 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                     expected_files=item["file_count"],
                     compute_fp=compute_fp,
                     dry_run=False,
+                    config=config,
                 )
                 if outcome == "incomplete_aria2" and tries < 5:
                     waiting_promote[rgid] = (item, tries + 1)
@@ -322,8 +353,10 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         "UPDATE queue_items SET status = 'stalled', last_error = ?, updated_at = ? WHERE info_hash = ?;",
                         (f"promote:{outcome}: {detail}", int(time.time()), item["info_hash"]),
                     )
-                    pconn.commit()
+                    promote_dirty = True
                     print(f"\n  [WARN] Promote {outcome}: {item['target_name'][:64]} ({detail})")
+            if promote_dirty:
+                pconn.commit()
 
             # 4. Print live status line
             try:
@@ -350,6 +383,9 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
+        # Collect any downloads that finished right before shutdown signal
+        if proc.poll() is None and in_flight:
+            _collect_stopped(rpc, in_flight, waiting_promote, pconn, stats)
         _stop_aria2(rpc, proc)
 
         # Finish promoting any completed downloads queued before signal
@@ -367,6 +403,7 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 expected_files=item["file_count"],
                 compute_fp=compute_fp,
                 dry_run=False,
+                config=config,
             )
             if outcome == "completed":
                 stats["completed"] += 1

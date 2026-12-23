@@ -1159,7 +1159,8 @@ class ViewerWidget(QtWidgets.QWidget):
             if self.solo_cover and self.current_index == 1:
                 self.go_to_page(0)
                 return
-            cand = max(0, self.current_index - 2)
+            floor = 1 if self.solo_cover else 0
+            cand = max(floor, self.current_index - 2)
             # Avoid blocking the GUI thread if cand isn't cached yet
             if (
                 self._get_cached_page(cand) is not None

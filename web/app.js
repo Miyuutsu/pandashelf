@@ -1,4 +1,9 @@
-import { matchesKeySequence, openReader, setReaderKeys } from "./reader.js";
+import {
+  matchesKeySequence,
+  openReader,
+  setReaderCanEditFlags,
+  setReaderKeys,
+} from "./reader.js";
 
 const BASE = window.location.pathname.replace(/\/+$/, "");
 
@@ -153,6 +158,30 @@ function getLibraryExternalProviders(libraryId) {
   return Array.isArray(lib?.external_providers) ? lib.external_providers : [];
 }
 
+function invalidateDetailCache(itemId = null) {
+  if (itemId === null) {
+    state.detailCache.clear();
+    if (state.showInfoPane && state.infoItemId) {
+      populateInfoPane(state.infoItemId, true);
+    }
+    return;
+  }
+  state.detailCache.delete(itemId);
+  if (state.showInfoPane && state.infoItemId === itemId) {
+    populateInfoPane(itemId, true);
+  }
+}
+
+function syncInfoPaneSelection(items) {
+  if (!state.showInfoPane) return;
+  if (items.length && !items.some((x) => x.id === state.infoItemId)) {
+    populateInfoPane(items[0].id);
+  } else if (!items.length) {
+    state.infoItemId = null;
+    $("info-pane-body").innerHTML = `<div class="muted">No item selected.</div>`;
+  }
+}
+
 // ------------------------------------------------------------------
 // Auth & Boot
 // ------------------------------------------------------------------
@@ -176,7 +205,9 @@ async function boot() {
     state.nsOrder = Array.isArray(status.ns_order) ? status.ns_order : [];
     state.nsColors = status.ns_colors || {};
     setReaderKeys(state.keys);
+    setReaderCanEditFlags(isAdminUser());
     $("btn-logout").classList.toggle("hidden", !state.authEnabled);
+    $("btn-scan").classList.toggle("hidden", !isAdminUser());
 
     if (state.authEnabled && !status.authenticated) {
       showAuthOverlay(Boolean(status.needs_setup));
@@ -244,6 +275,7 @@ $("btn-logout").addEventListener("click", async () => {
     state.ws.close();
     state.ws = null;
   }
+  state.detailCache.clear();
   showAuthOverlay(false);
 });
 
@@ -287,6 +319,7 @@ function connectWebSocket() {
     } else if (msg.type === "scan_complete") {
       updateScanBadge({ running: false });
       showToast(msg.summary || "Library scan complete.", 3500);
+      invalidateDetailCache(null);
       loadLibraries();
       loadCategories();
       loadTags();
@@ -295,6 +328,9 @@ function connectWebSocket() {
       updateScanBadge({ running: false });
       showToast(`Scan error: ${msg.error}`, 4500);
     } else if (msg.type === "progress_updated") {
+      if (msg.item_id) {
+        invalidateDetailCache(Number(msg.item_id));
+      }
       if ($("reader-overlay").classList.contains("hidden")) {
         loadView();
       }
@@ -445,6 +481,9 @@ function toggleIncludeTag(tag) {
   state.offset = 0;
   renderTags();
   loadView();
+  if (state.showInfoPane && state.infoItemId) {
+    populateInfoPane(state.infoItemId);
+  }
 }
 
 function toggleExcludeTag(tag) {
@@ -460,6 +499,9 @@ function toggleExcludeTag(tag) {
   state.offset = 0;
   renderTags();
   loadView();
+  if (state.showInfoPane && state.infoItemId) {
+    populateInfoPane(state.infoItemId);
+  }
 }
 
 // ------------------------------------------------------------------
@@ -573,6 +615,8 @@ async function loadView() {
       banner.classList.remove("hidden");
       renderItemCards(detail.items);
       pager.classList.add("hidden");
+      loadTags();
+      syncInfoPaneSelection(detail.items);
       return;
     }
 
@@ -584,6 +628,8 @@ async function loadView() {
       $("view-count").textContent = `${items.length.toLocaleString()} item(s)`;
       renderItemCards(items);
       pager.classList.add("hidden");
+      loadTags();
+      syncInfoPaneSelection(items);
       return;
     }
 
@@ -604,6 +650,7 @@ async function loadView() {
       $("view-count").textContent = `${state.total.toLocaleString()} series`;
       renderSeriesCards(data.series || []);
       renderPagination();
+      loadTags();
       return;
     }
 
@@ -645,9 +692,7 @@ async function loadView() {
     renderItemCards(items);
     renderPagination();
     loadTags();
-    if (state.showInfoPane && items.length && !items.some((x) => x.id === state.infoItemId)) {
-      populateInfoPane(items[0].id);
-    }
+    syncInfoPaneSelection(items);
   } catch (err) {
     grid.innerHTML = "";
     showToast(err.message, 3500);
@@ -822,6 +867,7 @@ async function populateInfoPane(itemId, force = false) {
       it.progress_page ? `<strong>Last Page:</strong> ${it.progress_page}` : "",
     ].filter(Boolean);
 
+    const admin = isAdminUser();
     body.innerHTML = `
       <img class="info-pane-cover" src="${BASE}/api/items/${it.id}/cover" alt="" onerror="this.style.display='none'">
       <h3 class="info-pane-title">${esc(it.title || it.name)}</h3>
@@ -830,11 +876,11 @@ async function populateInfoPane(itemId, force = false) {
       <div class="info-pane-actions">
         <button class="btn primary" data-info-read="${it.id}">Read</button>
         <a class="btn" href="${BASE}/api/items/${it.id}/download">Download</a>
-        <button class="btn" data-info-fav="${it.id}" data-val="${it.favorite ? "1" : "0"}">${it.favorite ? "★ Fav" : "☆ Fav"}</button>
-        <button class="btn" data-info-hide="${it.id}" data-val="${it.hidden ? "1" : "0"}">${it.hidden ? "Unhide" : "Hide"}</button>
-        ${isAdminUser() ? `<button class="btn" data-info-edit="${it.id}">Edit</button>` : ""}
+        ${admin ? `<button class="btn" data-info-fav="${it.id}" data-val="${it.favorite ? "1" : "0"}">${it.favorite ? "★ Fav" : "☆ Fav"}</button>` : ""}
+        ${admin ? `<button class="btn" data-info-hide="${it.id}" data-val="${it.hidden ? "1" : "0"}">${it.hidden ? "Unhide" : "Hide"}</button>` : ""}
+        ${admin ? `<button class="btn" data-info-edit="${it.id}">Edit</button>` : ""}
         ${
-          isAdminUser() && getLibraryExternalProviders(it.library_id).length > 0
+          admin && getLibraryExternalProviders(it.library_id).length > 0
             ? `<button class="btn" data-info-match="${it.id}">Match</button>`
             : ""
         }
@@ -875,7 +921,7 @@ async function openItemDetail(itemId) {
   modal.classList.remove("hidden");
 
   try {
-    const it = await apiFetch(`/api/items/${itemId}`);
+    const it = await fetchItemDetailCached(itemId, true);
     const metaRows = [
       ["Format", (it.media_type || "comic").toUpperCase()],
       ["Series", it.series ? `${it.series}${it.volume ? ` (Vol. ${it.volume})` : ""}` : ""],
@@ -891,6 +937,7 @@ async function openItemDetail(itemId) {
     ].filter(([, v]) => v);
 
     const safeLinks = (it.urls || []).filter((u) => /^https?:\/\//i.test(u));
+    const admin = isAdminUser();
 
     body.innerHTML = `
       <div class="detail-layout">
@@ -904,15 +951,23 @@ async function openItemDetail(itemId) {
           <div class="detail-actions">
             <button class="btn primary" id="detail-read-btn" data-read-id="${it.id}">Read</button>
             <a class="btn" href="${BASE}/api/items/${it.id}/download">Download</a>
-            <button class="btn" id="detail-fav-btn" data-fav-id="${it.id}" data-fav-val="${it.favorite ? "1" : "0"}">
-              ${it.favorite ? "&#9733; Favorited" : "&#9734; Favorite"}
-            </button>
-            <button class="btn" id="detail-hide-btn" data-hide-id="${it.id}" data-hide-val="${it.hidden ? "1" : "0"}">
-              ${it.hidden ? "Unhide" : "Hide"}
-            </button>
-            ${isAdminUser() ? `<button class="btn" data-edit-item="${it.id}">Edit Metadata</button>` : ""}
             ${
-              isAdminUser() && getLibraryExternalProviders(it.library_id).length > 0
+              admin
+                ? `<button class="btn" id="detail-fav-btn" data-fav-id="${it.id}" data-fav-val="${it.favorite ? "1" : "0"}">
+              ${it.favorite ? "&#9733; Favorited" : "&#9734; Favorite"}
+            </button>`
+                : ""
+            }
+            ${
+              admin
+                ? `<button class="btn" id="detail-hide-btn" data-hide-id="${it.id}" data-hide-val="${it.hidden ? "1" : "0"}">
+              ${it.hidden ? "Unhide" : "Hide"}
+            </button>`
+                : ""
+            }
+            ${admin ? `<button class="btn" data-edit-item="${it.id}">Edit Metadata</button>` : ""}
+            ${
+              admin && getLibraryExternalProviders(it.library_id).length > 0
                 ? `<button class="btn" data-match-item="${it.id}">Match Metadata</button>`
                 : ""
             }
@@ -969,6 +1024,7 @@ $("detail-body").addEventListener("click", async (e) => {
       });
       favBtn.dataset.favVal = nextVal ? "1" : "0";
       favBtn.innerHTML = nextVal ? "&#9733; Favorited" : "&#9734; Favorite";
+      invalidateDetailCache(id);
       loadView();
     } catch (err) {
       showToast(err.message);
@@ -987,6 +1043,7 @@ $("detail-body").addEventListener("click", async (e) => {
       });
       $("detail-modal").classList.add("hidden");
       showToast(nextVal ? "Item hidden" : "Item restored");
+      invalidateDetailCache(id);
       loadView();
     } catch (err) {
       showToast(err.message);
@@ -1011,10 +1068,18 @@ $("detail-body").addEventListener("click", async (e) => {
     const tag = tagBtn.dataset.detailTag;
     $("detail-modal").classList.add("hidden");
     state.seriesId = null;
-    if (!state.includeTags.includes(tag)) {
-      toggleIncludeTag(tag);
-    }
+    toggleIncludeTag(tag);
   }
+});
+
+$("detail-body").addEventListener("contextmenu", (e) => {
+  const tagBtn = e.target.closest("[data-detail-tag]");
+  if (!tagBtn) return;
+  e.preventDefault();
+  const tag = tagBtn.dataset.detailTag;
+  $("detail-modal").classList.add("hidden");
+  state.seriesId = null;
+  toggleExcludeTag(tag);
 });
 
 // ------------------------------------------------------------------
@@ -1218,6 +1283,7 @@ $("match-results").addEventListener("click", async (e) => {
     $("match-modal").classList.add("hidden");
     const count = (res.updated_fields || []).length;
     showToast(count ? `Updated ${count} field(s) from ${match.provider}.` : "No unlocked fields changed.", 3200);
+    invalidateDetailCache(matchState.targetType === "item" ? matchState.targetId : null);
     await loadTags();
     await loadView();
     if (matchState.targetType === "item" && !$("detail-modal").classList.contains("hidden")) {
@@ -1317,6 +1383,8 @@ $("edit-meta-form").addEventListener("submit", async (e) => {
     await apiFetch(endpoint, { method: "PATCH", body: JSON.stringify(payload) });
     $("edit-meta-modal").classList.add("hidden");
     showToast("Metadata saved.");
+    invalidateDetailCache(editState.targetType === "item" ? editState.targetId : null);
+    await loadCategories();
     await loadTags();
     await loadView();
     if (editState.targetType === "item" && !$("detail-modal").classList.contains("hidden")) {
@@ -1541,26 +1609,32 @@ $("info-pane-body").addEventListener("click", async (e) => {
   if (favBtn) {
     const id = Number(favBtn.dataset.infoFav);
     const nextVal = favBtn.dataset.val !== "1";
-    await apiFetch(`/api/items/${id}/flags`, {
-      method: "POST",
-      body: JSON.stringify({ favorite: nextVal }),
-    });
-    state.detailCache.delete(id);
-    await populateInfoPane(id, true);
-    loadView();
+    try {
+      await apiFetch(`/api/items/${id}/flags`, {
+        method: "POST",
+        body: JSON.stringify({ favorite: nextVal }),
+      });
+      invalidateDetailCache(id);
+      loadView();
+    } catch (err) {
+      showToast(err.message);
+    }
     return;
   }
   const hideBtn = e.target.closest("[data-info-hide]");
   if (hideBtn) {
     const id = Number(hideBtn.dataset.infoHide);
     const nextVal = hideBtn.dataset.val !== "1";
-    await apiFetch(`/api/items/${id}/flags`, {
-      method: "POST",
-      body: JSON.stringify({ hidden: nextVal }),
-    });
-    state.detailCache.delete(id);
-    await populateInfoPane(id, true);
-    loadView();
+    try {
+      await apiFetch(`/api/items/${id}/flags`, {
+        method: "POST",
+        body: JSON.stringify({ hidden: nextVal }),
+      });
+      invalidateDetailCache(id);
+      loadView();
+    } catch (err) {
+      showToast(err.message);
+    }
     return;
   }
   const editBtn = e.target.closest("[data-info-edit]");
@@ -1643,12 +1717,17 @@ document.addEventListener("click", (e) => {
   }
 });
 
-window.addEventListener("pandashelf:reader-closed", () => {
+window.addEventListener("pandashelf:reader-closed", (e) => {
+  const closedId = e.detail?.itemId ? Number(e.detail.itemId) : null;
+  invalidateDetailCache(closedId);
   loadView();
 });
 
 window.addEventListener("pandashelf:item-flags-changed", (e) => {
   const d = e.detail || {};
+  if (d.itemId) {
+    invalidateDetailCache(Number(d.itemId));
+  }
   if (d.changed === "favorite") {
     showToast(d.favorite ? "Marked as favorite." : "Removed from favorites.", 1800);
   } else if (d.changed === "hidden") {

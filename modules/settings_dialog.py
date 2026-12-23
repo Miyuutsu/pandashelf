@@ -141,7 +141,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.ed_providers = QtWidgets.QLineEdit(", ".join(prov_cfg.get("enabled", [])))
         self.ed_providers.setPlaceholderText(
-            "files_sqlite, files_jsonl, comicinfo, sidecar, eh_sqlite"
+            "files_sqlite, files_jsonl, epub, pdf, comicinfo, sidecar, eh_sqlite"
         )
         form_pr.addRow("Provider priority order:", self.ed_providers)
 

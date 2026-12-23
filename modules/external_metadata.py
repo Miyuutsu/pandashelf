@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from modules.config import EXTERNAL_METADATA_PROVIDERS
+from modules.library_indexer import sync_library_series
 from modules.providers import normalize_tag_list
 
 _USER_AGENT = "PandaShelf/0.1 (self-hosted library manager)"
@@ -1053,8 +1054,8 @@ def update_item_metadata(
     locked_fields: list[str] | None = None,
     auto_lock_edited: bool = True,
 ) -> dict[str, Any]:
-    """Manually edits item metadata/tags and updates field locks."""
-    cols = [*_EDITABLE_ITEM_STR_FIELDS, "rating", "rtl", "artists_text"]
+    """Manually edits item metadata/tags, re-syncs series grouping if needed, and updates locks."""
+    cols = [*_EDITABLE_ITEM_STR_FIELDS, "rating", "rtl", "artists_text", "library_id"]
     row = conn.execute(f"SELECT {', '.join(cols)} FROM items WHERE id = ?;", (item_id,)).fetchone()
     if not row:
         raise KeyError(f"Item #{item_id} not found")
@@ -1126,6 +1127,14 @@ def update_item_metadata(
         ),
     )
 
+    if "series" in updated:
+        lib_id = int(cur["library_id"] or 1)
+        lib_row = conn.execute(
+            "SELECT lib_type, series_mode FROM libraries WHERE id = ?;", (lib_id,)
+        ).fetchone()
+        if lib_row:
+            sync_library_series(conn, lib_id, str(lib_row[0]), str(lib_row[1]))
+
     valid_locks = set(_EDITABLE_ITEM_STR_FIELDS) | {"rating", "rtl", "posted", "tags"}
     if locked_fields is not None:
         _replace_entity_locks(conn, "item", item_id, valid_locks, locked_fields)
@@ -1135,8 +1144,10 @@ def update_item_metadata(
     else:
         conn.commit()
 
+    sid_row = conn.execute("SELECT series_id FROM items WHERE id = ?;", (item_id,)).fetchone()
     return {
         "item_id": item_id,
+        "series_id": int(sid_row[0]) if sid_row and sid_row[0] is not None else None,
         "updated_fields": updated,
         "locked_fields": sorted(get_locked_fields(conn, "item", item_id)),
     }

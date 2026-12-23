@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -83,6 +84,7 @@ from modules.opds import (
     guess_acquisition_mime,
 )
 from modules.server_store import (
+    count_continue_reading,
     ensure_item_thumb,
     get_item_detail,
     get_library,
@@ -141,8 +143,14 @@ def _safe_unlink(path: str) -> None:
         os.remove(path)
 
 
-def _pack_dir_to_temp_cbz(dir_path: str) -> str:
-    fd, tmp_path = tempfile.mkstemp(prefix="ps_dl_", suffix=".cbz")
+def _resolve_scratch_dir(paths: AppPaths) -> str | None:
+    if paths.scratch_dir and os.path.isdir(paths.scratch_dir):
+        return paths.scratch_dir
+    return None
+
+
+def _pack_dir_to_temp_cbz(dir_path: str, scratch_dir: str | None = None) -> str:
+    fd, tmp_path = tempfile.mkstemp(prefix="ps_dl_", suffix=".cbz", dir=scratch_dir)
     os.close(fd)
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
@@ -158,6 +166,138 @@ def _pack_dir_to_temp_cbz(dir_path: str) -> str:
     except Exception:
         _safe_unlink(tmp_path)
         raise
+
+
+class _CachedSource:
+    def __init__(self, source: GallerySource, mtime_ns: int) -> None:
+        self.source = source
+        self.mtime_ns = mtime_ns
+        self.refcount = 0
+        self.evicted = False
+
+
+class _GallerySourceCache:
+    """Thread-safe, ref-counted LRU cache of open GallerySource instances."""
+
+    def __init__(self, max_entries: int = 16) -> None:
+        self._max = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, _CachedSource] = OrderedDict()
+
+    @contextmanager
+    def acquire(self, abs_path: str) -> Iterator[GallerySource]:
+        try:
+            mtime_ns = os.stat(abs_path).st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+
+        to_close: list[GallerySource] = []
+        entry: _CachedSource | None = None
+        with self._lock:
+            existing = self._entries.get(abs_path)
+            if existing is not None and existing.mtime_ns == mtime_ns:
+                self._entries.move_to_end(abs_path)
+                existing.refcount += 1
+                entry = existing
+            elif existing is not None:
+                self._entries.pop(abs_path, None)
+                existing.evicted = True
+                if existing.refcount == 0:
+                    to_close.append(existing.source)
+
+        for old in to_close:
+            old.close()
+        to_close.clear()
+
+        if entry is None:
+            fresh = GallerySource(abs_path)
+            if fresh.error:
+                try:
+                    yield fresh
+                finally:
+                    fresh.close()
+                return
+            with self._lock:
+                race = self._entries.get(abs_path)
+                if race is not None and race.mtime_ns == mtime_ns:
+                    self._entries.move_to_end(abs_path)
+                    race.refcount += 1
+                    entry = race
+                    to_close.append(fresh)
+                else:
+                    if race is not None:
+                        self._entries.pop(abs_path, None)
+                        race.evicted = True
+                        if race.refcount == 0:
+                            to_close.append(race.source)
+                    entry = _CachedSource(fresh, mtime_ns)
+                    entry.refcount = 1
+                    self._entries[abs_path] = entry
+                    while len(self._entries) > self._max:
+                        _, oldest = self._entries.popitem(last=False)
+                        oldest.evicted = True
+                        if oldest.refcount == 0:
+                            to_close.append(oldest.source)
+            for old in to_close:
+                old.close()
+
+        try:
+            yield entry.source
+        finally:
+            close_now = False
+            with self._lock:
+                entry.refcount -= 1
+                if entry.evicted and entry.refcount == 0:
+                    close_now = True
+            if close_now:
+                entry.source.close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            items = list(self._entries.values())
+            self._entries.clear()
+            to_close: list[GallerySource] = []
+            for ent in items:
+                ent.evicted = True
+                if ent.refcount == 0:
+                    to_close.append(ent.source)
+        for src in to_close:
+            src.close()
+
+
+class _LoginRateLimiter:
+    """In-memory sliding-window rate limiter for failed login attempts."""
+
+    def __init__(self, max_failures: int = 10, window_seconds: float = 300.0) -> None:
+        self._max = max_failures
+        self._window = window_seconds
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    def _prune(self, key: str, now: float) -> list[float]:
+        cutoff = now - self._window
+        recent = [t for t in self._failures.get(key, ()) if t > cutoff]
+        if recent:
+            self._failures[key] = recent
+        else:
+            self._failures.pop(key, None)
+        return recent
+
+    def is_blocked(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            return len(self._prune(key, now)) >= self._max
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            recent = self._prune(key, now)
+            recent.append(now)
+            self._failures[key] = recent
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
 
 
 class _WSManager:
@@ -279,6 +419,8 @@ class _ServerContext:
         self.session_ttl_days = int(scfg.get("session_ttl_days", 30))
         self.ws_mgr = _WSManager()
         self.scan_mgr = _ScanManager(paths, config, self.ws_mgr)
+        self.source_cache = _GallerySourceCache(max_entries=16)
+        self.login_limiter = _LoginRateLimiter()
 
     def init_storage(self) -> None:
         local_parent = os.path.dirname(self.paths.local_db)
@@ -340,6 +482,10 @@ def _is_https_request(request: Any) -> bool:
     return str(request.url.scheme).lower() == "https"
 
 
+def _client_ip(request: Any) -> str:
+    return str(request.client.host) if request.client else "unknown"
+
+
 def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     _require_server_deps()
     from fastapi import (
@@ -364,6 +510,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         ctx.init_storage()
         yield
         ctx.scan_mgr.stop()
+        ctx.source_cache.close_all()
 
     app = FastAPI(title="PandaShelf", version="0.1.0", lifespan=lifespan)
 
@@ -372,7 +519,10 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.url.path.startswith(("/opds/t/", "/kindle/t/")):
+            resp.headers["Referrer-Policy"] = "no-referrer"
+        else:
+            resp.headers.setdefault("Referrer-Policy", "same-origin")
         return resp
 
     def _authenticate_request(
@@ -486,7 +636,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
             raise HTTPException(status_code=404, detail="Item file not found")
         mime = guess_acquisition_mime(info["name"], info["is_dir"], info["media_type"])
         if info["is_dir"]:
-            tmp_cbz = _pack_dir_to_temp_cbz(abs_path)
+            tmp_cbz = _pack_dir_to_temp_cbz(abs_path, scratch_dir=_resolve_scratch_dir(ctx.paths))
             dl_name = f"{info['name']}.cbz"
             return FileResponse(
                 tmp_cbz,
@@ -530,10 +680,17 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def api_auth_login(
         payload: LoginPayload, request: Request, response: Response
     ) -> dict[str, Any]:
+        ip = _client_ip(request)
+        if ctx.login_limiter.is_blocked(ip):
+            raise HTTPException(
+                status_code=429, detail="Too many failed login attempts; please wait a few minutes"
+            )
         with ctx.db_rw() as conn:
             user = authenticate_credentials(conn, payload.username, payload.password)
             if user is None:
+                ctx.login_limiter.record_failure(ip)
                 raise HTTPException(status_code=401, detail="Invalid username or password")
+            ctx.login_limiter.clear(ip)
             raw_tok, expires_at = create_session(
                 conn,
                 user.id,
@@ -636,11 +793,12 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         return detail
 
     @app.get("/api/items/continue")
-    def api_items_continue(request: Request, limit: int = 20) -> dict[str, Any]:
+    def api_items_continue(request: Request, limit: int = 20, offset: int = 0) -> dict[str, Any]:
         with ctx.db_ro() as conn:
             user = _require_user(request, conn)
-            rows = list_continue_reading(conn, user_id=user.id, limit=limit)
-        return {"items": rows}
+            total = count_continue_reading(conn, user_id=user.id)
+            rows = list_continue_reading(conn, user_id=user.id, limit=limit, offset=offset)
+        return {"total": total, "limit": limit, "offset": offset, "items": rows}
 
     @app.get("/api/items")
     def api_items(
@@ -735,8 +893,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 ],
             }
 
-        src = GallerySource(abs_path)
-        try:
+        with ctx.source_cache.acquire(abs_path) as src:
             if src.error:
                 raise HTTPException(status_code=500, detail=src.error)
             pages = [
@@ -754,8 +911,6 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 "page_count": len(pages),
                 "pages": pages,
             }
-        finally:
-            src.close()
 
     @app.get("/api/items/{item_id}/page/{page_index}")
     def api_item_page(item_id: int, page_index: int, request: Request) -> Response:
@@ -775,11 +930,41 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 headers={"Cache-Control": "private, max-age=3600"},
             )
 
-        src = GallerySource(abs_path)
-        try:
+        with ctx.source_cache.acquire(abs_path) as src:
             if src.error or not (0 <= page_index < src.page_count()):
                 raise HTTPException(status_code=404, detail="Page not found")
             ent = src.entries[page_index]
+            fallback_name = str(ent.get("display") or ent.get("path") or "")
+
+            # Serve video entries via FileResponse for native HTTP Range seeking
+            if ent.get("is_video"):
+                mime = mimetypes.guess_type(fallback_name)[0] or "application/octet-stream"
+                if ent.get("src") == "file" and os.path.isfile(ent["path"]):
+                    return FileResponse(
+                        ent["path"],
+                        media_type=mime,
+                        headers={"Cache-Control": "private, max-age=3600"},
+                    )
+                raw_vid = src.read_raw_bytes(page_index)
+                if not raw_vid:
+                    raise HTTPException(status_code=404, detail="Unable to read video bytes")
+                ext = str(ent.get("ext") or ".mp4")
+                fd, tmp_vid = tempfile.mkstemp(
+                    prefix="ps_vid_", suffix=ext, dir=_resolve_scratch_dir(ctx.paths)
+                )
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(raw_vid)
+                except Exception:
+                    _safe_unlink(tmp_vid)
+                    raise
+                return FileResponse(
+                    tmp_vid,
+                    media_type=mime,
+                    headers={"Cache-Control": "private, max-age=3600"},
+                    background=BackgroundTask(_safe_unlink, tmp_vid),
+                )
+
             raw = src.read_raw_bytes(page_index)
             if not raw:
                 raise HTTPException(status_code=404, detail="Unable to read page bytes")
@@ -787,15 +972,12 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 cleaned = _strip_invalid_png_chunks(raw)
                 if cleaned is not None:
                     raw = cleaned
-            fallback_name = str(ent.get("display") or ent.get("path") or "")
             mime = _sniff_image_mime(raw, fallback_name=fallback_name)
             return Response(
                 content=raw,
                 media_type=mime,
                 headers={"Cache-Control": "private, max-age=3600"},
             )
-        finally:
-            src.close()
 
     @app.get("/api/items/{item_id}/epub/manifest")
     def api_item_epub_manifest(item_id: int, request: Request) -> dict[str, Any]:
@@ -875,7 +1057,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     @app.post("/api/items/{item_id}/flags")
     def api_item_flags(item_id: int, payload: FlagsPayload, request: Request) -> dict[str, Any]:
         with ctx.db_rw() as conn:
-            _require_user(request, conn)
+            # user_flags is shared instance-wide; restrict mutations to admins
+            _require_user(request, conn, admin=True)
             saved = set_user_flag(conn, item_id, favorite=payload.favorite, hidden=payload.hidden)
         if saved is None:
             raise HTTPException(status_code=404, detail="Item not found")
@@ -1237,8 +1420,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         with ctx.db_ro() as conn:
             user = _require_user(request, conn, basic_challenge=token is None, path_token=token)
             if kind == "continue":
-                items = list_continue_reading(conn, user_id=user.id, limit=limit)
-                total = len(items)
+                total = count_continue_reading(conn, user_id=user.id)
+                items = list_continue_reading(conn, user_id=user.id, limit=limit, offset=offset)
                 title = "Continue Reading"
                 extra: dict[str, str] = {}
             elif kind == "favorites":
@@ -1447,8 +1630,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         with ctx.db_ro() as conn:
             user = _require_user(request, conn, basic_challenge=token is None, path_token=token)
             if kind == "continue":
-                items = list_continue_reading(conn, user_id=user.id, limit=limit)
-                total = len(items)
+                total = count_continue_reading(conn, user_id=user.id)
+                items = list_continue_reading(conn, user_id=user.id, limit=limit, offset=offset)
                 title = "Continue Reading"
                 extra: dict[str, str] = {}
             elif kind == "favorites":
@@ -1531,14 +1714,19 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         return Response(status_code=204)
 
     # ------------------------------------------------------------------
-    # Web Frontend Mount (Placeholder until Phase 3 adds ./web/)
+    # Web Frontend Mount
     # ------------------------------------------------------------------
     web_dir = Path(__file__).resolve().parent / "web"
     if (web_dir / "index.html").is_file():
         app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
 
         @app.get("/")
-        def web_index() -> FileResponse:
+        def web_index() -> Response:
+            if ctx.base_prefix:
+                html_text = (web_dir / "index.html").read_text(encoding="utf-8")
+                html_text = html_text.replace('href="./static/', f'href="{ctx.base_prefix}/static/')
+                html_text = html_text.replace('src="./static/', f'src="{ctx.base_prefix}/static/')
+                return HTMLResponse(html_text)
             return FileResponse(str(web_dir / "index.html"))
     else:
 

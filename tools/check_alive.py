@@ -8,6 +8,7 @@ import urllib.request
 from typing import Any
 
 from modules.config import TAG_COLS, AppPaths
+from modules.database import open_master_ro
 from modules.state_db import init_pipeline_db, open_wal_db, resolve_log_path
 from tools.filters import GalleryFilter, collect_gallery_tags
 
@@ -24,9 +25,9 @@ def run_check_alive(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         set() if args.recheck else {int(r[0]) for r in pconn.execute("SELECT gid FROM api_checks;")}
     )
 
-    mconn = open_wal_db(paths.eh_db)
-    mcur = mconn.cursor()
-    avail_cols = {r[1] for r in mcur.execute("PRAGMA table_info(gallery);")}
+    ro_conn = open_master_ro(paths.eh_db)
+    ro_cur = ro_conn.cursor()
+    avail_cols = {r[1] for r in ro_cur.execute("PRAGMA table_info(gallery);")}
     tag_cols = [c for c in TAG_COLS if c in avail_cols]
     sel_cols = [
         c
@@ -45,7 +46,7 @@ def run_check_alive(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     col_sql = ", ".join(f"`{c}`" for c in sel_cols)
 
     print("[*] Finding no-torrent galleries in eh_database.sqlite...")
-    raw_rows = mcur.execute(
+    raw_rows = ro_cur.execute(
         f"""
         SELECT {col_sql}
         FROM gallery g
@@ -69,7 +70,7 @@ def run_check_alive(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         rel_tags: dict[int, set[str]] = {}
         if not args.all_galleries:
             qm = ",".join("?" for _ in gids)
-            for g_v, tname in mcur.execute(
+            for g_v, tname in ro_cur.execute(
                 f"SELECT gt.gid, t.name FROM gid_tid gt JOIN tag t ON t.id = gt.tid WHERE gt.gid IN ({qm});",
                 gids,
             ):
@@ -95,11 +96,15 @@ def run_check_alive(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         if args.limit > 0 and len(candidates) >= args.limit:
             break
 
+    ro_conn.close()
+
     print(f"[*] Queued {len(candidates):,} unchecked galleries for batch API lookup (25/req).")
     if not candidates or args.dry_run:
         pconn.close()
-        mconn.close()
         return
+
+    mconn = open_wal_db(paths.eh_db)
+    mcur = mconn.cursor()
 
     stop_flag = False
 

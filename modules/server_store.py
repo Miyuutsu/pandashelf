@@ -628,10 +628,26 @@ def upsert_reading_progress(
     }
 
 
+def count_continue_reading(conn: sqlite3.Connection, *, user_id: int = 1) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(*)
+        FROM reading_progress rp
+        JOIN items i ON i.id = rp.item_id
+        WHERE rp.user_id = ?
+          AND rp.completed = 0
+          AND (rp.page > 0 OR rp.progress_pct > 0 OR rp.location != '');
+        """,
+        (user_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
 def list_continue_reading(
-    conn: sqlite3.Connection, *, user_id: int = 1, limit: int = 20
+    conn: sqlite3.Connection, *, user_id: int = 1, limit: int = 20, offset: int = 0
 ) -> list[dict[str, Any]]:
     lim = max(1, min(100, int(limit)))
+    off = max(0, int(offset))
     rows = conn.execute(
         """
         SELECT
@@ -648,9 +664,9 @@ def list_continue_reading(
         LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
         WHERE rp.user_id = ? AND rp.completed = 0 AND (rp.page > 0 OR rp.progress_pct > 0 OR rp.location != '')
         ORDER BY rp.updated_at DESC
-        LIMIT ?;
+        LIMIT ? OFFSET ?;
         """,
-        (user_id, lim),
+        (user_id, lim, off),
     ).fetchall()
     return [_row_to_item_summary(r) for r in rows]
 

@@ -1,2 +1,12 @@
-# Core GUI framework (PySide6>=6.5 can be substituted if preferred)
+# Recommended: use `uv sync --all-extras` (see pyproject.toml).
+# Core dependency (headless thumbnails, CLI, server, and GUI):
+pillow>=11.0
+
+# Desktop GUI (PySide6>=6.5 can be substituted if preferred):
 PyQt6>=6.5
+
+# Optional web server, OPDS 1.2, Kindle catalog, and PDF rendering extras:
+# fastapi>=0.115
+# uvicorn[standard]>=0.32
+# python-multipart>=0.0.12
+# pypdfium2>=4.30

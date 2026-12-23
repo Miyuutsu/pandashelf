@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from typing import Any
 
 from modules.config import AppPaths, LibraryConfig, resolve_libraries
 from modules.database import init_local_db, sync_libraries_table
@@ -14,7 +15,7 @@ from modules.external_metadata import (
 
 def run_enrich_cli(
     paths: AppPaths,
-    config: dict,
+    config: dict[str, Any],
     args: argparse.Namespace,
 ) -> None:
     libraries: tuple[LibraryConfig, ...] = resolve_libraries(config, paths)
@@ -74,7 +75,11 @@ def run_enrich_cli(
                     (lib_id, args.id),
                 ).fetchall()
             else:
-                where_extra = "" if args.force else "AND (summary = '' OR external_ids_json = '{}')"
+                where_extra = (
+                    ""
+                    if args.force
+                    else "AND (external_ids_json IS NULL OR external_ids_json = '' OR external_ids_json = '{}')"
+                )
                 targets = conn.execute(
                     f"""
                     SELECT id, title, ''
@@ -92,7 +97,11 @@ def run_enrich_cli(
                     (lib_id, args.id),
                 ).fetchall()
             else:
-                where_extra = "" if args.force else "AND summary = ''"
+                where_extra = (
+                    ""
+                    if args.force
+                    else "AND summary = '' AND (extra_json IS NULL OR extra_json NOT LIKE '%\"external_ids\"%')"
+                )
                 targets = conn.execute(
                     f"""
                     SELECT id, COALESCE(NULLIF(title, ''), name), isbn

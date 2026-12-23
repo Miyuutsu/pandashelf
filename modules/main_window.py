@@ -208,7 +208,7 @@ class MainWindow(QtWidgets.QMainWindow):
             'Search title, filename, GID, artist:name, character:name, -exclude, "exact phrase" (Ctrl+F)...'
         )
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self._search_timer.start)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_input.returnPressed.connect(self._on_search_submitted)
         self._search_history_model = QtCore.QStringListModel(self)
         self._search_completer = QtWidgets.QCompleter(self._search_history_model, self)
@@ -256,16 +256,16 @@ class MainWindow(QtWidgets.QMainWindow):
         top_bar.addWidget(self.sort_combo)
 
         self.chk_fav_only = QtWidgets.QCheckBox("★ Favs")
-        self.chk_fav_only.stateChanged.connect(self.refresh_results)
+        self.chk_fav_only.stateChanged.connect(self._on_filter_toggled)
         top_bar.addWidget(self.chk_fav_only)
 
         self.chk_continue = QtWidgets.QCheckBox("Continue")
         self.chk_continue.setToolTip("Show items currently in progress (Continue Reading)")
-        self.chk_continue.stateChanged.connect(self.refresh_results)
+        self.chk_continue.stateChanged.connect(self._on_filter_toggled)
         top_bar.addWidget(self.chk_continue)
 
         self.chk_show_hidden = QtWidgets.QCheckBox("Hidden")
-        self.chk_show_hidden.stateChanged.connect(self.refresh_results)
+        self.chk_show_hidden.stateChanged.connect(self._on_filter_toggled)
         top_bar.addWidget(self.chk_show_hidden)
 
         self.cmb_view = QtWidgets.QComboBox()
@@ -750,6 +750,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._remote_offset = 0
         self._remote_total = 0
         self._info_item = None
+        self.thumb_delegate.clear_scaled_cache()
 
         if mode == "remote":
             ccfg = self.config.get("client", DEFAULT_CONFIG["client"])
@@ -832,6 +833,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_category_dropdown()
         self.refresh_results()
 
+    def _on_filter_toggled(self, _state: int) -> None:
+        self._remote_offset = 0
+        self.refresh_results()
+
+    def _on_search_text_changed(self, _text: str) -> None:
+        self._remote_offset = 0
+        self._search_timer.start()
+
     def _on_remote_prev_page(self) -> None:
         if self._remote_offset > 0:
             self._remote_offset = max(0, self._remote_offset - self._remote_limit)
@@ -882,6 +891,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_search_submitted(self) -> None:
         self._search_timer.stop()
+        self._remote_offset = 0
         self._record_search_history(self.search_input.text())
         self.refresh_results()
 
@@ -1048,6 +1058,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_rescan_done(self, msg: str) -> None:
         self.btn_rescan.setEnabled(True)
         self.thumb_mgr.clear_failed()
+        self.thumb_delegate.clear_scaled_cache()
+        self._sync_library_dropdown()
         if not self._state_restored:
             self._restore_browse_state()
         else:
@@ -1062,6 +1074,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- Tag Filters ----
     def _refresh_after_tag_change(self) -> None:
+        self._remote_offset = 0
         self._persist_filter_state()
         self._rebuild_active_chips()
         self.refresh_results()
@@ -1924,6 +1937,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             try:
                 self.remote_client.set_flags(iid, favorite=bool(fav), hidden=bool(hid))
+                self._remote_detail_cache.pop(iid, None)
             except RemoteClientError as exc:
                 self.status_bar.showMessage(f"Failed to update remote flags: {exc}", 6000)
                 return
@@ -2147,9 +2161,10 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 if not self._remote_tmp_dir or not os.path.isdir(self._remote_tmp_dir):
                     self._remote_tmp_dir = tempfile.mkdtemp(prefix="ps_remote_dl_")
+                item_dl_dir = os.path.join(self._remote_tmp_dir, f"item_{int(item['id'])}")
                 path = self.remote_client.download_item_to_file(
                     int(item["id"]),
-                    self._remote_tmp_dir,
+                    item_dl_dir,
                     fallback_name=str(item.get("name") or ""),
                 )
             except RemoteClientError as exc:

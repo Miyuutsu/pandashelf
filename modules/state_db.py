@@ -180,7 +180,14 @@ def upsert_ledger_record(conn: sqlite3.Connection, rec: dict[str, Any]) -> None:
             acquired_at, packaged_at, notes
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(final_path) DO UPDATE SET
-            source = COALESCE(NULLIF(excluded.source, 'local'), acquired.source),
+            source = CASE
+                WHEN acquired.source = 'ehentai' THEN 'ehentai'
+                WHEN excluded.source = 'ehentai' THEN 'ehentai'
+                WHEN acquired.source NOT IN ('', 'local', 'comicinfo')
+                     AND excluded.source IN ('', 'local', 'comicinfo')
+                THEN acquired.source
+                ELSE COALESCE(NULLIF(excluded.source, 'local'), acquired.source)
+            END,
             source_id = COALESCE(NULLIF(excluded.source_id, ''), acquired.source_id),
             lineage_root = COALESCE(NULLIF(excluded.lineage_root, ''), acquired.lineage_root),
             info_hash = COALESCE(NULLIF(excluded.info_hash, ''), acquired.info_hash),
