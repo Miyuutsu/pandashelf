@@ -56,20 +56,24 @@ skip_exact_size_dupes = true
 prefer_full_resolution = true
 
 [download]
-max_concurrent = 25
+max_concurrent = 20
 bt_stop_timeout = 60
 bt_tracker_timeout = 15
-bt_max_peers = 40
-bt_max_open_files = 256
-max_upload_limit = "50K"
-disk_cache = "128M"
+bt_max_peers = 25
+bt_max_open_files = 1024
+max_upload_limit = "1M"
+disk_cache = "512M"
+file_allocation = "falloc"
+dht_entry_point = "dht.transmissionbt.com:6881"
 listen_port = "7000-7199"
 rpc_port = 6811
+gid_tracker_template = "http://ehtracker.org/{gid}/announce"
 extra_trackers = [
+    "http://nyaa.tracker.wf:7777/announce",
+    "http://sukebei.tracker.wf:8888/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "http://nyaa.tracker.wf:7777/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
 ]
 
 [package]

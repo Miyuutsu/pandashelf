@@ -176,7 +176,11 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         f"{len(pending_rows):,} queued torrents ({fmt_bytes(total_bytes)}) | max_concurrent={max_concurrent}"
     )
 
-    extra_tr = ",".join(dl_cfg.get("extra_trackers", []))
+    extra_trackers = [str(t).strip() for t in dl_cfg.get("extra_trackers", []) if str(t).strip()]
+    extra_tr = ",".join(extra_trackers)
+    gid_tracker_tpl = str(
+        dl_cfg.get("gid_tracker_template", "http://ehtracker.org/{gid}/announce") or ""
+    ).strip()
     dht_path = os.path.join(paths.state_dir, "dht_dl.dat")
     aria2_log = os.path.join(paths.logs_dir, "aria2_rpc.log")
     os.makedirs(paths.logs_dir, exist_ok=True)
@@ -196,13 +200,18 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         f"--max-overall-upload-limit={dl_cfg.get('max_upload_limit', '50K')}",
         f"--bt-max-peers={int(dl_cfg.get('bt_max_peers', 40))}",
         f"--bt-max-open-files={int(dl_cfg.get('bt_max_open_files', 256))}",
-        "--file-allocation=none",
-        f"--disk-cache={dl_cfg.get('disk_cache', '128M')}",
+        f"--file-allocation={dl_cfg.get('file_allocation', 'falloc')}",
+        f"--disk-cache={dl_cfg.get('disk_cache', '512M')}",
         "--enable-dht=true",
         f"--listen-port={dl_cfg.get('listen_port', '7000-7199')}",
         f"--dht-listen-port={dl_cfg.get('listen_port', '7000-7199')}",
         "--bt-enable-lpd=false",
         f"--dht-file-path={dht_path}",
+        *(
+            [f"--dht-entry-point={dl_cfg['dht_entry_point']}"]
+            if dl_cfg.get("dht_entry_point")
+            else []
+        ),
         "--peer-id-prefix=-TR2940-",
         "--peer-agent=Transmission/2.94",
         "--continue=true",
@@ -277,7 +286,8 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
 
                 try:
                     with open(item["torrent_path"], "rb") as tf:
-                        b64_tor = base64.b64encode(tf.read()).decode("ascii")
+                        raw_tor = tf.read()
+                    b64_tor = base64.b64encode(raw_tor).decode("ascii")
                 except OSError as exc:
                     pconn.execute(
                         "UPDATE queue_items SET status = 'skipped', last_error = ?, updated_at = ? WHERE info_hash = ?;",
@@ -294,8 +304,28 @@ def run_download(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 )
                 os.makedirs(target_dir, exist_ok=True)
 
+                rpc_opts: dict[str, str] = {"dir": target_dir}
+                if gid_tracker_tpl:
+                    raw_low = raw_tor.lower()
+                    gid_trackers: list[str] = []
+                    for cand_gid in (item["lineage_root"], item["gid"]):
+                        if not cand_gid:
+                            continue
+                        tr_url = gid_tracker_tpl.replace("{gid}", str(cand_gid))
+                        if (
+                            tr_url not in gid_trackers
+                            and tr_url.lower().encode("utf-8") not in raw_low
+                        ):
+                            gid_trackers.append(tr_url)
+                    if gid_trackers:
+                        per_dl_trackers = [
+                            *gid_trackers,
+                            *(t for t in extra_trackers if t not in gid_trackers),
+                        ]
+                        rpc_opts["bt-tracker"] = ",".join(per_dl_trackers)
+
                 try:
-                    rpc_gid = rpc.call("aria2.addTorrent", [b64_tor, [], {"dir": target_dir}])
+                    rpc_gid = rpc.call("aria2.addTorrent", [b64_tor, [], rpc_opts])
                     in_flight[str(rpc_gid)] = item
                     pconn.execute(
                         "UPDATE queue_items SET status = 'downloading', attempts = attempts + 1, updated_at = ? WHERE info_hash = ?;",
