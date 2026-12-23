@@ -2,13 +2,19 @@ import { matchesKeySequence, openReader, setReaderKeys } from "./reader.js";
 
 const BASE = window.location.pathname.replace(/\/+$/, "");
 
+const UI_PREFS_KEY = "pandashelf_web_ui_prefs_v1";
+
 const ITEM_SORTS = [
+  ["posted_desc", "Posted (Newest)"],
+  ["posted_asc", "Posted (Oldest)"],
   ["added_desc", "Recently Added"],
-  ["posted_desc", "Date Posted (Newest)"],
+  ["rating_desc", "Rating (High)"],
+  ["size_desc", "Size (Largest)"],
+  ["size_asc", "Size (Smallest)"],
   ["title_asc", "Title (A-Z)"],
   ["title_desc", "Title (Z-A)"],
-  ["rating_desc", "Highest Rated"],
   ["pages_desc", "Most Pages"],
+  ["random", "Random"],
 ];
 
 const SERIES_SORTS = [
@@ -17,6 +23,32 @@ const SERIES_SORTS = [
   ["updated_desc", "Recently Updated"],
   ["count_desc", "Most Volumes"],
 ];
+
+function loadUiPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(UI_PREFS_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function saveUiPrefs() {
+  try {
+    localStorage.setItem(
+      UI_PREFS_KEY,
+      JSON.stringify({
+        viewLayout: state.viewLayout,
+        thumbSize: state.thumbSize,
+        showInfoPane: state.showInfoPane,
+        sort: state.sort,
+      }),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const _savedPrefs = loadUiPrefs();
 
 const state = {
   authEnabled: true,
@@ -31,14 +63,23 @@ const state = {
   category: "",
   categories: [],
   mediaType: "",
-  sort: "added_desc",
+  includeHidden: false,
+  sort: _savedPrefs.sort || "posted_desc",
+  viewLayout: _savedPrefs.viewLayout === "list" ? "list" : "grid",
+  thumbSize: Number(_savedPrefs.thumbSize) || 175,
+  showInfoPane: Boolean(_savedPrefs.showInfoPane),
+  infoItemId: null,
+  detailCache: new Map(),
   keys: {},
+  nsOrder: [],
+  nsColors: {},
   includeTags: [],
   excludeTags: [],
   limit: 48,
   offset: 0,
   total: 0,
   tags: [],
+  tagNs: "",
   tagFilterText: "",
   ws: null,
   wsRetryMs: 2000,
@@ -132,6 +173,8 @@ async function boot() {
     state.authEnabled = Boolean(status.auth_enabled);
     state.user = status.user;
     state.keys = status.keys || {};
+    state.nsOrder = Array.isArray(status.ns_order) ? status.ns_order : [];
+    state.nsColors = status.ns_colors || {};
     setReaderKeys(state.keys);
     $("btn-logout").classList.toggle("hidden", !state.authEnabled);
 
@@ -139,6 +182,19 @@ async function boot() {
       showAuthOverlay(Boolean(status.needs_setup));
       return;
     }
+
+    const nsSel = $("tag-ns-select");
+    nsSel.innerHTML = [
+      `<option value="">All Tags</option>`,
+      ...state.nsOrder.map((ns) => `<option value="${esc(ns)}">${esc(ns)}</option>`),
+    ].join("");
+    nsSel.value = state.tagNs;
+
+    $("thumb-size-slider").value = String(state.thumbSize);
+    document.documentElement.style.setProperty("--thumb-min", `${state.thumbSize}px`);
+    $("chk-info-pane").checked = state.showInfoPane;
+    $("info-pane").classList.toggle("hidden", !state.showInfoPane);
+    $("chk-show-hidden").checked = state.includeHidden;
 
     $("auth-overlay").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
@@ -316,16 +372,40 @@ async function loadCategories() {
 }
 
 async function loadTags() {
-  const params = new URLSearchParams({ limit: "120" });
+  const params = new URLSearchParams({ limit: "200" });
   if (state.nav === "library" && state.libraryId) {
     params.set("library_id", String(state.libraryId));
   }
+  if (state.seriesId !== null) {
+    params.set("series_id", String(state.seriesId));
+  }
+  if (state.nav === "favorites") {
+    params.set("fav_only", "true");
+  }
+  if (state.includeHidden) {
+    params.set("include_hidden", "true");
+  }
+  if (state.category) params.set("category", state.category);
+  if (state.mediaType) params.set("media_type", state.mediaType);
+  if (state.q) params.set("item_q", state.q);
+  for (const t of state.includeTags) params.append("include_tag", t);
+  for (const t of state.excludeTags) params.append("exclude_tag", t);
+  if (state.tagNs) params.set("ns", state.tagNs);
   if (state.tagFilterText.trim()) {
     params.set("q", state.tagFilterText.trim());
   }
   const data = await apiFetch(`/api/tags?${params}`);
   state.tags = data.tags || [];
   renderTags();
+}
+
+function tagPillHtml(t, attrName) {
+  const bg = state.nsColors[t.ns] || "rgba(140, 140, 150, 0.20)";
+  const isInc = state.includeTags.includes(t.full_tag);
+  const isExc = state.excludeTags.includes(t.full_tag);
+  const cls = isInc ? "tag-inc" : isExc ? "tag-exc" : "";
+  const prefix = isInc ? "+ " : isExc ? "- " : "";
+  return `<button class="detail-tag ${cls}" style="background:${esc(bg)};" ${attrName}="${esc(t.full_tag)}" title="Left-click: include | Right-click: exclude">${esc(prefix + t.full_tag)}</button>`;
 }
 
 function renderTags() {
@@ -421,6 +501,12 @@ function syncToolbarControls() {
   $("category-filter").classList.toggle("hidden", hideItemFilters || !state.categories.length);
   $("media-filter").classList.toggle("hidden", hideItemFilters);
   sortSel.classList.toggle("hidden", state.nav === "continue" || state.seriesId !== null);
+
+  $("layout-switch").classList.toggle("hidden", seriesMode);
+  document.querySelectorAll("#layout-switch .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.layout === state.viewLayout);
+  });
+  $("thumb-size-slider").classList.toggle("hidden", !seriesMode && state.viewLayout === "list");
   renderActiveFilters();
 }
 
@@ -533,6 +619,9 @@ async function loadView() {
     if (state.nav === "favorites") {
       params.set("fav_only", "true");
     }
+    if (state.includeHidden) {
+      params.set("include_hidden", "true");
+    }
     if (state.q) params.set("q", state.q);
     if (state.category) params.set("category", state.category);
     if (state.mediaType) params.set("media_type", state.mediaType);
@@ -552,8 +641,13 @@ async function loadView() {
     }
     $("view-count").textContent = `${state.total.toLocaleString()} items`;
 
-    renderItemCards(data.items || []);
+    const items = data.items || [];
+    renderItemCards(items);
     renderPagination();
+    loadTags();
+    if (state.showInfoPane && items.length && !items.some((x) => x.id === state.infoItemId)) {
+      populateInfoPane(items[0].id);
+    }
   } catch (err) {
     grid.innerHTML = "";
     showToast(err.message, 3500);
@@ -563,6 +657,7 @@ async function loadView() {
 function renderSeriesCards(seriesList) {
   const grid = $("grid-container");
   const empty = $("empty-state");
+  grid.classList.remove("list-mode");
   if (!seriesList.length) {
     grid.innerHTML = "";
     empty.classList.remove("hidden");
@@ -595,11 +690,60 @@ function renderItemCards(items) {
   const grid = $("grid-container");
   const empty = $("empty-state");
   if (!items.length) {
+    grid.classList.remove("list-mode");
     grid.innerHTML = "";
     empty.classList.remove("hidden");
     return;
   }
   empty.classList.add("hidden");
+
+  if (state.viewLayout === "list") {
+    grid.classList.add("list-mode");
+    grid.innerHTML = `
+      <table class="list-table">
+        <thead>
+          <tr>
+            <th>Flags</th>
+            <th>Title</th>
+            <th>Category</th>
+            <th>Artist / Author</th>
+            <th style="text-align:right">Rating</th>
+            <th style="text-align:right">Pages</th>
+            <th style="text-align:right">Size</th>
+            <th style="text-align:right">Posted</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items
+            .map((it) => {
+              const flags = (it.favorite ? "★" : "") + (it.hidden ? "⊘" : "");
+              const rowCls = [
+                it.hidden ? "hidden-row" : "",
+                it.id === state.infoItemId ? "selected-row" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return `
+                <tr class="${rowCls}" data-item-id="${it.id}">
+                  <td class="flags-cell">${flags}</td>
+                  <td class="title-cell">${esc(it.title || it.name)}</td>
+                  <td>${esc(it.category || (it.media_type || "").toUpperCase())}</td>
+                  <td>${esc(it.artists_text || it.publisher || "")}</td>
+                  <td class="num-cell">${it.rating ? it.rating.toFixed(2) : ""}</td>
+                  <td class="num-cell">${it.page_count || ""}</td>
+                  <td class="num-cell">${esc(fmtSize(it.size_bytes))}</td>
+                  <td class="num-cell">${esc(fmtDate(it.posted))}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+    return;
+  }
+
+  grid.classList.remove("list-mode");
   grid.innerHTML = items
     .map((it) => {
       const mtype = it.media_type || "comic";
@@ -611,13 +755,24 @@ function renderItemCards(items) {
       if (it.artists_text) subParts.push(it.artists_text);
       else if (it.publisher) subParts.push(it.publisher);
       else if (it.page_count) subParts.push(`${it.page_count}p`);
+      const cardCls = [
+        "card",
+        it.hidden ? "hidden-item" : "",
+        it.id === state.infoItemId ? "selected-card" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
 
       return `
-        <article class="card" data-item-id="${it.id}">
+        <article class="${cardCls}" data-item-id="${it.id}">
           <div class="card-cover">
             <img src="${BASE}/api/items/${it.id}/cover" alt="" loading="lazy" onerror="this.outerHTML='<div class=\\'cover-placeholder\\'>No Cover</div>'">
             <span class="badge ${badgeCls}">${esc(mtype)}</span>
-            ${it.favorite ? `<span class="fav-pill" title="Favorite">&#9733;</span>` : ""}
+            ${
+              it.favorite || it.hidden
+                ? `<span class="fav-pill" title="Flags">${it.favorite ? "&#9733;" : ""}${it.hidden ? "&#8856;" : ""}</span>`
+                : ""
+            }
             ${
               pct > 0
                 ? `<div class="progress-track"><div class="progress-fill ${it.completed ? "done" : ""}" style="width:${pct}%"></div></div>`
@@ -632,6 +787,68 @@ function renderItemCards(items) {
       `;
     })
     .join("");
+}
+
+async function fetchItemDetailCached(itemId, force = false) {
+  if (!force && state.detailCache.has(itemId)) {
+    const cached = state.detailCache.get(itemId);
+    state.detailCache.delete(itemId);
+    state.detailCache.set(itemId, cached);
+    return cached;
+  }
+  const detail = await apiFetch(`/api/items/${itemId}`);
+  state.detailCache.set(itemId, detail);
+  if (state.detailCache.size > 64) {
+    const oldest = state.detailCache.keys().next().value;
+    state.detailCache.delete(oldest);
+  }
+  return detail;
+}
+
+async function populateInfoPane(itemId, force = false) {
+  if (!state.showInfoPane) return;
+  state.infoItemId = itemId;
+  const body = $("info-pane-body");
+  try {
+    const it = await fetchItemDetailCached(itemId, force);
+    if (state.infoItemId !== itemId) return;
+    const metaBits = [
+      it.category ? `<strong>Category:</strong> ${esc(it.category)}` : "",
+      `<strong>Format:</strong> ${esc((it.media_type || "comic").toUpperCase())}`,
+      it.size_bytes ? `<strong>Size:</strong> ${esc(fmtSize(it.size_bytes))}` : "",
+      it.page_count ? `<strong>Pages:</strong> ${it.page_count}` : "",
+      it.rating ? `<strong>Rating:</strong> ${it.rating.toFixed(2)}` : "",
+      it.posted ? `<strong>Date:</strong> ${esc(fmtDate(it.posted))}` : "",
+      it.progress_page ? `<strong>Last Page:</strong> ${it.progress_page}` : "",
+    ].filter(Boolean);
+
+    body.innerHTML = `
+      <img class="info-pane-cover" src="${BASE}/api/items/${it.id}/cover" alt="" onerror="this.style.display='none'">
+      <h3 class="info-pane-title">${esc(it.title || it.name)}</h3>
+      ${it.alt_title && it.alt_title !== it.title ? `<div class="muted" style="font-size:11px;margin-bottom:6px;">${esc(it.alt_title)}</div>` : ""}
+      <div class="info-pane-meta">${metaBits.join(" &middot; ")}</div>
+      <div class="info-pane-actions">
+        <button class="btn primary" data-info-read="${it.id}">Read</button>
+        <a class="btn" href="${BASE}/api/items/${it.id}/download">Download</a>
+        <button class="btn" data-info-fav="${it.id}" data-val="${it.favorite ? "1" : "0"}">${it.favorite ? "★ Fav" : "☆ Fav"}</button>
+        <button class="btn" data-info-hide="${it.id}" data-val="${it.hidden ? "1" : "0"}">${it.hidden ? "Unhide" : "Hide"}</button>
+        ${isAdminUser() ? `<button class="btn" data-info-edit="${it.id}">Edit</button>` : ""}
+        ${
+          isAdminUser() && getLibraryExternalProviders(it.library_id).length > 0
+            ? `<button class="btn" data-info-match="${it.id}">Match</button>`
+            : ""
+        }
+      </div>
+      ${it.summary ? `<div class="detail-summary" style="font-size:12px;">${esc(it.summary)}</div>` : ""}
+      ${
+        it.tags?.length
+          ? `<div class="detail-tags">${it.tags.map((t) => tagPillHtml(t, "data-info-tag")).join("")}</div>`
+          : ""
+      }
+    `;
+  } catch {
+    // ignore transient hover fetch errors
+  }
 }
 
 function renderPagination() {
@@ -710,10 +927,7 @@ async function openItemDetail(itemId) {
           ${
             it.tags?.length
               ? `<div class="detail-tags">${it.tags
-                  .map(
-                    (t) =>
-                      `<button class="detail-tag" data-detail-tag="${esc(t.full_tag)}">${esc(t.full_tag)}</button>`,
-                  )
+                  .map((t) => tagPillHtml(t, "data-detail-tag"))
                   .join("")}</div>`
               : ""
           }
@@ -1215,7 +1429,42 @@ $("media-filter").addEventListener("change", (e) => {
 $("sort-select").addEventListener("change", (e) => {
   state.sort = e.target.value;
   state.offset = 0;
+  saveUiPrefs();
   loadView();
+});
+
+$("chk-show-hidden").addEventListener("change", (e) => {
+  state.includeHidden = e.target.checked;
+  state.offset = 0;
+  loadView();
+});
+
+$("layout-switch").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-layout]");
+  if (!btn) return;
+  state.viewLayout = btn.dataset.layout;
+  saveUiPrefs();
+  loadView();
+});
+
+$("thumb-size-slider").addEventListener("input", (e) => {
+  state.thumbSize = Number(e.target.value);
+  document.documentElement.style.setProperty("--thumb-min", `${state.thumbSize}px`);
+  saveUiPrefs();
+});
+
+$("chk-info-pane").addEventListener("change", (e) => {
+  state.showInfoPane = e.target.checked;
+  $("info-pane").classList.toggle("hidden", !state.showInfoPane);
+  saveUiPrefs();
+  if (state.showInfoPane && state.infoItemId) {
+    populateInfoPane(state.infoItemId);
+  }
+});
+
+$("tag-ns-select").addEventListener("change", (e) => {
+  state.tagNs = e.target.value;
+  loadTags();
 });
 
 let tagSearchTimer = null;
@@ -1256,15 +1505,85 @@ $("active-filters").addEventListener("click", (e) => {
   }
 });
 
+let hoverInfoTimer = null;
+$("grid-container").addEventListener("mouseover", (e) => {
+  if (!state.showInfoPane) return;
+  const el = e.target.closest("[data-item-id]");
+  if (!el) return;
+  const id = Number(el.dataset.itemId);
+  if (!id || id === state.infoItemId) return;
+  clearTimeout(hoverInfoTimer);
+  hoverInfoTimer = setTimeout(() => populateInfoPane(id), 100);
+});
+
 $("grid-container").addEventListener("click", (e) => {
-  const card = e.target.closest(".card");
-  if (!card) return;
-  if (card.dataset.seriesId) {
-    state.seriesId = Number(card.dataset.seriesId);
+  const el = e.target.closest("[data-series-id], [data-item-id]");
+  if (!el) return;
+  if (el.dataset.seriesId) {
+    state.seriesId = Number(el.dataset.seriesId);
     loadView();
-  } else if (card.dataset.itemId) {
-    openItemDetail(Number(card.dataset.itemId));
+  } else if (el.dataset.itemId) {
+    const id = Number(el.dataset.itemId);
+    if (state.showInfoPane) {
+      populateInfoPane(id);
+    }
+    openItemDetail(id);
   }
+});
+
+$("info-pane-body").addEventListener("click", async (e) => {
+  const readBtn = e.target.closest("[data-info-read]");
+  if (readBtn) {
+    openReader(Number(readBtn.dataset.infoRead));
+    return;
+  }
+  const favBtn = e.target.closest("[data-info-fav]");
+  if (favBtn) {
+    const id = Number(favBtn.dataset.infoFav);
+    const nextVal = favBtn.dataset.val !== "1";
+    await apiFetch(`/api/items/${id}/flags`, {
+      method: "POST",
+      body: JSON.stringify({ favorite: nextVal }),
+    });
+    state.detailCache.delete(id);
+    await populateInfoPane(id, true);
+    loadView();
+    return;
+  }
+  const hideBtn = e.target.closest("[data-info-hide]");
+  if (hideBtn) {
+    const id = Number(hideBtn.dataset.infoHide);
+    const nextVal = hideBtn.dataset.val !== "1";
+    await apiFetch(`/api/items/${id}/flags`, {
+      method: "POST",
+      body: JSON.stringify({ hidden: nextVal }),
+    });
+    state.detailCache.delete(id);
+    await populateInfoPane(id, true);
+    loadView();
+    return;
+  }
+  const editBtn = e.target.closest("[data-info-edit]");
+  if (editBtn) {
+    openEditMetadataModal("item", Number(editBtn.dataset.infoEdit));
+    return;
+  }
+  const matchBtn = e.target.closest("[data-info-match]");
+  if (matchBtn) {
+    openMatchModal("item", Number(matchBtn.dataset.infoMatch));
+    return;
+  }
+  const tagBtn = e.target.closest("[data-info-tag]");
+  if (tagBtn) {
+    toggleIncludeTag(tagBtn.dataset.infoTag);
+  }
+});
+
+$("info-pane-body").addEventListener("contextmenu", (e) => {
+  const tagBtn = e.target.closest("[data-info-tag]");
+  if (!tagBtn) return;
+  e.preventDefault();
+  toggleExcludeTag(tagBtn.dataset.infoTag);
 });
 
 $("btn-prev-page").addEventListener("click", () => {

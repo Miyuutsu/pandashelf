@@ -41,7 +41,7 @@
       </div>
 
       <form id="search-form" class="search-bar">
-        <input type="search" id="search-input" placeholder="Search title, series, author, ISBN, tag...">
+        <input type="search" id="search-input" placeholder='Search title, GID, artist:name, -exclude, "exact phrase" (Ctrl+F)...'>
         <button type="submit" class="btn">Search</button>
       </form>
 
@@ -72,6 +72,9 @@
 
         <div class="sidebar-section tags-section">
           <div class="section-label">Tags</div>
+          <select id="tag-ns-select" class="select-input tag-ns-select" title="Filter by tag namespace">
+            <option value="">All Tags</option>
+          </select>
           <input type="search" id="tag-search" class="tag-filter-input" placeholder="Filter tags...">
           <div class="tag-hint muted">Click to include &middot; &minus; to exclude</div>
           <div id="tag-list" class="tag-list"></div>
@@ -105,6 +108,32 @@
             </select>
 
             <select id="sort-select" class="select-input" title="Sort order"></select>
+
+            <label class="toolbar-check" title="Show hidden items">
+              <input type="checkbox" id="chk-show-hidden">
+              <span>Hidden</span>
+            </label>
+
+            <div id="layout-switch" class="segmented" title="Switch between Grid and List view">
+              <button data-layout="grid" class="seg-btn active">Grid</button>
+              <button data-layout="list" class="seg-btn">List</button>
+            </div>
+
+            <input
+              type="range"
+              id="thumb-size-slider"
+              class="thumb-size-slider"
+              min="120"
+              max="280"
+              step="10"
+              value="175"
+              title="Thumbnail size"
+            >
+
+            <label class="toolbar-check" title="Toggle right-hand Info Pane">
+              <input type="checkbox" id="chk-info-pane">
+              <span>Info Pane</span>
+            </label>
           </div>
         </div>
 
@@ -120,6 +149,13 @@
           <button id="btn-next-page" class="btn">Next &raquo;</button>
         </div>
       </main>
+
+      <!-- Optional Right-Hand Information Pane -->
+      <aside id="info-pane" class="info-pane hidden">
+        <div id="info-pane-body" class="info-pane-body">
+          <div class="muted">Hover or select an item to preview.</div>
+        </div>
+      </aside>
     </div>
   </div>
 

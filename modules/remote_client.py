@@ -276,17 +276,44 @@ class RemoteClient:
         self,
         *,
         library_id: int | None = None,
+        series_id: int | None = None,
+        media_type: str = "",
+        category: str = "",
+        item_q: str = "",
+        include_tags: list[str] | None = None,
+        exclude_tags: list[str] | None = None,
+        fav_only: bool = False,
+        include_hidden: bool = False,
         ns: str = "",
         q: str = "",
         limit: int = 300,
     ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {
-            "library_id": library_id,
-            "ns": ns.strip(),
-            "q": q.strip(),
-            "limit": limit,
-        }
-        data = self._request_json("GET", "/api/tags", params=params)
+        pairs: list[tuple[str, str]] = [("limit", str(limit))]
+        if library_id is not None:
+            pairs.append(("library_id", str(library_id)))
+        if series_id is not None:
+            pairs.append(("series_id", str(series_id)))
+        if media_type.strip():
+            pairs.append(("media_type", media_type.strip()))
+        if category.strip():
+            pairs.append(("category", category.strip()))
+        if item_q.strip():
+            pairs.append(("item_q", item_q.strip()))
+        if fav_only:
+            pairs.append(("fav_only", "true"))
+        if include_hidden:
+            pairs.append(("include_hidden", "true"))
+        if ns.strip():
+            pairs.append(("ns", ns.strip()))
+        if q.strip():
+            pairs.append(("q", q.strip()))
+        for t in include_tags or []:
+            if t.strip():
+                pairs.append(("include_tag", t.strip()))
+        for t in exclude_tags or []:
+            if t.strip():
+                pairs.append(("exclude_tag", t.strip()))
+        data = self._request_json("GET", "/api/tags", params=pairs)
         return list(data.get("tags") or [])
 
     # ------------------------------------------------------------------
@@ -416,6 +443,119 @@ class RemoteClient:
                     "location": location,
                     "progress_pct": progress_pct,
                     "completed": completed,
+                },
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # External Metadata Lookup & Manual Metadata Editing
+    # ------------------------------------------------------------------
+    def external_search(
+        self,
+        library_id: int,
+        query: str,
+        *,
+        isbn: str = "",
+        providers: list[str] | None = None,
+        limit_per_provider: int = 6,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        return dict(
+            self._request_json(
+                "POST",
+                "/api/external/search",
+                json_body={
+                    "library_id": int(library_id),
+                    "query": query,
+                    "isbn": isbn,
+                    "providers": list(providers or []),
+                    "limit_per_provider": int(limit_per_provider),
+                    "refresh": bool(refresh),
+                },
+                timeout=30.0,
+            )
+        )
+
+    def apply_external_to_series(
+        self,
+        series_id: int,
+        match: dict[str, Any],
+        *,
+        lock_fields: bool = True,
+        force_locked: bool = False,
+        propagate_tags: bool = True,
+    ) -> dict[str, Any]:
+        return dict(
+            self._request_json(
+                "POST",
+                f"/api/series/{series_id}/external-apply",
+                json_body={
+                    "match": match,
+                    "lock_fields": lock_fields,
+                    "force_locked": force_locked,
+                    "propagate_tags": propagate_tags,
+                },
+            )
+        )
+
+    def apply_external_to_item(
+        self,
+        item_id: int,
+        match: dict[str, Any],
+        *,
+        lock_fields: bool = True,
+        force_locked: bool = False,
+    ) -> dict[str, Any]:
+        return dict(
+            self._request_json(
+                "POST",
+                f"/api/items/{item_id}/external-apply",
+                json_body={
+                    "match": match,
+                    "lock_fields": lock_fields,
+                    "force_locked": force_locked,
+                },
+            )
+        )
+
+    def patch_series_metadata(
+        self,
+        series_id: int,
+        fields: dict[str, Any],
+        *,
+        locked_fields: list[str] | None = None,
+        auto_lock_edited: bool = False,
+    ) -> dict[str, Any]:
+        return dict(
+            self._request_json(
+                "PATCH",
+                f"/api/series/{series_id}/metadata",
+                json_body={
+                    "fields": fields,
+                    "locked_fields": locked_fields,
+                    "auto_lock_edited": auto_lock_edited,
+                },
+            )
+        )
+
+    def patch_item_metadata(
+        self,
+        item_id: int,
+        fields: dict[str, Any],
+        *,
+        tags: list[str] | None = None,
+        locked_fields: list[str] | None = None,
+        auto_lock_edited: bool = False,
+    ) -> dict[str, Any]:
+        return dict(
+            self._request_json(
+                "PATCH",
+                f"/api/items/{item_id}/metadata",
+                json_body={
+                    "fields": fields,
+                    "tags": tags,
+                    "locked_fields": locked_fields,
+                    "auto_lock_edited": auto_lock_edited,
                 },
             )
         )

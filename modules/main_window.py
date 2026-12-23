@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import tempfile
+import time
 from collections import OrderedDict
 from typing import Any
 from urllib.parse import urlparse
@@ -22,6 +23,11 @@ from modules.config import (
 )
 from modules.database import init_local_db
 from modules.indexer import IndexerThread
+from modules.metadata_dialogs import (
+    EditMetadataDialog,
+    MatchMetadataDialog,
+    get_local_library_external_providers,
+)
 from modules.qt_compat import QtCore, QtGui, QtWidgets
 from modules.remote_client import RemoteClient, RemoteClientError
 from modules.remote_source import RemoteGallerySource
@@ -44,10 +50,10 @@ _REMOTE_SORT_MAP = {
     "Posted (Newest)": "posted_desc",
     "Posted (Oldest)": "posted_asc",
     "Rating (High)": "rating_desc",
-    "Size (Largest)": "added_desc",
-    "Size (Smallest)": "added_asc",
+    "Size (Largest)": "size_desc",
+    "Size (Smallest)": "size_asc",
     "Title (A-Z)": "title_asc",
-    "Random": "added_desc",
+    "Random": "random",
 }
 
 URL_HOST_LABELS = {
@@ -252,6 +258,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_fav_only = QtWidgets.QCheckBox("★ Favs")
         self.chk_fav_only.stateChanged.connect(self.refresh_results)
         top_bar.addWidget(self.chk_fav_only)
+
+        self.chk_continue = QtWidgets.QCheckBox("Continue")
+        self.chk_continue.setToolTip("Show items currently in progress (Continue Reading)")
+        self.chk_continue.stateChanged.connect(self.refresh_results)
+        top_bar.addWidget(self.chk_continue)
 
         self.chk_show_hidden = QtWidgets.QCheckBox("Hidden")
         self.chk_show_hidden.stateChanged.connect(self.refresh_results)
@@ -508,6 +519,23 @@ class MainWindow(QtWidgets.QMainWindow):
             act_row2.addWidget(b)
         info_layout.addLayout(act_row2)
 
+        act_row3 = QtWidgets.QHBoxLayout()
+        self.btn_info_edit = QtWidgets.QPushButton("Edit Metadata")
+        self.btn_info_edit.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.btn_info_edit.setEnabled(False)
+        self.btn_info_edit.clicked.connect(
+            lambda: self._info_item and self._open_edit_metadata(self._info_item)
+        )
+        self.btn_info_match = QtWidgets.QPushButton("Match Metadata")
+        self.btn_info_match.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.btn_info_match.setVisible(False)
+        self.btn_info_match.clicked.connect(
+            lambda: self._info_item and self._open_match_metadata(self._info_item)
+        )
+        act_row3.addWidget(self.btn_info_edit)
+        act_row3.addWidget(self.btn_info_match)
+        info_layout.addLayout(act_row3)
+
         self.info_tags_scroll = QtWidgets.QScrollArea()
         self.info_tags_scroll.setWidgetResizable(True)
         self.info_tags_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -632,9 +660,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
             raw_inc = set(self._sanitize_str_list(ui_cfg.get("last_include_tags")))
             raw_exc = set(self._sanitize_str_list(ui_cfg.get("last_exclude_tags"))) - raw_inc
-            valid = self._existing_tags_in_db(raw_inc | raw_exc)
-            self.include_tags = raw_inc & valid
-            self.exclude_tags = raw_exc & valid
+            if self._is_remote():
+                self.include_tags = raw_inc
+                self.exclude_tags = raw_exc
+            else:
+                valid = self._existing_tags_in_db(raw_inc | raw_exc)
+                self.include_tags = raw_inc & valid
+                self.exclude_tags = raw_exc & valid
 
             clean_inc = sorted(self.include_tags)
             clean_exc = sorted(self.exclude_tags)
@@ -754,6 +786,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_mode_ui()
             self._sync_library_dropdown()
             self._sync_category_dropdown()
+            if initial:
+                self._restore_browse_state()
             self.refresh_results()
             return
 
@@ -1188,32 +1222,42 @@ class MainWindow(QtWidgets.QMainWindow):
             "favorite": 1 if it.get("favorite") else 0,
             "hidden": 1 if it.get("hidden") else 0,
             "last_page": max(0, prog_page - 1) if prog_page > 0 else 0,
+            "progress_pct": float(it.get("progress_pct") or 0.0),
+            "completed": 1 if it.get("completed") else 0,
         }
 
     def _refresh_results_remote(self) -> None:
         if self.remote_client is None:
             return
-        sort_key = _REMOTE_SORT_MAP.get(self.sort_combo.currentText(), "posted_desc")
-        cat = self.cat_combo.currentText()
-        try:
-            data = self.remote_client.list_items(
-                library_id=self._selected_library_id(),
-                category="" if cat == "All Categories" else cat,
-                q=self.search_input.text().strip(),
-                include_tags=sorted(self.include_tags),
-                exclude_tags=sorted(self.exclude_tags),
-                fav_only=self.chk_fav_only.isChecked(),
-                include_hidden=self.chk_show_hidden.isChecked(),
-                sort=sort_key,
-                limit=self._remote_limit,
-                offset=self._remote_offset,
-            )
-        except RemoteClientError as exc:
-            self.status_bar.showMessage(f"Remote error: {exc}", 8000)
-            return
-
-        self._remote_total = int(data.get("total") or 0)
-        rows = [self._normalize_remote_item(r) for r in (data.get("items") or [])]
+        if self.chk_continue.isChecked():
+            try:
+                cont_items = self.remote_client.list_continue_reading(limit=self._remote_limit)
+            except RemoteClientError as exc:
+                self.status_bar.showMessage(f"Remote error: {exc}", 8000)
+                return
+            self._remote_total = len(cont_items)
+            rows = [self._normalize_remote_item(r) for r in cont_items]
+        else:
+            sort_key = _REMOTE_SORT_MAP.get(self.sort_combo.currentText(), "posted_desc")
+            cat = self.cat_combo.currentText()
+            try:
+                data = self.remote_client.list_items(
+                    library_id=self._selected_library_id(),
+                    category="" if cat == "All Categories" else cat,
+                    q=self.search_input.text().strip(),
+                    include_tags=sorted(self.include_tags),
+                    exclude_tags=sorted(self.exclude_tags),
+                    fav_only=self.chk_fav_only.isChecked(),
+                    include_hidden=self.chk_show_hidden.isChecked(),
+                    sort=sort_key,
+                    limit=self._remote_limit,
+                    offset=self._remote_offset,
+                )
+            except RemoteClientError as exc:
+                self.status_bar.showMessage(f"Remote error: {exc}", 8000)
+                return
+            self._remote_total = int(data.get("total") or 0)
+            rows = [self._normalize_remote_item(r) for r in (data.get("items") or [])]
         self.model.set_rows(rows)
 
         show_pager = self._remote_total > self._remote_limit or self._remote_offset > 0
@@ -1256,18 +1300,35 @@ class MainWindow(QtWidgets.QMainWindow):
             "Title (A-Z)": "lower(COALESCE(NULLIF(i.title, ''), i.name)) ASC",
             "Random": "RANDOM()",
         }
-        order_sql = sort_map.get(self.sort_combo.currentText(), "i.posted DESC")
+        if self.chk_continue.isChecked():
+            cont_clause = (
+                "COALESCE(rp.completed, 0) = 0 AND "
+                "(COALESCE(rp.page, 0) > 0 OR COALESCE(rp.progress_pct, 0) > 0 "
+                "OR COALESCE(rp.location, '') != '')"
+            )
+            where_sql = f"{where_sql} AND {cont_clause}" if where_sql else f"WHERE {cont_clause}"
+            order_sql = "rp.updated_at DESC, i.id DESC"
+        else:
+            order_sql = sort_map.get(self.sort_combo.currentText(), "i.posted DESC")
 
         sql = f"""
-            SELECT i.id, i.rel_path, i.name, i.is_dir, i.size_bytes, i.fingerprint,
+            SELECT i.id, i.library_id, i.rel_path, i.name, i.is_dir, i.size_bytes, i.fingerprint,
                    i.source, i.source_id, i.gid, i.token,
                    i.title, i.alt_title, i.series, i.volume, i.number,
                    i.category, i.summary, i.language_iso, i.rtl, i.age_rating,
                    i.posted, i.rating, i.filecount, i.artists_text, i.urls_json,
                    COALESCE(uf.favorite, 0), COALESCE(uf.hidden, 0), COALESCE(uf.last_page, 0),
-                   COALESCE(i.media_type, 'comic')
+                   COALESCE(i.media_type, 'comic'),
+                   COALESCE(rp.progress_pct, 0.0), COALESCE(rp.completed, 0)
             FROM items i
             LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+            LEFT JOIN reading_progress rp ON rp.item_id = i.id AND rp.user_id = (
+                SELECT COALESCE(
+                    (SELECT id FROM users WHERE is_active = 1
+                     ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC LIMIT 1),
+                    1
+                )
+            )
             {where_sql}
             ORDER BY {order_sql}
         """
@@ -1275,6 +1336,7 @@ class MainWindow(QtWidgets.QMainWindow):
         raw_rows = cur.execute(sql, params).fetchall()
         cols = (
             "id",
+            "library_id",
             "rel_path",
             "name",
             "is_dir",
@@ -1303,6 +1365,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "hidden",
             "last_page",
             "media_type",
+            "progress_pct",
+            "completed",
         )
         rows = [dict(zip(cols, r, strict=True)) for r in raw_rows]
         self.model.set_rows(rows)
@@ -1365,9 +1429,16 @@ class MainWindow(QtWidgets.QMainWindow):
         q = self.tag_filter_input.text().strip().lower()
 
         if self._is_remote() and self.remote_client is not None:
+            cat = self.cat_combo.currentText()
             try:
                 remote_tags = self.remote_client.list_tags(
                     library_id=self._selected_library_id(),
+                    category="" if cat == "All Categories" else cat,
+                    item_q=self.search_input.text().strip(),
+                    include_tags=sorted(self.include_tags),
+                    exclude_tags=sorted(self.exclude_tags),
+                    fav_only=self.chk_fav_only.isChecked(),
+                    include_hidden=self.chk_show_hidden.isChecked(),
                     ns="" if ns == "All Tags" else ns,
                     q=q,
                     limit=300,
@@ -1520,6 +1591,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_info_dir,
             self.btn_info_fav,
             self.btn_info_hide,
+            self.btn_info_edit,
         )
         if not item:
             self.info_thumb_label.setPixmap(QtGui.QPixmap())
@@ -1530,6 +1602,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_info_links.setText("")
             for b in btns:
                 b.setEnabled(False)
+            self.btn_info_match.setVisible(False)
             self.btn_info_fav.setChecked(False)
             self.btn_info_hide.setChecked(False)
             return
@@ -1538,6 +1611,8 @@ class MainWindow(QtWidgets.QMainWindow):
             b.setEnabled(True)
         if self._is_remote():
             self.btn_info_dir.setEnabled(False)
+        ext_provs = self._get_library_external_providers(int(item.get("library_id") or 1))
+        self.btn_info_match.setVisible(bool(ext_provs))
         self.btn_info_fav.setChecked(bool(item["favorite"]))
         self.btn_info_hide.setChecked(bool(item["hidden"]))
 
@@ -1820,20 +1895,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- Flags & Last-Read Persistence ----
     def _find_item_meta_by_rel(self, rel_path: str) -> tuple[int | None, int]:
+        viewer_pages = 0
+        viewer_id: int | None = None
+        if rel_path in self._viewer_tabs:
+            v = self._viewer_tabs[rel_path]
+            viewer_id = int(v.item["id"])
+            viewer_pages = v.source.page_count()
+        elif rel_path in self._viewer_windows:
+            v = self._viewer_windows[rel_path].viewer
+            viewer_id = int(v.item["id"])
+            viewer_pages = v.source.page_count()
+
         row_idx = self.model.find_row_by_rel(rel_path)
         if row_idx >= 0:
             row = self.model.get_row(row_idx)
             if row:
-                return int(row["id"]), int(row.get("filecount") or 0)
+                return int(row["id"]), max(int(row.get("filecount") or 0), viewer_pages)
         if self._info_item and self._info_item["rel_path"] == rel_path:
-            return int(self._info_item["id"]), int(self._info_item.get("filecount") or 0)
-        if rel_path in self._viewer_tabs:
-            v = self._viewer_tabs[rel_path]
-            return int(v.item["id"]), v.source.page_count()
-        if rel_path in self._viewer_windows:
-            v = self._viewer_windows[rel_path].viewer
-            return int(v.item["id"]), v.source.page_count()
-        return None, 0
+            return int(self._info_item["id"]), max(
+                int(self._info_item.get("filecount") or 0), viewer_pages
+            )
+        return viewer_id, viewer_pages
 
     def _persist_flags(self, rel_path: str, fav: int, hid: int) -> None:
         if self._is_remote() and self.remote_client is not None:
@@ -1932,6 +2014,50 @@ class MainWindow(QtWidgets.QMainWindow):
             """,
             [(rel, page, rel) for rel, page in batch],
         )
+
+        # Mirror Local Qt reads into reading_progress (1-based) so Web/OPDS Continue Reading stays in sync
+        urow = self.conn.execute(
+            """
+            SELECT id FROM users
+            WHERE is_active = 1
+            ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1;
+            """
+        ).fetchone()
+        uid = int(urow[0]) if urow else 1
+        now = int(time.time())
+        rp_rows: list[tuple[Any, ...]] = []
+        for rel, page_idx in batch:
+            irow = self.conn.execute(
+                "SELECT id, filecount FROM items WHERE rel_path = ?;", (rel,)
+            ).fetchone()
+            if not irow:
+                continue
+            iid = int(irow[0])
+            _, known_total = self._find_item_meta_by_rel(rel)
+            total = max(int(irow[1] or 0), known_total)
+            page_num = max(1, int(page_idx) + 1)
+            pct = min(100.0, round((page_num / total) * 100.0, 2)) if total > 0 else 0.0
+            done = 1 if (total > 0 and page_num >= total) else 0
+            rp_rows.append((uid, iid, rel, page_num, total, f"page:{page_num}", pct, done, now))
+        if rp_rows:
+            self.conn.executemany(
+                """
+                INSERT INTO reading_progress (
+                    user_id, item_id, rel_path, page, total_pages, location,
+                    progress_pct, completed, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, item_id) DO UPDATE SET
+                    rel_path = excluded.rel_path,
+                    page = excluded.page,
+                    total_pages = MAX(reading_progress.total_pages, excluded.total_pages),
+                    location = excluded.location,
+                    progress_pct = excluded.progress_pct,
+                    completed = excluded.completed,
+                    updated_at = excluded.updated_at;
+                """,
+                rp_rows,
+            )
         self.conn.commit()
 
     def _toggle_info_favorite(self) -> None:
@@ -1961,6 +2087,57 @@ class MainWindow(QtWidgets.QMainWindow):
         row = self.model.get_row(idx.row()) if idx.isValid() else self._info_item
         if row:
             self._persist_flags(row["rel_path"], int(row["favorite"]), 0 if row["hidden"] else 1)
+
+    # ---- Metadata Editing & Opt-In External Matching ----
+    def _get_library_external_providers(self, library_id: int) -> list[str]:
+        if self._is_remote():
+            for lib in self._remote_libraries:
+                if int(lib.get("id") or 0) == library_id:
+                    return [str(p) for p in (lib.get("external_providers") or []) if p]
+            return []
+        return get_local_library_external_providers(self.conn, library_id)
+
+    def _open_edit_metadata(self, item: dict[str, Any]) -> None:
+        dlg = EditMetadataDialog(
+            item,
+            conn=None if self._is_remote() else self.conn,
+            remote_client=self.remote_client if self._is_remote() else None,
+            parent=self,
+        )
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._remote_detail_cache.pop(int(item["id"]), None)
+            self.refresh_results()
+            if self._info_item and int(self._info_item["id"]) == int(item["id"]):
+                row_idx = self.model.find_row_by_rel(item["rel_path"])
+                updated = self.model.get_row(row_idx) if row_idx >= 0 else None
+                self._populate_info_pane(updated or item)
+            self.status_bar.showMessage("Metadata saved.", 4000)
+
+    def _open_match_metadata(self, item: dict[str, Any]) -> None:
+        provs = self._get_library_external_providers(int(item.get("library_id") or 1))
+        if not provs:
+            QtWidgets.QMessageBox.information(
+                self,
+                "External Metadata Disabled",
+                "External metadata lookup is disabled for this library.\n"
+                "Add `external_providers = [...]` to its [[libraries]] block in pandashelf.toml to opt in.",
+            )
+            return
+        dlg = MatchMetadataDialog(
+            item,
+            provs,
+            conn=None if self._is_remote() else self.conn,
+            remote_client=self.remote_client if self._is_remote() else None,
+            parent=self,
+        )
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._remote_detail_cache.pop(int(item["id"]), None)
+            self.refresh_results()
+            if self._info_item and int(self._info_item["id"]) == int(item["id"]):
+                row_idx = self.model.find_row_by_rel(item["rel_path"])
+                updated = self.model.get_row(row_idx) if row_idx >= 0 else None
+                self._populate_info_pane(updated or item)
+            self.status_bar.showMessage("External metadata applied.", 4000)
 
     # ---- External Actions & Context Menu ----
     def open_externally(self, item: dict[str, Any]) -> None:
@@ -2032,6 +2209,10 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Unmark Favorite{fav_hint}" if row["favorite"] else f"Mark Favorite{fav_hint}"
         )
         act_hide = menu.addAction(f"Unhide{hide_hint}" if row["hidden"] else f"Hide{hide_hint}")
+        menu.addSeparator()
+        act_edit_meta = menu.addAction("Edit Metadata...")
+        ext_provs = self._get_library_external_providers(int(row.get("library_id") or 1))
+        act_match_meta = menu.addAction("Match External Metadata...") if ext_provs else None
 
         if remote:
             cached = self._remote_detail_cache.get(int(row["id"])) or {}
@@ -2074,6 +2255,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._persist_flags(row["rel_path"], 0 if row["favorite"] else 1, int(row["hidden"]))
         elif chosen == act_hide:
             self._persist_flags(row["rel_path"], int(row["favorite"]), 0 if row["hidden"] else 1)
+        elif chosen == act_edit_meta:
+            self._open_edit_metadata(row)
+        elif act_match_meta is not None and chosen == act_match_meta:
+            self._open_match_metadata(row)
         elif chosen in quick_map:
             self.toggle_include_tag(quick_map[chosen])
 

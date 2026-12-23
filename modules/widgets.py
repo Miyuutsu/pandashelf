@@ -304,6 +304,27 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
             painter.setFont(f)
             painter.drawText(p_rect, QtCore.Qt.AlignmentFlag.AlignCenter, p_text)
 
+        pct = float(row.get("progress_pct") or 0.0)
+        if pct <= 0.0 and row.get("last_page") and row.get("filecount"):
+            pct = min(100.0, ((int(row["last_page"]) + 1) / int(row["filecount"])) * 100.0)
+        if row.get("completed"):
+            pct = 100.0
+        if pct > 0.0:
+            bar_h = 4
+            bar_y = img_rect.bottom() - bar_h + 1
+            painter.fillRect(
+                QtCore.QRect(img_rect.left(), bar_y, img_rect.width(), bar_h),
+                QtGui.QColor(0, 0, 0, 175),
+            )
+            fill_w = max(2, int(round(img_rect.width() * min(100.0, pct) / 100.0)))
+            fill_color = (
+                QtGui.QColor(76, 195, 138) if row.get("completed") else QtGui.QColor(76, 141, 255)
+            )
+            painter.fillRect(
+                QtCore.QRect(img_rect.left(), bar_y, fill_w, bar_h),
+                fill_color,
+            )
+
         text_rect = QtCore.QRect(
             rect.left() + 5,
             img_rect.bottom() + 4,

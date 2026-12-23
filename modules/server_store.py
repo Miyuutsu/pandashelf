@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import shlex
 import sqlite3
 import time
 from typing import Any
@@ -18,7 +19,10 @@ _ITEM_SORT_SQL: dict[str, str] = {
     "added_desc": "i.mtime_ns DESC, i.id DESC",
     "added_asc": "i.mtime_ns ASC, i.id ASC",
     "rating_desc": "i.rating DESC, i.posted DESC",
+    "size_desc": "i.size_bytes DESC, i.id DESC",
+    "size_asc": "i.size_bytes ASC, i.id ASC",
     "pages_desc": "i.filecount DESC, i.id DESC",
+    "random": "RANDOM()",
     "order_asc": (
         "CASE WHEN i.sort_order > 0 THEN 0 ELSE 1 END ASC, i.sort_order ASC, LOWER(i.name) ASC"
     ),
@@ -196,8 +200,17 @@ def _row_to_item_summary(r: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
-def list_items(
-    conn: sqlite3.Connection,
+def _parse_search_tokens(text: str) -> list[str]:
+    clean = text.strip()
+    if not clean:
+        return []
+    try:
+        return shlex.split(clean)
+    except ValueError:
+        return clean.split()
+
+
+def _build_items_where(
     *,
     library_id: int | None = None,
     series_id: int | None = None,
@@ -208,11 +221,7 @@ def list_items(
     exclude_tags: list[str] | None = None,
     fav_only: bool = False,
     include_hidden: bool = False,
-    sort: str = "posted_desc",
-    limit: int = 50,
-    offset: int = 0,
-    user_id: int = 1,
-) -> tuple[int, list[dict[str, Any]]]:
+) -> tuple[str, list[Any]]:
     where: list[str] = ["1=1"]
     params: list[Any] = []
 
@@ -240,23 +249,40 @@ def list_items(
     if not include_hidden:
         where.append("COALESCE(uf.hidden, 0) = 0")
 
-    clean_q = q.strip()
-    if clean_q:
-        like = f"%{clean_q}%"
-        where.append(
-            """
-            (
-                i.title LIKE ? OR i.alt_title LIKE ? OR i.name LIKE ?
-                OR i.series LIKE ? OR i.artists_text LIKE ? OR i.publisher LIKE ?
-                OR i.isbn LIKE ?
-                OR EXISTS (
-                    SELECT 1 FROM item_tags tq
-                    WHERE tq.item_id = i.id AND tq.full_tag LIKE ?
-                )
+    for tok in _parse_search_tokens(q):
+        neg = tok.startswith("-") and len(tok) > 1
+        term = tok[1:] if neg else tok
+        low = term.lower()
+        like = f"%{low}%"
+        if low.startswith("source:"):
+            expr = "LOWER(i.source) LIKE ?"
+            tparams: list[Any] = [f"%{low[7:]}%"]
+        elif low.startswith("isbn:"):
+            expr = "LOWER(i.isbn) LIKE ?"
+            tparams = [f"%{low[5:]}%"]
+        elif term.isdigit() and len(term) <= 18:
+            expr = (
+                "(i.source_id = ? OR i.gid = ? OR LOWER(i.title) LIKE ? "
+                "OR LOWER(i.name) LIKE ? OR LOWER(i.isbn) LIKE ?)"
             )
-            """
-        )
-        params.extend([like, like, like, like, like, like, like, like])
+            tparams = [term, int(term), like, like, like]
+        elif ":" in term:
+            expr = (
+                "EXISTS (SELECT 1 FROM item_tags tq "
+                "WHERE tq.item_id = i.id AND LOWER(tq.full_tag) LIKE ?)"
+            )
+            tparams = [like]
+        else:
+            expr = (
+                "(LOWER(i.title) LIKE ? OR LOWER(i.alt_title) LIKE ? OR LOWER(i.name) LIKE ? "
+                "OR LOWER(i.series) LIKE ? OR LOWER(i.artists_text) LIKE ? "
+                "OR LOWER(i.publisher) LIKE ? OR LOWER(i.isbn) LIKE ? "
+                "OR EXISTS (SELECT 1 FROM item_tags tq "
+                "WHERE tq.item_id = i.id AND LOWER(tq.full_tag) LIKE ?))"
+            )
+            tparams = [like, like, like, like, like, like, like, like]
+        where.append(f"NOT {expr}" if neg else expr)
+        params.extend(tparams)
 
     for tag in include_tags or []:
         t = tag.strip().lower()
@@ -276,7 +302,37 @@ def list_items(
         )
         params.append(t)
 
-    where_sql = " AND ".join(where)
+    return " AND ".join(where), params
+
+
+def list_items(
+    conn: sqlite3.Connection,
+    *,
+    library_id: int | None = None,
+    series_id: int | None = None,
+    media_type: str = "",
+    category: str = "",
+    q: str = "",
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    fav_only: bool = False,
+    include_hidden: bool = False,
+    sort: str = "posted_desc",
+    limit: int = 50,
+    offset: int = 0,
+    user_id: int = 1,
+) -> tuple[int, list[dict[str, Any]]]:
+    where_sql, params = _build_items_where(
+        library_id=library_id,
+        series_id=series_id,
+        media_type=media_type,
+        category=category,
+        q=q,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        fav_only=fav_only,
+        include_hidden=include_hidden,
+    )
     total = int(
         conn.execute(
             f"""
@@ -303,7 +359,11 @@ def list_items(
             i.artists_text, i.sort_order,
             COALESCE(uf.favorite, 0),
             COALESCE(uf.hidden, 0),
-            COALESCE(rp.page, uf.last_page, 0),
+            CASE
+                WHEN rp.page IS NOT NULL THEN rp.page
+                WHEN COALESCE(uf.last_page, 0) > 0 THEN uf.last_page + 1
+                ELSE 0
+            END,
             COALESCE(rp.location, ''),
             COALESCE(rp.progress_pct, 0.0),
             COALESCE(rp.completed, 0),
@@ -383,7 +443,11 @@ def get_item_detail(
             i.artists_text, i.sort_order,
             COALESCE(uf.favorite, 0),
             COALESCE(uf.hidden, 0),
-            COALESCE(rp.page, uf.last_page, 0),
+            CASE
+                WHEN rp.page IS NOT NULL THEN rp.page
+                WHEN COALESCE(uf.last_page, 0) > 0 THEN uf.last_page + 1
+                ELSE 0
+            END,
             COALESCE(rp.location, ''),
             COALESCE(rp.progress_pct, 0.0),
             COALESCE(rp.completed, 0),
@@ -444,21 +508,36 @@ def list_tags(
     conn: sqlite3.Connection,
     *,
     library_id: int | None = None,
+    series_id: int | None = None,
+    media_type: str = "",
+    category: str = "",
+    item_q: str = "",
+    include_tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    fav_only: bool = False,
+    include_hidden: bool = False,
     ns: str = "",
     q: str = "",
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    where: list[str] = ["1=1"]
-    params: list[Any] = []
-    if library_id is not None:
-        where.append("i.library_id = ?")
-        params.append(library_id)
+    item_where, params = _build_items_where(
+        library_id=library_id,
+        series_id=series_id,
+        media_type=media_type,
+        category=category,
+        q=item_q,
+        include_tags=include_tags,
+        exclude_tags=exclude_tags,
+        fav_only=fav_only,
+        include_hidden=include_hidden,
+    )
+    where_parts = [item_where]
     if ns.strip():
-        where.append("t.ns = ?")
+        where_parts.append("t.ns = ?")
         params.append(ns.strip().lower())
     if q.strip():
-        where.append("t.full_tag LIKE ?")
-        params.append(f"%{q.strip()}%")
+        where_parts.append("LOWER(t.full_tag) LIKE ?")
+        params.append(f"%{q.strip().lower()}%")
 
     lim = max(1, min(500, int(limit)))
     rows = conn.execute(
@@ -466,7 +545,8 @@ def list_tags(
         SELECT t.ns, t.tag, t.full_tag, COUNT(*) AS cnt
         FROM item_tags t
         JOIN items i ON i.id = t.item_id
-        WHERE {" AND ".join(where)}
+        LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+        WHERE {" AND ".join(where_parts)}
         GROUP BY t.full_tag
         ORDER BY cnt DESC, t.full_tag ASC
         LIMIT ?;
@@ -523,7 +603,8 @@ def upsert_reading_progress(
         (user_id, item_id, rel_path, pg, tot, location.strip(), pct, is_done, now),
     )
 
-    # Keep user_flags.last_page synced for pandashelf_ui.py local mode parity
+    # Keep user_flags.last_page synced (0-based index) for pandashelf_ui.py local mode parity
+    last_page_zero = max(0, pg - 1) if pg > 0 else 0
     conn.execute(
         """
         INSERT INTO user_flags (rel_path, favorite, hidden, last_page, fingerprint)
@@ -532,7 +613,7 @@ def upsert_reading_progress(
             last_page = excluded.last_page,
             fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint);
         """,
-        (rel_path, pg, fingerprint),
+        (rel_path, last_page_zero, fingerprint),
     )
     conn.commit()
     return {

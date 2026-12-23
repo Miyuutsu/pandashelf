@@ -442,7 +442,7 @@ input:focus,
 /* Card Grid */
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(var(--thumb-min, 175px), 1fr));
   gap: 16px;
 }
 
@@ -1332,4 +1332,166 @@ input:focus,
 
 .reader-comic-stage.dragging {
   cursor: grabbing;
+}
+
+/* Web UI Parity: Namespace, Toolbar Controls, List View & Info Pane */
+.tag-ns-select {
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.toolbar-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.thumb-size-slider {
+  width: 84px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.card.hidden-item {
+  opacity: 0.58;
+}
+
+.card.selected-card {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* List View Table */
+.card-grid.list-mode {
+  display: block;
+}
+
+.list-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  font-size: 13px;
+}
+
+.list-table th,
+.list-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.list-table th {
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 600;
+}
+
+.list-table tbody tr {
+  cursor: pointer;
+}
+
+.list-table tbody tr:hover {
+  background: rgba(76, 141, 255, 0.09);
+}
+
+.list-table tbody tr.selected-row {
+  background: rgba(76, 141, 255, 0.18);
+}
+
+.list-table tbody tr.hidden-row {
+  color: var(--muted);
+  opacity: 0.65;
+}
+
+.list-table td.title-cell {
+  white-space: normal;
+  min-width: 240px;
+  font-weight: 500;
+}
+
+.list-table td.num-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.list-table td.flags-cell {
+  width: 44px;
+  text-align: center;
+  color: var(--warn);
+}
+
+/* Right-Hand Info Pane */
+.info-pane {
+  width: 320px;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+  flex-shrink: 0;
+  padding: 12px;
+}
+
+.info-pane-cover {
+  width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #0c0e12;
+  margin-bottom: 10px;
+  display: block;
+}
+
+.info-pane-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.info-pane-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.info-pane-actions .btn {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.info-pane-meta {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+  margin-bottom: 10px;
+}
+
+.info-pane-meta strong {
+  color: var(--text);
+}
+
+.detail-tag.tag-inc {
+  border-color: var(--success);
+}
+
+.detail-tag.tag-exc {
+  border-color: var(--danger);
+  text-decoration: line-through;
+}
+
+@media (max-width: 1080px) {
+  .info-pane {
+    display: none !important;
+  }
 }

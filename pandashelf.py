@@ -41,6 +41,8 @@ from modules.auth import (
 )
 from modules.config import (
     DEFAULT_CONFIG,
+    NS_COLORS,
+    NS_ORDER,
     AppPaths,
     LibraryConfig,
     find_config_path,
@@ -520,6 +522,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 if user is not None
                 else None
             ),
+            "ns_order": list(NS_ORDER) if user is not None else [],
+            "ns_colors": dict(NS_COLORS) if user is not None else {},
         }
 
     @app.post("/api/auth/login")
@@ -891,13 +895,35 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def api_tags(
         request: Request,
         library_id: int | None = None,
+        series_id: int | None = None,
+        media_type: str = "",
+        category: str = "",
+        item_q: str = "",
+        include_tag: list[str] = Query(default=[]),  # noqa: B008
+        exclude_tag: list[str] = Query(default=[]),  # noqa: B008
+        fav_only: bool = False,
+        include_hidden: bool = False,
         ns: str = "",
         q: str = "",
         limit: int = 100,
     ) -> dict[str, Any]:
         with ctx.db_ro() as conn:
             _require_user(request, conn)
-            tags = list_tags(conn, library_id=library_id, ns=ns, q=q, limit=limit)
+            tags = list_tags(
+                conn,
+                library_id=library_id,
+                series_id=series_id,
+                media_type=media_type,
+                category=category,
+                item_q=item_q,
+                include_tags=include_tag,
+                exclude_tags=exclude_tag,
+                fav_only=fav_only,
+                include_hidden=include_hidden,
+                ns=ns,
+                q=q,
+                limit=limit,
+            )
         return {"tags": tags}
 
     # ------------------------------------------------------------------
