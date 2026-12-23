@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from modules.config import ARCHIVE_EXTS, IMAGE_EXTS, VIDEO_EXTS, ZIP_EXTS
-from modules.qt_compat import QtCore, QtGui
 from modules.utils import clean_archive_basename, natural_path_key
 
 BSDTAR_GLOB_RE = re.compile(r"([\\\[\]\*\?])")
@@ -250,7 +249,9 @@ def _read_cli_archive_entry(path: str, entry: str, tool: str) -> bytes:
 
 def _read_qimage_buffer(
     data: bytes, ext: str = "", max_size: tuple[int, int] | None = None
-) -> tuple[QtGui.QImage, bool]:
+) -> tuple[Any, bool]:
+    from modules.qt_compat import QtCore, QtGui
+
     ba = QtCore.QByteArray(data)
     buf = QtCore.QBuffer(ba)
     buf.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
@@ -297,7 +298,9 @@ def _sanitize_png_chunks(data: bytes) -> bytes | None:
     return bytes(out) if (dropped or len(out) != n) else None
 
 
-def _decode_image_via_ffmpeg(data: bytes, max_size: tuple[int, int] | None = None) -> QtGui.QImage:
+def _decode_image_via_ffmpeg(data: bytes, max_size: tuple[int, int] | None = None) -> Any:
+    from modules.qt_compat import QtGui
+
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not data:
         return QtGui.QImage()
@@ -363,8 +366,10 @@ def _strip_invalid_png_chunks(data: bytes) -> bytes | None:
 
 def _decode_image_bytes(
     data: bytes, ext: str, max_size: tuple[int, int] | None = None
-) -> tuple[QtGui.QImage, bool]:
+) -> tuple[Any, bool]:
     """Returns (QImage, is_animated). Optionally downscales during decode."""
+    from modules.qt_compat import QtGui
+
     if not data:
         return QtGui.QImage(), False
 
@@ -389,10 +394,11 @@ def _decode_image_bytes(
     return fb_img, is_anim
 
 
-def _extract_video_preview_frame(video_path: str) -> QtGui.QImage:
+def extract_video_frame_bytes(video_path: str) -> bytes:
+    """Extracts a single PNG preview frame from a video file via ffmpeg (headless)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not os.path.isfile(video_path):
-        return QtGui.QImage()
+        return b""
     for seek in ("1", "0"):
         try:
             proc = subprocess.run(
@@ -419,11 +425,20 @@ def _extract_video_preview_frame(video_path: str) -> QtGui.QImage:
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout:
-                img = QtGui.QImage()
-                if img.loadFromData(proc.stdout):
-                    return img
+                return proc.stdout
         except Exception:
             break
+    return b""
+
+
+def _extract_video_preview_frame(video_path: str) -> Any:
+    from modules.qt_compat import QtGui
+
+    raw = extract_video_frame_bytes(video_path)
+    if raw:
+        img = QtGui.QImage()
+        if img.loadFromData(raw):
+            return img
     return QtGui.QImage()
 
 
@@ -755,6 +770,8 @@ class GallerySource:
             return ""
 
     def load_page(self, index: int, max_size: tuple[int, int] | None = None) -> dict[str, Any]:
+        from modules.qt_compat import QtGui
+
         if not (0 <= index < len(self.entries)):
             return {"image": QtGui.QImage(), "kind": "image", "display": "", "index": index}
         ent = self.entries[index]

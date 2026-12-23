@@ -1,0 +1,23 @@
+services:
+  pandashelf:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: pandashelf:local
+    container_name: pandashelf
+    restart: unless-stopped
+    # Rootless Podman maps container root (UID 0) directly to your host user so bind-mount
+    # permissions match without chown. On SELinux hosts (Fedora/RHEL), append ',z' to volumes.
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Safe because port 8080 is bound exclusively to host loopback (127.0.0.1)
+      PANDASHELF_FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - ./data:/data:rw
+      - ./deploy/pandashelf.container.toml:/config/pandashelf.toml:ro
+      # Mount your media roots read-only so the web backend can never alter library files:
+      - /mnt/tv2/data/PandaBrowser/Completed:/media/completed:ro
+      # - /path/to/your/books:/media/books:ro
+    security_opt:
+      - no-new-privileges:true

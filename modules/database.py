@@ -4,7 +4,9 @@ import contextlib
 import json
 import os
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 
 def open_master_ro(db_path: str) -> sqlite3.Connection:
@@ -102,6 +104,80 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
             value TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS libraries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            root_dir TEXT NOT NULL,
+            lib_type TEXT NOT NULL DEFAULT 'gallery',
+            series_mode TEXT NOT NULL DEFAULT 'auto',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_scanned INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS series (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            library_id INTEGER NOT NULL,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            sort_title TEXT DEFAULT '',
+            alt_title TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            publisher TEXT DEFAULT '',
+            status TEXT DEFAULT '',
+            cover_item_id INTEGER,
+            external_ids_json TEXT DEFAULT '{}',
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(library_id, slug)
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'admin',
+            opds_token TEXT UNIQUE NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            user_agent TEXT DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS reading_progress (
+            user_id INTEGER NOT NULL DEFAULT 1,
+            item_id INTEGER NOT NULL,
+            rel_path TEXT NOT NULL DEFAULT '',
+            page INTEGER NOT NULL DEFAULT 0,
+            total_pages INTEGER NOT NULL DEFAULT 0,
+            location TEXT DEFAULT '',
+            progress_pct REAL NOT NULL DEFAULT 0.0,
+            completed INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, item_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS metadata_locks (
+            entity_type TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            field_name TEXT NOT NULL,
+            locked_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (entity_type, entity_id, field_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS metadata_cache (
+            provider TEXT NOT NULL,
+            cache_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            fetched_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (provider, cache_key)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_items_category ON items(category);
         CREATE INDEX IF NOT EXISTS idx_items_gid ON items(gid);
         CREATE INDEX IF NOT EXISTS idx_items_posted ON items(posted DESC);
@@ -126,6 +202,12 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
         ("age_rating", "TEXT DEFAULT ''"),
         ("urls_json", "TEXT DEFAULT '[]'"),
         ("extra_json", "TEXT DEFAULT '{}'"),
+        ("library_id", "INTEGER NOT NULL DEFAULT 1"),
+        ("series_id", "INTEGER"),
+        ("media_type", "TEXT NOT NULL DEFAULT 'comic'"),
+        ("publisher", "TEXT DEFAULT ''"),
+        ("isbn", "TEXT DEFAULT ''"),
+        ("sort_order", "REAL DEFAULT 0.0"),
     ]
     for col, col_def in item_migrations:
         if col not in item_cols:
@@ -139,6 +221,14 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_items_source_id ON items(source_id);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_items_fp ON items(fingerprint);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_library ON items(library_id);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_series ON items(series_id, sort_order);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_media_type ON items(media_type);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_series_library ON series(library_id, sort_title);")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reading_progress_updated ON reading_progress(user_id, updated_at DESC);"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_flags_fp ON user_flags(fingerprint);")
 
     # Backfill source-agnostic fields from legacy EH columns if present
@@ -182,3 +272,34 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
 
     conn.commit()
     return conn
+
+
+def sync_libraries_table(conn: sqlite3.Connection, libraries: Iterable[Any]) -> dict[str, int]:
+    """Upserts configured LibraryConfig objects into the libraries table and returns {slug: id}."""
+    mapping: dict[str, int] = {}
+    for lib in libraries:
+        conn.execute(
+            """
+            INSERT INTO libraries (slug, name, root_dir, lib_type, series_mode, enabled)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                name = excluded.name,
+                root_dir = excluded.root_dir,
+                lib_type = excluded.lib_type,
+                series_mode = excluded.series_mode,
+                enabled = excluded.enabled;
+            """,
+            (
+                lib.slug,
+                lib.name,
+                lib.root_dir,
+                lib.lib_type,
+                lib.series_mode,
+                1 if lib.enabled else 0,
+            ),
+        )
+        row = conn.execute("SELECT id FROM libraries WHERE slug = ?;", (lib.slug,)).fetchone()
+        if row:
+            mapping[lib.slug] = int(row[0])
+    conn.commit()
+    return mapping

@@ -23,10 +23,12 @@ TAG_COLS = (
 )
 
 NS_ORDER = [
+    "author",
     "artist",
     "character",
     "parody",
     "group",
+    "publisher",
     "female",
     "male",
     "language",
@@ -40,10 +42,12 @@ NS_ORDER = [
 ]
 
 NS_COLORS = {
+    "author": "rgba(235, 160, 50, 0.22)",
     "artist": "rgba(235, 160, 50, 0.22)",
     "character": "rgba(80, 190, 120, 0.22)",
     "parody": "rgba(165, 110, 235, 0.22)",
     "group": "rgba(230, 120, 90, 0.22)",
+    "publisher": "rgba(210, 135, 95, 0.22)",
     "female": "rgba(230, 95, 150, 0.20)",
     "male": "rgba(80, 150, 235, 0.20)",
     "language": "rgba(90, 195, 200, 0.20)",
@@ -68,6 +72,9 @@ IMAGE_EXTS = {
 VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".wmv", ".flv"}
 ZIP_EXTS = {".zip", ".cbz"}
 ARCHIVE_EXTS = {".rar", ".cbr", ".7z", ".cb7"}
+EPUB_EXTS = {".epub"}
+PDF_EXTS = {".pdf"}
+BOOK_EXTS = EPUB_EXTS | PDF_EXTS
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
@@ -89,7 +96,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "downloads_audit_csv": "",
     },
     "providers": {
-        "enabled": ["files_sqlite", "files_jsonl", "comicinfo", "sidecar", "eh_sqlite"],
+        "enabled": [
+            "files_sqlite",
+            "files_jsonl",
+            "epub",
+            "pdf",
+            "comicinfo",
+            "sidecar",
+            "eh_sqlite",
+        ],
         "stop_on_first_match": True,
         "compute_fingerprints": True,
     },
@@ -154,6 +169,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_solo_cover": True,
         "remember_last_page": True,
     },
+    "server": {
+        "host": "127.0.0.1",
+        "port": 8080,
+        "base_url": "",
+        "auth_enabled": True,
+        "session_ttl_days": 30,
+    },
+    "client": {
+        "mode": "local",
+        "server_url": "http://127.0.0.1:8080",
+        "api_key": "",
+        "verify_tls": True,
+    },
+    "libraries": [],
     "keys": {
         "prev_page": "Left",
         "prev_page_alt": "Down",
@@ -178,11 +207,24 @@ _KNOWN_SECTIONS = (
     "queue",
     "download",
     "package",
+    "server",
+    "client",
     "ui",
     "viewer",
     "keys",
 )
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+@dataclass(frozen=True)
+class LibraryConfig:
+    slug: str
+    name: str
+    root_dir: str
+    lib_type: str = "gallery"  # "gallery" | "book" | "mixed"
+    series_mode: str = "auto"  # "auto" | "folder" | "top_folder" | "flat" | "metadata_only"
+    providers: tuple[str, ...] = ()
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -265,6 +307,10 @@ def _merge_config(raw: dict[str, Any]) -> dict[str, Any]:
             if k in cfg[section]:
                 cfg[section][k] = v
 
+    raw_libs = raw.get("libraries")
+    if isinstance(raw_libs, list):
+        cfg["libraries"] = [json.loads(json.dumps(x)) for x in raw_libs if isinstance(x, dict)]
+
     # Preserve extra custom CLI sections (e.g. [defaults], [ledger], [status])
     for k, v in raw.items():
         if k not in cfg and isinstance(v, dict):
@@ -331,6 +377,18 @@ def _emit_toml_table(header_parts: list[str], data: dict[str, Any], lines: list[
             _emit_toml_table([*header_parts, k], sub, lines)
 
 
+def _emit_toml_array_of_tables(name: str, items: list[dict[str, Any]], lines: list[str]) -> None:
+    header = _format_toml_key(name)
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        lines.append(f"[[{header}]]")
+        for k, v in entry.items():
+            if not isinstance(v, dict):
+                lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
+        lines.append("")
+
+
 def _dump_toml(cfg: dict[str, Any]) -> str:
     lines: list[str] = []
     ordered = list(_KNOWN_SECTIONS) + [k for k in cfg if k not in _KNOWN_SECTIONS]
@@ -338,6 +396,8 @@ def _dump_toml(cfg: dict[str, Any]) -> str:
         sub = cfg.get(section)
         if isinstance(sub, dict):
             _emit_toml_table([section], sub, lines)
+        elif isinstance(sub, list) and sub and all(isinstance(x, dict) for x in sub):
+            _emit_toml_array_of_tables(section, sub, lines)
     return "\n".join(lines)
 
 
@@ -401,22 +461,129 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
     )
 
 
-def make_library_rel_path(abs_path: str, paths: AppPaths) -> str:
-    """Returns a portable 'Completed/<subpath>' key even when completed_dir is outside base_dir."""
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slugify_library(raw: str, fallback: str) -> str:
+    slug = _SLUG_CLEAN_RE.sub("_", raw.strip().lower()).strip("_")
+    return slug or fallback
+
+
+def resolve_libraries(cfg: dict[str, Any], paths: AppPaths) -> tuple[LibraryConfig, ...]:
+    """Resolves [[libraries]] entries, falling back to a single default gallery library."""
+    raw_libs = cfg.get("libraries")
+    if not isinstance(raw_libs, list) or not raw_libs:
+        return (
+            LibraryConfig(
+                slug="completed",
+                name="Library",
+                root_dir=paths.completed_dir,
+                lib_type="gallery",
+                series_mode="auto",
+                providers=(),
+                enabled=True,
+            ),
+        )
+
+    out: list[LibraryConfig] = []
+    seen_slugs: set[str] = set()
+    valid_types = {"gallery", "book", "mixed"}
+    valid_series = {"auto", "folder", "top_folder", "flat", "metadata_only"}
+
+    for idx, entry in enumerate(raw_libs, 1):
+        if not isinstance(entry, dict):
+            continue
+        raw_path = str(entry.get("path") or "").strip()
+        if not raw_path:
+            continue
+        expanded = os.path.expanduser(raw_path)
+        root_dir = (
+            os.path.abspath(expanded)
+            if os.path.isabs(expanded)
+            else os.path.abspath(os.path.join(paths.base_dir, expanded))
+        )
+        name = str(entry.get("name") or os.path.basename(root_dir) or f"Library {idx}").strip()
+        base_slug = _slugify_library(str(entry.get("slug") or name), f"lib_{idx}")
+        slug = base_slug
+        suffix = 2
+        while slug in seen_slugs:
+            slug = f"{base_slug}_{suffix}"
+            suffix += 1
+        seen_slugs.add(slug)
+
+        lib_type = str(entry.get("type") or "gallery").strip().lower()
+        if lib_type not in valid_types:
+            lib_type = "gallery"
+        series_mode = str(entry.get("series_mode") or "auto").strip().lower()
+        if series_mode not in valid_series:
+            series_mode = "auto"
+
+        raw_provs = entry.get("providers")
+        provs = (
+            tuple(str(p).strip() for p in raw_provs if str(p).strip())
+            if isinstance(raw_provs, (list, tuple))
+            else ()
+        )
+        out.append(
+            LibraryConfig(
+                slug=slug,
+                name=name,
+                root_dir=root_dir,
+                lib_type=lib_type,
+                series_mode=series_mode,
+                providers=provs,
+                enabled=bool(entry.get("enabled", True)),
+            )
+        )
+
+    if not out:
+        return (
+            LibraryConfig(
+                slug="completed",
+                name="Library",
+                root_dir=paths.completed_dir,
+                lib_type="gallery",
+                series_mode="auto",
+                providers=(),
+                enabled=True,
+            ),
+        )
+    return tuple(out)
+
+
+def make_library_rel_path(
+    abs_path: str, paths: AppPaths, library: LibraryConfig | None = None
+) -> str:
+    """Returns a portable '<prefix>/<subpath>' key independent of base_dir or symlinks."""
     norm_abs = os.path.abspath(abs_path)
-    for root in (os.path.abspath(paths.completed_dir), os.path.realpath(paths.completed_dir)):
+    if library is not None and library.slug != "completed":
+        prefix = library.slug
+        roots = (os.path.abspath(library.root_dir), os.path.realpath(library.root_dir))
+    else:
+        prefix = "Completed"
+        roots = (os.path.abspath(paths.completed_dir), os.path.realpath(paths.completed_dir))
+
+    for root in roots:
         try:
             rel = os.path.relpath(norm_abs, root).replace("\\", "/")
             if rel != ".." and not rel.startswith("../"):
-                return f"Completed/{rel}" if rel != "." else "Completed"
+                return f"{prefix}/{rel}" if rel != "." else prefix
         except ValueError:
             continue
     return os.path.relpath(norm_abs, paths.base_dir).replace("\\", "/")
 
 
-def resolve_library_path(paths: AppPaths, rel_path: str) -> str:
-    """Resolves a stored 'Completed/...' (or base_dir-relative) path back to an absolute path."""
+def resolve_library_path(
+    paths: AppPaths, rel_path: str, libraries: tuple[LibraryConfig, ...] = ()
+) -> str:
+    """Resolves a stored library-prefixed (or base_dir-relative) path back to an absolute path."""
     norm = str(rel_path or "").replace("\\", "/")
+    for lib in libraries:
+        prefix = "Completed" if lib.slug == "completed" else lib.slug
+        if norm == prefix:
+            return lib.root_dir
+        if norm.startswith(f"{prefix}/"):
+            return os.path.normpath(os.path.join(lib.root_dir, norm[len(prefix) + 1 :]))
     if norm == "Completed":
         return paths.completed_dir
     if norm.startswith("Completed/"):

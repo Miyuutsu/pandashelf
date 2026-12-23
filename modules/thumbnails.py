@@ -1,128 +1,22 @@
-"""Portable thumbnail cache manager (bounded LIFO async queue), background & CLI pre-generation."""
+"""Qt GUI thumbnail manager (bounded LIFO async queue) backed by headless thumb_core."""
 
 import concurrent.futures
-import contextlib
-import hashlib
-import multiprocessing
 import os
-import sys
 import threading
 import time
 from collections import OrderedDict
 
-from modules.archives import GallerySource
-from modules.config import AppPaths, resolve_library_path
-from modules.database import init_local_db
+from modules.config import AppPaths, LibraryConfig, resolve_library_path
 from modules.qt_compat import QtCore, QtGui, Signal
+from modules.thumb_core import generate_cover_thumbnail, get_thumb_cache_path, run_cli_pregen
 
-_WORKER_STATE: dict[str, object] = {}
-
-
-def get_thumb_cache_path(thumb_cache_dir: str, rel_path: str) -> str:
-    h = hashlib.sha1(rel_path.encode("utf-8", errors="replace")).hexdigest()
-    return os.path.join(thumb_cache_dir, h[:2], f"{h}.jpg")
-
-
-def generate_cover_thumbnail(abs_path: str, cache_path: str, force: bool = False) -> bool:
-    if not force and os.path.isfile(cache_path):
-        return True
-    src = GallerySource(abs_path)
-    try:
-        if src.error or src.page_count() == 0:
-            return False
-        img_indices = [i for i, e in enumerate(src.entries) if not e["is_video"]][:5]
-        vid_indices = [i for i, e in enumerate(src.entries) if e["is_video"]][:1]
-        img = QtGui.QImage()
-        for idx in img_indices + vid_indices:
-            page = src.load_page(idx, max_size=(360, 480))
-            if not page["image"].isNull():
-                img = page["image"]
-                break
-        if img.isNull():
-            return False
-        if img.width() > 360 or img.height() > 480:
-            img = img.scaled(
-                360,
-                480,
-                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                QtCore.Qt.TransformationMode.SmoothTransformation,
-            )
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        tmp = f"{cache_path}.tmp.{os.getpid()}.{threading.get_ident()}"
-        if img.save(tmp, "JPG", 82):
-            os.replace(tmp, cache_path)
-            return True
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        return False
-    finally:
-        src.close()
-
-
-def _pregen_process_init() -> None:
-    if QtCore.QCoreApplication.instance() is None:
-        _WORKER_STATE["app"] = QtCore.QCoreApplication([])
-
-
-def _pregen_process_worker(task: tuple[str, str, bool]) -> str:
-    abs_path, cache_path, force = task
-    if not force and os.path.isfile(cache_path):
-        return "skipped"
-    return "ok" if generate_cover_thumbnail(abs_path, cache_path, force=force) else "failed"
-
-
-def run_cli_pregen(paths: AppPaths, workers: int, force: bool) -> None:
-    if not os.path.isfile(paths.local_db):
-        print(
-            f"[ERROR] {paths.local_db} not found. Launch pandashelf.py once to index the library first."
-        )
-        sys.exit(1)
-
-    conn = init_local_db(paths.local_db)
-    rows = conn.execute("SELECT rel_path FROM items ORDER BY id;").fetchall()
-    conn.close()
-
-    tasks: list[tuple[str, str, bool]] = []
-    already = 0
-    for (rel,) in rows:
-        cpath = get_thumb_cache_path(paths.thumb_cache_dir, rel)
-        if not force and os.path.isfile(cpath):
-            already += 1
-            continue
-        abs_p = resolve_library_path(paths, rel)
-        tasks.append((abs_p, cpath, force))
-
-    total = len(rows)
-    print(f"Library items: {total:,} | Already cached: {already:,} | To generate: {len(tasks):,}")
-    if not tasks:
-        print("All thumbnails are already cached.")
-        return
-
-    t0 = time.monotonic()
-    ok = failed = done = 0
-    ctx = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=workers, mp_context=ctx, initializer=_pregen_process_init
-    ) as ex:
-        for res in ex.map(_pregen_process_worker, tasks, chunksize=8):
-            done += 1
-            if res == "ok":
-                ok += 1
-            elif res != "skipped":
-                failed += 1
-            if done % 25 == 0 or done == len(tasks):
-                dt = max(0.01, time.monotonic() - t0)
-                rate = done / dt
-                eta = (len(tasks) - done) / max(0.01, rate)
-                print(
-                    f"  Progress: {done:,}/{len(tasks):,} | ok={ok:,} | fail={failed:,} | "
-                    f"{rate:.1f}/s | ETA {int(eta)}s   ",
-                    end="\r",
-                )
-    print(
-        f"\nDone in {time.monotonic() - t0:.1f}s! "
-        f"Generated {ok:,}, failed {failed:,}, already cached {already:,}."
-    )
+__all__ = [
+    "ThumbPregenThread",
+    "ThumbnailManager",
+    "generate_cover_thumbnail",
+    "get_thumb_cache_path",
+    "run_cli_pregen",
+]
 
 
 class _ThumbSignals(QtCore.QObject):
@@ -254,9 +148,15 @@ class ThumbPregenThread(QtCore.QThread):
     thumb_created = Signal(int, str)  # item_id, rel_path
     finished_msg = Signal(str)
 
-    def __init__(self, paths: AppPaths, items_list: list[tuple[int, str]]):
+    def __init__(
+        self,
+        paths: AppPaths,
+        items_list: list[tuple[int, str]],
+        libraries: tuple[LibraryConfig, ...] = (),
+    ):
         super().__init__()
         self.paths = paths
+        self.libraries = libraries
         self.thumb_cache_dir = paths.thumb_cache_dir
         self.items_list = items_list
         self._cancel = threading.Event()
@@ -272,7 +172,7 @@ class ThumbPregenThread(QtCore.QThread):
             if os.path.isfile(cpath):
                 skipped += 1
             else:
-                abs_p = resolve_library_path(self.paths, rel)
+                abs_p = resolve_library_path(self.paths, rel, self.libraries)
                 pending.append((item_id, rel, abs_p, cpath))
 
         if not pending:

@@ -78,6 +78,36 @@ zip_mode = "append"
 repack_compression = "store"
 verify_crc = true
 
+[server]
+host = "127.0.0.1"
+port = 8080
+base_url = ""
+auth_enabled = true
+session_ttl_days = 30
+
+[client]
+# "local" = direct disk/SQLite access; "remote" = thin client talking to pandashelf server
+mode = "local"
+server_url = "http://127.0.0.1:8080"
+api_key = ""
+verify_tls = true
+
+# Optional multi-library definitions (if omitted, defaults to a single gallery library at paths.completed_dir).
+# series_mode: "auto" | "folder" | "top_folder" | "flat" | "metadata_only"
+# [[libraries]]
+# slug = "completed"
+# name = "Doujinshi"
+# path = "Completed"
+# type = "gallery"
+# series_mode = "auto"
+#
+# [[libraries]]
+# slug = "light_novels"
+# name = "Light Novels"
+# path = "/path/to/Light Novels"
+# type = "book"
+# series_mode = "auto"
+
 [ui]
 open_mode = "tab"
 single_click_open = true

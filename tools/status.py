@@ -66,11 +66,17 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
             sources = conn.execute(
                 "SELECT COALESCE(NULLIF(source, ''), 'local'), COUNT(*) FROM items GROUP BY 1 ORDER BY 2 DESC;"
             ).fetchall()
+            lib_cnt = 0
+            ser_cnt = 0
+            with contextlib.suppress(sqlite3.Error):
+                lib_cnt = int(conn.execute("SELECT COUNT(*) FROM libraries;").fetchone()[0])
+                ser_cnt = int(conn.execute("SELECT COUNT(*) FROM series;").fetchone()[0])
             conn.close()
             src_str = ", ".join(f"{s}={c:,}" for s, c in sources)
+            extra_str = f", {lib_cnt:,} libs, {ser_cnt:,} series" if lib_cnt else ""
             print(
                 f"[Library DB] {_safe_file_size(paths.local_db)} | {total:,} items "
-                f"({with_fp:,} fingerprinted, {favs:,} favs, {hid:,} hidden)"
+                f"({with_fp:,} fingerprinted, {favs:,} favs, {hid:,} hidden{extra_str})"
             )
             if src_str:
                 print(f"             Sources: {src_str}")

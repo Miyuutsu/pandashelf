@@ -1,0 +1,35 @@
+[paths]
+base_dir = "/data"
+completed_dir = "/media/completed"
+local_db = "local_library.sqlite"
+thumb_cache_dir = ".thumb_cache"
+state_dir = "state"
+logs_dir = "logs"
+plugins_dir = "/app/plugins"
+
+[providers]
+enabled = ["comicinfo", "epub", "pdf", "sidecar", "eh_sqlite"]
+stop_on_first_match = true
+compute_fingerprints = true
+
+[server]
+host = "0.0.0.0"
+port = 8080
+# Set to "/books" if serving under a subpath instead of a dedicated subdomain
+base_url = ""
+auth_enabled = true
+session_ttl_days = 30
+
+[[libraries]]
+slug = "completed"
+name = "Doujinshi"
+path = "/media/completed"
+type = "gallery"
+series_mode = "auto"
+
+# [[libraries]]
+# slug = "light_novels"
+# name = "Light Novels"
+# path = "/media/books/Officially Translated Light Novels"
+# type = "book"
+# series_mode = "auto"

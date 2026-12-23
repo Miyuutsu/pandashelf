@@ -4,7 +4,13 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
-from modules.config import DEFAULT_CONFIG, AppPaths, key_event_matches, resolve_library_path
+from modules.config import (
+    DEFAULT_CONFIG,
+    AppPaths,
+    LibraryConfig,
+    key_event_matches,
+    resolve_library_path,
+)
 from modules.qt_compat import QtCore, QtGui, QtWidgets, Signal
 from modules.thumbnails import ThumbnailManager
 from modules.utils import fmt_bytes, fmt_ts
@@ -198,10 +204,17 @@ class LibraryThumbView(QtWidgets.QListView):
 class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
     """Draws cover thumbnails with aspect-ratio preservation, badges, and 2-line captions."""
 
-    def __init__(self, thumb_mgr: ThumbnailManager, paths: AppPaths, parent=None):
+    def __init__(
+        self,
+        thumb_mgr: ThumbnailManager,
+        paths: AppPaths,
+        libraries: tuple[LibraryConfig, ...] = (),
+        parent=None,
+    ):
         super().__init__(parent)
         self.thumb_mgr = thumb_mgr
         self.paths = paths
+        self.libraries = libraries
         self.card_w = 180
         self._scaled_cache: OrderedDict[tuple[str, int], QtGui.QPixmap] = OrderedDict()
 
@@ -249,7 +262,7 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
         if scaled is not None:
             self._scaled_cache.move_to_end(cache_key)
         else:
-            abs_p = resolve_library_path(self.paths, row["rel_path"])
+            abs_p = resolve_library_path(self.paths, row["rel_path"], self.libraries)
             pix = self.thumb_mgr.get_pixmap(row["id"], row["rel_path"], abs_p)
             if pix and not pix.isNull():
                 scaled = pix.scaled(

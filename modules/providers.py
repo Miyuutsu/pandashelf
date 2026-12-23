@@ -23,6 +23,8 @@ class DiskItem:
     size_bytes: int
     fingerprint: str = ""
     collision_gid: int | None = None
+    library_slug: str = "completed"
+    series_mode: str = "auto"
 
 
 @dataclass
@@ -42,6 +44,9 @@ class MetadataRecord:
     rating: float = 0.0
     page_count: int = 0
     age_rating: str = ""
+    publisher: str = ""
+    isbn: str = ""
+    sort_order: float = 0.0
     urls: list[str] = field(default_factory=list)
     tags: set[tuple[str, str]] = field(default_factory=set)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -91,6 +96,12 @@ def merge_records(primary: MetadataRecord, secondary: MetadataRecord) -> Metadat
         primary.page_count = secondary.page_count
     if not primary.age_rating:
         primary.age_rating = secondary.age_rating
+    if not primary.publisher:
+        primary.publisher = secondary.publisher
+    if not primary.isbn:
+        primary.isbn = secondary.isbn
+    if not primary.sort_order and secondary.sort_order:
+        primary.sort_order = secondary.sort_order
 
     for url in secondary.urls:
         if url and url not in primary.urls:
