@@ -214,11 +214,32 @@ def _merge_sqlite_source(conn: sqlite3.Connection, src_path: str) -> None:
                 f"WHERE gid IS NOT NULL ON CONFLICT(gid) DO UPDATE SET {', '.join(updates)};"
             )
     if "tag" in src_tables:
-        cur.execute("INSERT OR IGNORE INTO main.tag (id, name) SELECT id, name FROM src_db.tag;")
-    if "gid_tid" in src_tables:
+        cur.execute("CREATE INDEX IF NOT EXISTS tag_name ON main.tag(name);")
         cur.execute(
-            "INSERT OR IGNORE INTO main.gid_tid (gid, tid) SELECT gid, tid FROM src_db.gid_tid;"
+            """
+            INSERT INTO main.tag (name)
+            SELECT DISTINCT st.name
+            FROM src_db.tag st
+            WHERE st.name IS NOT NULL AND st.name != ''
+              AND NOT EXISTS (SELECT 1 FROM main.tag mt WHERE mt.name = st.name);
+            """
         )
+    if "gid_tid" in src_tables:
+        if "tag" in src_tables:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO main.gid_tid (gid, tid)
+                SELECT sgt.gid, (SELECT mt.id FROM main.tag mt WHERE mt.name = st.name LIMIT 1)
+                FROM src_db.gid_tid sgt
+                JOIN src_db.tag st ON st.id = sgt.tid
+                WHERE st.name IS NOT NULL AND st.name != ''
+                  AND EXISTS (SELECT 1 FROM main.tag mt WHERE mt.name = st.name);
+                """
+            )
+        else:
+            cur.execute(
+                "INSERT OR IGNORE INTO main.gid_tid (gid, tid) SELECT gid, tid FROM src_db.gid_tid;"
+            )
     if "torrent" in src_tables:
         dst_t_cols = {r[1] for r in cur.execute("PRAGMA main.table_info(torrent);")}
         src_t_cols = [

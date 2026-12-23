@@ -147,6 +147,18 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
             files_info = f"{files_info} ({e_cnt:,} entries)"
 
     print(f"[EH Ref DB]  {eh_info}")
+    if paths.discover_db and os.path.isfile(paths.discover_db):
+        disc_info = _safe_file_size(paths.discover_db)
+        with contextlib.suppress(sqlite3.Error):
+            conn = open_master_ro(paths.discover_db)
+            dg = conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0]
+            dt = conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0]
+            dp = conn.execute(
+                "SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;"
+            ).fetchone()[0]
+            conn.close()
+            disc_info = f"{disc_info} ({dg:,} galleries, {dt:,} torrents, {dp:,} pending gdata)"
+        print(f"[Discover]   {disc_info}")
     print(f"[Files DB]   {files_info}")
     if paths.files_jsonl and os.path.isfile(paths.files_jsonl):
         print(f"[Files JSONL] {_safe_file_size(paths.files_jsonl)} ({paths.files_jsonl})")

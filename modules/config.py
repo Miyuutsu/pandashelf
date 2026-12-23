@@ -91,6 +91,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "files_db": "files.sqlite",
         "files_jsonl": "files.jsonl",
         "eh_db": "eh_database.sqlite",
+        "discover_db": "eh_discover.sqlite",
         "torrent_dirs": ["torrent_files_dl"],
         "torrent_cache": "",
         "downloads_audit_csv": "",
@@ -119,6 +120,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "allow_expunged": False,
         "allow_removed": False,
         "categories": {},
+    },
+    "discover": {
+        "site": "e-hentai",
+        "queries": [],
+        "use_filter_categories": True,
+        "f_cats": 0,
+        "only_with_torrents": False,
+        "max_pages": 25,
+        "page_delay": 5.0,
+        "api_delay": 2.0,
+        "stop_after_known": 25,
+        "until_gid": 0,
+        "cookie": "",
+        "ipb_member_id": "",
+        "ipb_pass_hash": "",
+        "igneous": "",
+        "sk": "",
     },
     "queue": {
         "skip_exact_size_dupes": True,
@@ -207,6 +225,7 @@ _KNOWN_SECTIONS = (
     "paths",
     "providers",
     "filters",
+    "discover",
     "queue",
     "download",
     "package",
@@ -249,6 +268,7 @@ class AppPaths:
     files_db: str
     files_jsonl: str
     eh_db: str
+    discover_db: str
     torrent_dirs: tuple[str, ...]
     torrent_cache: str
     downloads_audit_csv: str
@@ -462,6 +482,7 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
         files_db=res(p.get("files_db", "files.sqlite"), optional=True),
         files_jsonl=res(p.get("files_jsonl", "files.jsonl"), optional=True),
         eh_db=res(eh_db_raw, optional=True),
+        discover_db=res(p.get("discover_db", "eh_discover.sqlite"), optional=True),
         torrent_dirs=tor_dirs,
         torrent_cache=res(p.get("torrent_cache", ""), optional=True),
         downloads_audit_csv=res(p.get("downloads_audit_csv", ""), optional=True),

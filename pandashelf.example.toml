@@ -19,6 +19,7 @@ files_db = "files.sqlite"
 files_jsonl = "files.jsonl"
 # Optional E-Hentai reference catalog & torrent pools (leave "" / [] if unused)
 eh_db = "eh_database.sqlite"
+discover_db = "eh_discover.sqlite"
 torrent_dirs = ["torrent_files_dl"]
 # Optional legacy migration helpers (used only when seeding ledger.sqlite if present)
 torrent_cache = ""
@@ -50,6 +51,30 @@ allow_removed = false
 # [filters.categories."Non-H"]
 # required_any_tags = []
 # require_any_language = ["english", "speechless", "text cleaned"]
+
+[discover]
+# "e-hentai" or "exhentai" (exhentai requires cookies below or EH_IPB_* / EH_IGNEOUS env vars)
+site = "e-hentai"
+# Leave empty to auto-derive queries & f_cats directly from [filters] (including per-category overrides)
+queries = []
+# Automatically derive f_cats exclusion bitmask from [filters].include_categories
+use_filter_categories = true
+f_cats = 0
+# Set true to pass f_sto=on (only discover galleries that already have torrents)
+only_with_torrents = false
+max_pages = 25
+page_delay = 5.0
+api_delay = 2.0
+# Stop backfill after N consecutive GIDs already present in eh_database.sqlite
+stop_after_known = 25
+until_gid = 0
+# Optional auth cookies (leave `cookie` blank when using individual fields, or set via env vars)
+cookie = ""
+ipb_member_id = ""
+ipb_pass_hash = ""
+igneous = ""
+# Optional profile settings key (applies account results-per-page and profile tag filters)
+sk = ""
 
 [queue]
 skip_exact_size_dupes = true

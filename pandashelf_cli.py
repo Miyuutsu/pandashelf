@@ -390,6 +390,117 @@ def _add_check_alive_parser(subparsers) -> None:
     )
 
 
+def _add_discover_parser(subparsers) -> None:
+    p = subparsers.add_parser(
+        "discover",
+        help="Resumably discover newer E-Hentai / ExHentai galleries into a separate mergeable DB",
+        formatter_class=ColorHelpFormatter,
+    )
+    p.add_argument(
+        "--query",
+        action="append",
+        default=[],
+        help="Search query string (repeatable; Defaults to [discover].queries, or auto-derived from [filters])",
+    )
+    p.add_argument(
+        "--from-filters",
+        action="store_true",
+        help="Auto-build queries from [filters] (and per-category overrides), ignoring [discover].queries",
+    )
+    p.add_argument(
+        "--site",
+        choices=["e-hentai", "exhentai"],
+        default=None,
+        help="Target site (Overrides [discover].site; Default: e-hentai)",
+    )
+    p.add_argument(
+        "--out",
+        default=None,
+        help="Discovery SQLite DB path (Defaults to paths.discover_db)",
+    )
+    p.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help="Max search pages per query this run (0 = unlimited; Default: 25)",
+    )
+    p.add_argument(
+        "--delay",
+        type=float,
+        default=None,
+        help="Base seconds between search pages (+ random jitter; Default: 5.0)",
+    )
+    p.add_argument(
+        "--api-delay",
+        type=float,
+        default=None,
+        help="Seconds between 25-gallery gdata API batches (Default: 2.0)",
+    )
+    p.add_argument(
+        "--stop-after-known",
+        type=int,
+        default=None,
+        help="Stop query after N consecutive GIDs already in eh_database.sqlite (0 = disabled; Default: 25)",
+    )
+    p.add_argument(
+        "--until-gid",
+        type=int,
+        default=None,
+        help="Hard lower-bound GID floor to stop backfill at (Default: 0 = disabled)",
+    )
+    p.add_argument(
+        "--f-cats",
+        type=int,
+        default=None,
+        help="Explicit E-Hentai f_cats exclusion bitmask (Overrides [filters].include_categories)",
+    )
+    p.add_argument(
+        "--all-categories",
+        action="store_true",
+        help="Disable automatic f_cats bitmask derived from [filters].include_categories",
+    )
+    p.add_argument(
+        "--only-torrents",
+        action="store_true",
+        help="Pass f_sto=on to only discover galleries that have torrents",
+    )
+    p.add_argument(
+        "--from-top",
+        action="store_true",
+        help="Check newest uploads down to high-water mark without disturbing saved backfill cursor",
+    )
+    p.add_argument(
+        "--ignore-known",
+        action="store_true",
+        help="Keep paging even across GIDs already in eh_database.sqlite (still honors --max-pages)",
+    )
+    p.add_argument(
+        "--reset-cursor",
+        action="store_true",
+        help="Reset saved backfill cursor for the selected query(s)",
+    )
+    p.add_argument(
+        "--no-gdata",
+        action="store_true",
+        help="Only collect (gid, token) candidates from search HTML; skip gdata API enrichment",
+    )
+    p.add_argument(
+        "--gdata-only",
+        action="store_true",
+        help="Only run gdata API enrichment on already-collected candidates (no HTML search requests)",
+    )
+    p.add_argument(
+        "--status",
+        action="store_true",
+        help="Show saved query cursors and discovery DB totals without making network requests",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved search URLs without making network requests",
+    )
+
+
 def _add_db_merge_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "db-merge",
@@ -592,6 +703,7 @@ def setup_parser():
     _add_promote_parser(subparsers)
     _add_cleanup_parser(subparsers)
     _add_check_alive_parser(subparsers)
+    _add_discover_parser(subparsers)
     _add_db_merge_parser(subparsers)
     _add_package_parser(subparsers)
     _add_export_manifest_parser(subparsers)
@@ -644,6 +756,10 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
         from tools.check_alive import run_check_alive
 
         run_check_alive(paths, config, args)
+    elif args.command == "discover":
+        from tools.discover import run_discover
+
+        run_discover(paths, config, args)
     elif args.command == "db-merge":
         from tools.db_merge import run_db_merge
 
