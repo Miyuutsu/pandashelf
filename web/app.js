@@ -102,6 +102,10 @@ const state = {
   lastScrollTop: 0,
   suppressAutoPrevUntil: 0,
   autoPrevCooldownUntil: 0,
+  favFolders: [],
+  favTotal: 0,
+  favUnsorted: 0,
+  favFolderId: null, // null = All Favorites, 0 = Unsorted, >0 = specific folder
   tags: [],
   tagNs: "",
   tagFilterText: "",
@@ -282,6 +286,7 @@ async function boot() {
     setupCoverObserver();
     setupScrollControls();
     await loadLibraries();
+    await loadFavoriteFolders();
     await loadCategories();
     await loadTags();
     await loadView();
@@ -327,7 +332,12 @@ $("btn-logout").addEventListener("click", async () => {
     state.ws.close();
     state.ws = null;
   }
+  closeFavFolderPopover();
   state.detailCache.clear();
+  state.favFolders = [];
+  state.favTotal = 0;
+  state.favUnsorted = 0;
+  state.favFolderId = null;
   showAuthOverlay(false);
 });
 
@@ -373,6 +383,7 @@ function connectWebSocket() {
       showToast(msg.summary || "Library scan complete.", 3500);
       invalidateDetailCache(null);
       loadLibraries();
+      loadFavoriteFolders();
       loadCategories();
       loadTags();
       loadView();
@@ -406,7 +417,7 @@ function connectWebSocket() {
 }
 
 // ------------------------------------------------------------------
-// Sidebar: Libraries & Tags
+// Sidebar: Favorite Folders, Libraries & Tags
 // ------------------------------------------------------------------
 async function loadLibraries() {
   const data = await apiFetch("/api/libraries");
@@ -435,10 +446,65 @@ function renderLibraryNav() {
     .join("");
 }
 
+async function loadFavoriteFolders() {
+  try {
+    const data = await apiFetch("/api/favorites/folders");
+    state.favFolders = Array.isArray(data.folders) ? data.folders : [];
+    state.favTotal = Number(data.total_favorites || 0);
+    state.favUnsorted = Number(data.unsorted_count || 0);
+    if (
+      state.favFolderId !== null &&
+      state.favFolderId > 0 &&
+      !state.favFolders.some((f) => f.id === state.favFolderId)
+    ) {
+      state.favFolderId = null;
+    }
+    renderFavoriteFolders();
+  } catch {
+    // ignore transient load errors
+  }
+}
+
+function renderFavoriteFolders() {
+  const nav = $("fav-folder-nav");
+  if (!nav) return;
+  const unsortedActive = state.nav === "favorites" && state.favFolderId === 0;
+  const rows = [
+    `
+      <div class="fav-folder-row">
+        <button class="nav-item ${unsortedActive ? "active" : ""}" data-fav-folder="0">
+          <span>Unsorted</span>
+          <span class="nav-count">${state.favUnsorted.toLocaleString()}</span>
+        </button>
+      </div>
+    `,
+    ...state.favFolders.map((f) => {
+      const active = state.nav === "favorites" && state.favFolderId === f.id;
+      return `
+        <div class="fav-folder-row">
+          <button class="nav-item ${active ? "active" : ""}" data-fav-folder="${f.id}" title="${esc(f.name)}">
+            <span>${esc(f.name)}</span>
+            <span class="nav-count">${Number(f.item_count || 0).toLocaleString()}</span>
+          </button>
+          <span class="fav-folder-actions">
+            <button class="fav-act-btn" data-rename-folder="${f.id}" title="Rename folder">&#9998;</button>
+            <button class="fav-act-btn danger" data-delete-folder="${f.id}" title="Delete folder (items move to Unsorted)">&times;</button>
+          </span>
+        </div>
+      `;
+    }),
+  ];
+  nav.innerHTML = rows.join("");
+}
+
 function updateNavActiveClasses() {
   document.querySelectorAll("#quick-nav .nav-item").forEach((el) => {
-    el.classList.toggle("active", state.nav === el.dataset.nav);
+    const isFavAll =
+      state.nav === "favorites" && el.dataset.nav === "favorites" && state.favFolderId === null;
+    const isOther = el.dataset.nav !== "favorites" && state.nav === el.dataset.nav;
+    el.classList.toggle("active", isFavAll || isOther);
   });
+  renderFavoriteFolders();
   renderLibraryNav();
 }
 
@@ -472,6 +538,9 @@ async function loadTags() {
   }
   if (state.nav === "favorites") {
     params.set("fav_only", "true");
+    if (state.favFolderId !== null) {
+      params.set("fav_folder_id", String(state.favFolderId));
+    }
   }
   if (state.includeHidden) {
     params.set("include_hidden", "true");
@@ -966,6 +1035,9 @@ async function fetchViewBatch(limit, offset) {
   }
   if (state.nav === "favorites") {
     params.set("fav_only", "true");
+    if (state.favFolderId !== null) {
+      params.set("fav_folder_id", String(state.favFolderId));
+    }
   }
   if (state.includeHidden) {
     params.set("include_hidden", "true");
@@ -980,7 +1052,14 @@ async function fetchViewBatch(limit, offset) {
   const total = data.total || 0;
   let title = "Recently Added";
   if (state.nav === "favorites") {
-    title = "Favorites";
+    if (state.favFolderId === 0) {
+      title = "Favorites — Unsorted";
+    } else if (state.favFolderId !== null && state.favFolderId > 0) {
+      const folder = state.favFolders.find((f) => f.id === state.favFolderId);
+      title = folder ? `★ ${folder.name}` : "Favorites";
+    } else {
+      title = "Favorites";
+    }
   } else if (state.nav === "library") {
     const lib = state.libraries.find((l) => l.id === state.libraryId);
     title = lib ? lib.name : "Library";
@@ -1320,6 +1399,11 @@ function buildItemGridCardsHtml(items, startIdx = 0) {
       ]
         .filter(Boolean)
         .join(" ");
+      const pillTitle = it.favorite
+        ? it.favorite_folder_name
+          ? `Favorited in: ${it.favorite_folder_name} (Right-click: change folder)`
+          : "Favorited (Right-click: choose folder)"
+        : "Hidden";
 
       return `
         <article class="${cardCls}" data-item-id="${it.id}" data-global-idx="${startIdx + idx}">
@@ -1328,7 +1412,7 @@ function buildItemGridCardsHtml(items, startIdx = 0) {
             <span class="badge ${badgeCls}">${esc(mtype)}</span>
             ${
               it.favorite || it.hidden
-                ? `<span class="fav-pill" title="Flags">${it.favorite ? "&#9733;" : ""}${it.hidden ? "&#8856;" : ""}</span>`
+                ? `<span class="fav-pill" data-card-fav="${it.id}" data-val="${it.favorite ? "1" : "0"}" data-folder-id="${it.favorite_folder_id ?? ""}" title="${esc(pillTitle)}">${it.favorite ? "&#9733;" : ""}${it.hidden ? "&#8856;" : ""}</span>`
                 : ""
             }
             ${
@@ -1437,6 +1521,15 @@ async function populateInfoPane(itemId, force = false) {
     ].filter(Boolean);
 
     const admin = isAdminUser();
+    const favLabel = it.favorite
+      ? it.favorite_folder_name
+        ? `★ ${it.favorite_folder_name}`
+        : "★ Fav"
+      : "☆ Fav";
+    const favTip = it.favorite
+      ? `Favorited (${it.favorite_folder_name || "Unsorted"}) • Left-click: remove | Right-click: change folder`
+      : "Left-click: favorite | Right-click: favorite to folder";
+
     body.innerHTML = `
       <img class="info-pane-cover" src="${BASE}/api/items/${it.id}/cover" alt="" onerror="this.style.display='none'">
       <h3 class="info-pane-title">${esc(it.title || it.name)}</h3>
@@ -1445,7 +1538,7 @@ async function populateInfoPane(itemId, force = false) {
       <div class="info-pane-actions">
         <button class="btn primary" data-info-read="${it.id}">Read</button>
         <a class="btn" href="${BASE}/api/items/${it.id}/download">Download</a>
-        ${admin ? `<button class="btn" data-info-fav="${it.id}" data-val="${it.favorite ? "1" : "0"}">${it.favorite ? "★ Fav" : "☆ Fav"}</button>` : ""}
+        <button class="btn ${it.favorite ? "active-fav" : ""}" data-info-fav="${it.id}" data-val="${it.favorite ? "1" : "0"}" data-folder-id="${it.favorite_folder_id ?? ""}" title="${esc(favTip)}">${esc(favLabel)}</button>
         ${admin ? `<button class="btn" data-info-hide="${it.id}" data-val="${it.hidden ? "1" : "0"}">${it.hidden ? "Unhide" : "Hide"}</button>` : ""}
         ${admin ? `<button class="btn" data-info-edit="${it.id}">Edit</button>` : ""}
         ${
@@ -1545,6 +1638,9 @@ async function openItemDetail(itemId) {
 
     const safeLinks = (it.urls || []).filter((u) => /^https?:\/\//i.test(u));
     const admin = isAdminUser();
+    const detailFavTip = it.favorite
+      ? `Favorited (${it.favorite_folder_name || "Unsorted"}) • Left-click: remove | Right-click: change folder`
+      : "Left-click: favorite | Right-click: favorite to folder";
 
     body.innerHTML = `
       <div class="detail-layout">
@@ -1558,13 +1654,16 @@ async function openItemDetail(itemId) {
           <div class="detail-actions">
             <button class="btn primary" id="detail-read-btn" data-read-id="${it.id}">Read</button>
             <a class="btn" href="${BASE}/api/items/${it.id}/download">Download</a>
-            ${
-              admin
-                ? `<button class="btn" id="detail-fav-btn" data-fav-id="${it.id}" data-fav-val="${it.favorite ? "1" : "0"}">
-              ${it.favorite ? "&#9733; Favorited" : "&#9734; Favorite"}
-            </button>`
-                : ""
-            }
+            <button
+              class="btn ${it.favorite ? "active-fav" : ""}"
+              id="detail-fav-btn"
+              data-fav-id="${it.id}"
+              data-fav-val="${it.favorite ? "1" : "0"}"
+              data-folder-id="${it.favorite_folder_id ?? ""}"
+              title="${esc(detailFavTip)}"
+            >
+              ${it.favorite ? `&#9733; ${esc(it.favorite_folder_name || "Favorited")}` : "&#9734; Favorite"}
+            </button>
             ${
               admin
                 ? `<button class="btn" id="detail-hide-btn" data-hide-id="${it.id}" data-hide-val="${it.hidden ? "1" : "0"}">
@@ -1624,18 +1723,9 @@ $("detail-body").addEventListener("click", async (e) => {
   if (favBtn) {
     const id = Number(favBtn.dataset.favId);
     const nextVal = favBtn.dataset.favVal !== "1";
-    try {
-      await apiFetch(`/api/items/${id}/flags`, {
-        method: "POST",
-        body: JSON.stringify({ favorite: nextVal }),
-      });
-      favBtn.dataset.favVal = nextVal ? "1" : "0";
-      favBtn.innerHTML = nextVal ? "&#9733; Favorited" : "&#9734; Favorite";
-      invalidateDetailCache(id);
-      loadView();
-    } catch (err) {
-      showToast(err.message);
-    }
+    await applyItemFavorite(id, nextVal, null, (res) => {
+      syncDetailFavButton(favBtn, res);
+    });
     return;
   }
 
@@ -1680,6 +1770,20 @@ $("detail-body").addEventListener("click", async (e) => {
 });
 
 $("detail-body").addEventListener("contextmenu", (e) => {
+  const favBtn = e.target.closest("[data-fav-id]");
+  if (favBtn) {
+    e.preventDefault();
+    const id = Number(favBtn.dataset.favId);
+    const curFid = favBtn.dataset.folderId ? Number(favBtn.dataset.folderId) : null;
+    openFavFolderPopover({
+      itemId: id,
+      favorite: favBtn.dataset.favVal === "1",
+      favoriteFolderId: curFid,
+      anchorEl: favBtn,
+      onUpdated: (res) => syncDetailFavButton(favBtn, res),
+    });
+    return;
+  }
   const tagBtn = e.target.closest("[data-detail-tag]");
   if (!tagBtn) return;
   e.preventDefault();
@@ -2015,15 +2119,281 @@ $("series-banner").addEventListener("click", (e) => {
 });
 
 // ------------------------------------------------------------------
+// Favorite Folders & Outward Right-Click Popover
+// ------------------------------------------------------------------
+function syncDetailFavButton(btn, res) {
+  if (!btn) return;
+  const fav = Boolean(res.favorite);
+  btn.dataset.favVal = fav ? "1" : "0";
+  btn.dataset.folderId = res.favorite_folder_id ?? "";
+  btn.classList.toggle("active-fav", fav);
+  btn.innerHTML = fav
+    ? `&#9733; ${esc(res.favorite_folder_name || "Favorited")}`
+    : "&#9734; Favorite";
+  btn.title = fav
+    ? `Favorited (${res.favorite_folder_name || "Unsorted"}) • Left-click: remove | Right-click: change folder`
+    : "Left-click: favorite | Right-click: favorite to folder";
+}
+
+function closeFavFolderPopover() {
+  const pop = $("fav-folder-popover");
+  if (pop) {
+    pop.classList.add("hidden");
+    pop.innerHTML = "";
+  }
+}
+
+async function applyItemFavorite(itemId, favorite, favoriteFolderId = null, onUpdated = null) {
+  const payload = { favorite: Boolean(favorite) };
+  if (favorite && favoriteFolderId !== null) {
+    payload.favorite_folder_id = Number(favoriteFolderId);
+  }
+  try {
+    const res = await apiFetch(`/api/items/${itemId}/flags`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (typeof onUpdated === "function") {
+      onUpdated(res);
+    }
+    invalidateDetailCache(itemId);
+    await loadFavoriteFolders();
+    if (res.favorite) {
+      showToast(
+        res.favorite_folder_name
+          ? `Favorited in "${res.favorite_folder_name}".`
+          : "Added to Favorites (Unsorted).",
+        1800,
+      );
+    } else {
+      showToast("Removed from Favorites.", 1800);
+    }
+    if (state.pagingMode !== "infinite" || state.nav === "favorites") {
+      loadView();
+    } else {
+      const idx = state.loadedItems.findIndex((x) => x.id === itemId);
+      if (idx >= 0) {
+        state.loadedItems[idx].favorite = Boolean(res.favorite);
+        state.loadedItems[idx].favorite_folder_id = res.favorite_folder_id ?? null;
+        state.loadedItems[idx].favorite_folder_name = res.favorite_folder_name || "";
+      }
+      const el = document.querySelector(`#grid-container [data-item-id="${itemId}"]`);
+      if (el && state.viewLayout === "list") {
+        const flagsCell = el.querySelector(".flags-cell");
+        const isHidden = el.classList.contains("hidden-row");
+        if (flagsCell) {
+          flagsCell.textContent = (res.favorite ? "★" : "") + (isHidden ? "⊘" : "");
+        }
+      } else if (el && state.viewLayout === "grid") {
+        const cover = el.querySelector(".card-cover");
+        let pill = cover?.querySelector(".fav-pill");
+        const isHidden = el.classList.contains("hidden-item");
+        if (res.favorite || isHidden) {
+          if (!pill && cover) {
+            pill = document.createElement("span");
+            pill.className = "fav-pill";
+            cover.appendChild(pill);
+          }
+          if (pill) {
+            pill.dataset.cardFav = String(itemId);
+            pill.dataset.val = res.favorite ? "1" : "0";
+            pill.dataset.folderId = res.favorite_folder_id ?? "";
+            pill.innerHTML = `${res.favorite ? "&#9733;" : ""}${isHidden ? "&#8856;" : ""}`;
+            pill.title = res.favorite
+              ? `Favorited in: ${res.favorite_folder_name || "Unsorted"} (Right-click: change folder)`
+              : "Hidden";
+          }
+        } else if (pill) {
+          pill.remove();
+        }
+      }
+    }
+    return res;
+  } catch (err) {
+    showToast(err.message, 3200);
+    return null;
+  }
+}
+
+function openFavFolderPopover({ itemId, favorite, favoriteFolderId, anchorEl, onUpdated = null }) {
+  const pop = $("fav-folder-popover");
+  if (!pop || !anchorEl) return;
+
+  const isUnsorted = Boolean(favorite) && (favoriteFolderId === null || favoriteFolderId === 0);
+  const itemsHtml = [
+    `
+      <button class="fav-pop-item ${isUnsorted ? "active" : ""}" data-pop-folder="0">
+        <span class="fav-pop-name">${isUnsorted ? "&#10003; " : ""}Unsorted</span>
+        <span class="nav-count">${state.favUnsorted.toLocaleString()}</span>
+      </button>
+    `,
+    ...state.favFolders.map((f) => {
+      const isCur = Boolean(favorite) && favoriteFolderId === f.id;
+      return `
+        <button class="fav-pop-item ${isCur ? "active" : ""}" data-pop-folder="${f.id}">
+          <span class="fav-pop-name">${isCur ? "&#10003; " : ""}${esc(f.name)}</span>
+          <span class="nav-count">${Number(f.item_count || 0).toLocaleString()}</span>
+        </button>
+      `;
+    }),
+  ].join("");
+
+  pop.innerHTML = `
+    <div class="fav-pop-title">Favorite Folder</div>
+    <div class="fav-pop-list">${itemsHtml}</div>
+    <div class="fav-pop-sep"></div>
+    <form class="fav-pop-new-form" id="fav-pop-new-form">
+      <input type="text" id="fav-pop-new-input" placeholder="New folder..." maxlength="80">
+      <button type="submit" class="btn primary">+</button>
+    </form>
+    ${
+      favorite
+        ? `<div class="fav-pop-sep"></div>
+           <button class="fav-pop-item fav-pop-danger" data-pop-unfav="1">Remove Favorite</button>`
+        : ""
+    }
+  `;
+
+  pop.classList.remove("hidden");
+  pop.style.left = "0px";
+  pop.style.top = "0px";
+
+  const rect = anchorEl.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  const gap = 6;
+  let left = rect.right + gap;
+  if (left + pr.width > window.innerWidth - 10) {
+    left = Math.max(10, rect.left - pr.width - gap);
+  }
+  let top = rect.top;
+  if (top + pr.height > window.innerHeight - 10) {
+    top = Math.max(10, window.innerHeight - pr.height - 10);
+  }
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+
+  pop.onclick = async (ev) => {
+    const fBtn = ev.target.closest("[data-pop-folder]");
+    if (fBtn) {
+      const fid = Number(fBtn.dataset.popFolder);
+      closeFavFolderPopover();
+      await applyItemFavorite(itemId, true, fid, onUpdated);
+      return;
+    }
+    if (ev.target.closest("[data-pop-unfav]")) {
+      closeFavFolderPopover();
+      await applyItemFavorite(itemId, false, null, onUpdated);
+    }
+  };
+
+  const form = $("fav-pop-new-form");
+  if (form) {
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const name = $("fav-pop-new-input")?.value.trim() || "";
+      if (!name) return;
+      try {
+        const created = await apiFetch("/api/favorites/folders", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        });
+        await loadFavoriteFolders();
+        closeFavFolderPopover();
+        await applyItemFavorite(itemId, true, created.id, onUpdated);
+      } catch (err) {
+        showToast(err.message, 3200);
+      }
+    };
+  }
+}
+
+// ------------------------------------------------------------------
 // Event Wiring
 // ------------------------------------------------------------------
 $("btn-menu").addEventListener("click", () => {
   $("sidebar").classList.toggle("collapsed");
 });
 
+$("btn-new-fav-folder").addEventListener("click", async () => {
+  const name = window.prompt("New favorite folder name:");
+  if (!name || !name.trim()) return;
+  try {
+    await apiFetch("/api/favorites/folders", {
+      method: "POST",
+      body: JSON.stringify({ name: name.trim() }),
+    });
+    await loadFavoriteFolders();
+    showToast(`Created folder "${name.trim()}".`, 2000);
+  } catch (err) {
+    showToast(err.message, 3200);
+  }
+});
+
+$("fav-folder-nav").addEventListener("click", async (e) => {
+  const renBtn = e.target.closest("[data-rename-folder]");
+  if (renBtn) {
+    e.stopPropagation();
+    const fid = Number(renBtn.dataset.renameFolder);
+    const cur = state.favFolders.find((f) => f.id === fid);
+    const nextName = window.prompt("Rename favorite folder:", cur?.name || "");
+    if (!nextName || !nextName.trim() || nextName.trim() === cur?.name) return;
+    try {
+      await apiFetch(`/api/favorites/folders/${fid}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: nextName.trim() }),
+      });
+      await loadFavoriteFolders();
+      if (state.nav === "favorites" && state.favFolderId === fid) {
+        loadView();
+      }
+    } catch (err) {
+      showToast(err.message, 3200);
+    }
+    return;
+  }
+
+  const delBtn = e.target.closest("[data-delete-folder]");
+  if (delBtn) {
+    e.stopPropagation();
+    const fid = Number(delBtn.dataset.deleteFolder);
+    const cur = state.favFolders.find((f) => f.id === fid);
+    if (!window.confirm(`Delete folder "${cur?.name || ""}"? Items will remain favorited in Unsorted.`)) {
+      return;
+    }
+    try {
+      await apiFetch(`/api/favorites/folders/${fid}`, { method: "DELETE" });
+      if (state.nav === "favorites" && state.favFolderId === fid) {
+        state.favFolderId = null;
+      }
+      await loadFavoriteFolders();
+      invalidateDetailCache(null);
+      if (state.nav === "favorites") {
+        state.offset = 0;
+        loadView();
+      }
+    } catch (err) {
+      showToast(err.message, 3200);
+    }
+    return;
+  }
+
+  const fBtn = e.target.closest("[data-fav-folder]");
+  if (!fBtn) return;
+  state.nav = "favorites";
+  state.favFolderId = Number(fBtn.dataset.favFolder);
+  state.libraryId = null;
+  state.seriesId = null;
+  state.offset = 0;
+  updateNavActiveClasses();
+  loadCategories();
+  loadTags();
+  loadView();
+});
+
 $("brand-home").addEventListener("click", (e) => {
   e.preventDefault();
   state.nav = "recent";
+  state.favFolderId = null;
   state.libraryId = null;
   state.seriesId = null;
   state.q = "";
@@ -2042,6 +2412,7 @@ $("quick-nav").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-nav]");
   if (!btn) return;
   state.nav = btn.dataset.nav;
+  state.favFolderId = null;
   state.libraryId = null;
   state.seriesId = null;
   state.offset = 0;
@@ -2057,6 +2428,7 @@ $("library-nav").addEventListener("click", (e) => {
   const id = Number(btn.dataset.libId);
   const lib = state.libraries.find((l) => l.id === id);
   state.nav = "library";
+  state.favFolderId = null;
   state.libraryId = id;
   state.seriesId = null;
   state.libraryMode = (lib?.series_count || 0) > 0 ? "series" : "items";
@@ -2283,6 +2655,20 @@ $("grid-container").addEventListener("mouseover", (e) => {
   hoverInfoTimer = setTimeout(() => populateInfoPane(id), 100);
 });
 
+$("grid-container").addEventListener("contextmenu", (e) => {
+  const pill = e.target.closest("[data-card-fav]");
+  if (!pill) return;
+  e.preventDefault();
+  const id = Number(pill.dataset.cardFav);
+  const curFid = pill.dataset.folderId ? Number(pill.dataset.folderId) : null;
+  openFavFolderPopover({
+    itemId: id,
+    favorite: pill.dataset.val === "1",
+    favoriteFolderId: curFid,
+    anchorEl: pill,
+  });
+});
+
 $("grid-container").addEventListener("click", (e) => {
   const el = e.target.closest("[data-series-id], [data-item-id]");
   if (!el) return;
@@ -2308,16 +2694,7 @@ $("info-pane-body").addEventListener("click", async (e) => {
   if (favBtn) {
     const id = Number(favBtn.dataset.infoFav);
     const nextVal = favBtn.dataset.val !== "1";
-    try {
-      await apiFetch(`/api/items/${id}/flags`, {
-        method: "POST",
-        body: JSON.stringify({ favorite: nextVal }),
-      });
-      invalidateDetailCache(id);
-      loadView();
-    } catch (err) {
-      showToast(err.message);
-    }
+    await applyItemFavorite(id, nextVal, null);
     return;
   }
   const hideBtn = e.target.closest("[data-info-hide]");
@@ -2353,6 +2730,19 @@ $("info-pane-body").addEventListener("click", async (e) => {
 });
 
 $("info-pane-body").addEventListener("contextmenu", (e) => {
+  const favBtn = e.target.closest("[data-info-fav]");
+  if (favBtn) {
+    e.preventDefault();
+    const id = Number(favBtn.dataset.infoFav);
+    const curFid = favBtn.dataset.folderId ? Number(favBtn.dataset.folderId) : null;
+    openFavFolderPopover({
+      itemId: id,
+      favorite: favBtn.dataset.val === "1",
+      favoriteFolderId: curFid,
+      anchorEl: favBtn,
+    });
+    return;
+  }
   const tagBtn = e.target.closest("[data-info-tag]");
   if (!tagBtn) return;
   e.preventDefault();
@@ -2414,6 +2804,10 @@ $("btn-devices").addEventListener("click", async () => {
 });
 
 document.addEventListener("click", (e) => {
+  const pop = $("fav-folder-popover");
+  if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) {
+    closeFavFolderPopover();
+  }
   const closeBtn = e.target.closest("[data-close]");
   if (closeBtn) {
     $(closeBtn.dataset.close)?.classList.add("hidden");
@@ -2440,17 +2834,26 @@ window.addEventListener("pandashelf:reader-closed", (e) => {
   }
 });
 
+window.addEventListener("pandashelf:open-fav-menu", (e) => {
+  const d = e.detail;
+  if (!d || !d.itemId || !d.anchorEl) return;
+  openFavFolderPopover(d);
+});
+
 window.addEventListener("pandashelf:item-flags-changed", (e) => {
   const d = e.detail || {};
   if (d.itemId) {
     invalidateDetailCache(Number(d.itemId));
   }
   if (d.changed === "favorite") {
+    loadFavoriteFolders();
     showToast(d.favorite ? "Marked as favorite." : "Removed from favorites.", 1800);
   } else if (d.changed === "hidden") {
     showToast(d.hidden ? "Item hidden." : "Item restored.", 1800);
   }
-  loadView();
+  if (state.pagingMode !== "infinite" || state.nav === "favorites" || d.changed === "hidden") {
+    loadView();
+  }
 });
 
 document.addEventListener("keydown", (e) => {
@@ -2458,6 +2861,7 @@ document.addEventListener("keydown", (e) => {
   if (!$("auth-overlay").classList.contains("hidden")) return;
 
   if (e.key === "Escape") {
+    closeFavFolderPopover();
     $("match-modal").classList.add("hidden");
     $("edit-meta-modal").classList.add("hidden");
     $("detail-modal").classList.add("hidden");

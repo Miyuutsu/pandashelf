@@ -142,7 +142,14 @@ function syncKeybindTooltips() {
   const zoutBtn = $("reader-btn-zout");
   const zinBtn = $("reader-btn-zin");
   const zresetBtn = $("reader-btn-zreset");
-  if (favBtn) favBtn.title = `Toggle Favorite (${activeKeys.toggle_fav || "F"})`;
+  if (favBtn) {
+    const folderNote = rstate.item?.favorite
+      ? rstate.item.favorite_folder_name
+        ? ` [${rstate.item.favorite_folder_name}]`
+        : " [Unsorted]"
+      : "";
+    favBtn.title = `Toggle Favorite${folderNote} (${activeKeys.toggle_fav || "F"} • Right-click: pick folder)`;
+  }
   if (hideBtn) hideBtn.title = `Toggle Hide (${activeKeys.toggle_hide || "H"})`;
   if (fsBtn) fsBtn.title = `Toggle Fullscreen (${activeKeys.fullscreen || "F11"} or double-click)`;
   if (zoutBtn) zoutBtn.title = `Zoom out (${activeKeys.zoom_out || "-"})`;
@@ -263,13 +270,15 @@ function syncFlagButtons() {
   const favBtn = $("reader-btn-fav");
   const hideBtn = $("reader-btn-hide");
   if (!favBtn || !hideBtn) return;
-  favBtn.classList.toggle("hidden", !canEditFlags);
+  // Favorites are per-user (available to all signed-in users); Hide stays admin-only
+  favBtn.classList.remove("hidden");
   hideBtn.classList.toggle("hidden", !canEditFlags);
   const fav = Boolean(rstate.item?.favorite);
   const hid = Boolean(rstate.item?.hidden);
   favBtn.innerHTML = fav ? "&#9733;" : "&#9734;";
   favBtn.classList.toggle("active-fav", fav);
   hideBtn.classList.toggle("active-hide", hid);
+  syncKeybindTooltips();
 }
 
 function updateZoomLabel() {
@@ -325,7 +334,8 @@ async function flushProgressSave() {
 }
 
 async function toggleReaderFlag(kind) {
-  if (!rstate.item || !canEditFlags) return;
+  if (!rstate.item) return;
+  if (kind === "hidden" && !canEditFlags) return;
   const payload =
     kind === "favorite"
       ? { favorite: !rstate.item.favorite }
@@ -336,6 +346,8 @@ async function toggleReaderFlag(kind) {
       body: JSON.stringify(payload),
     });
     rstate.item.favorite = Boolean(res.favorite);
+    rstate.item.favorite_folder_id = res.favorite_folder_id ?? null;
+    rstate.item.favorite_folder_name = res.favorite_folder_name || "";
     rstate.item.hidden = Boolean(res.hidden);
     syncFlagButtons();
     window.dispatchEvent(
@@ -343,6 +355,8 @@ async function toggleReaderFlag(kind) {
         detail: {
           itemId: rstate.item.id,
           favorite: rstate.item.favorite,
+          favoriteFolderId: rstate.item.favorite_folder_id,
+          favoriteFolderName: rstate.item.favorite_folder_name,
           hidden: rstate.item.hidden,
           changed: kind,
         },
@@ -1052,7 +1066,7 @@ function handleReaderKeydown(e) {
     return;
   }
 
-  if (canEditFlags && matchesKeySequence(e, activeKeys.toggle_fav)) {
+  if (matchesKeySequence(e, activeKeys.toggle_fav)) {
     e.preventDefault();
     toggleReaderFlag("favorite");
     return;
@@ -1196,6 +1210,27 @@ function initReaderEvents() {
   $("reader-btn-zin").addEventListener("click", () => adjustZoom(1.15));
   $("reader-btn-zreset").addEventListener("click", resetZoom);
   $("reader-btn-fav").addEventListener("click", () => toggleReaderFlag("favorite"));
+  $("reader-btn-fav").addEventListener("contextmenu", (e) => {
+    if (!rstate.item) return;
+    e.preventDefault();
+    window.dispatchEvent(
+      new CustomEvent("pandashelf:open-fav-menu", {
+        detail: {
+          itemId: rstate.item.id,
+          favorite: Boolean(rstate.item.favorite),
+          favoriteFolderId: rstate.item.favorite_folder_id ?? null,
+          anchorEl: $("reader-btn-fav"),
+          onUpdated: (res) => {
+            if (!rstate.item || rstate.item.id !== res.item_id) return;
+            rstate.item.favorite = Boolean(res.favorite);
+            rstate.item.favorite_folder_id = res.favorite_folder_id ?? null;
+            rstate.item.favorite_folder_name = res.favorite_folder_name || "";
+            syncFlagButtons();
+          },
+        },
+      }),
+    );
+  });
   $("reader-btn-hide").addEventListener("click", () => toggleReaderFlag("hidden"));
 
   $("reader-btn-toc").addEventListener("click", () => {

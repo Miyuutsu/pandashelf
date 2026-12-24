@@ -65,6 +65,14 @@
           </nav>
         </div>
 
+        <div class="sidebar-section" id="fav-folders-section">
+          <div class="section-head">
+            <span class="section-label">Favorite Folders</span>
+            <button id="btn-new-fav-folder" class="icon-mini-btn" title="Create favorite folder">+</button>
+          </div>
+          <nav class="nav-list" id="fav-folder-nav"></nav>
+        </div>
+
         <div class="sidebar-section">
           <div class="section-label">Libraries</div>
           <nav class="nav-list" id="library-nav"></nav>
@@ -404,6 +412,7 @@
     </footer>
   </div>
 
+  <div id="fav-folder-popover" class="fav-folder-popover hidden" role="menu"></div>
   <div id="toast" class="toast hidden"></div>
 
   <script type="module" src="./static/app.js"></script>

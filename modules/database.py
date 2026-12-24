@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -178,6 +179,25 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
             PRIMARY KEY (provider, cache_key)
         );
 
+        CREATE TABLE IF NOT EXISTS favorite_folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL DEFAULT 1,
+            name TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(user_id, name COLLATE NOCASE)
+        );
+
+        CREATE TABLE IF NOT EXISTS user_favorites (
+            user_id INTEGER NOT NULL DEFAULT 1,
+            item_id INTEGER NOT NULL,
+            folder_id INTEGER,
+            rel_path TEXT NOT NULL DEFAULT '',
+            fingerprint TEXT DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, item_id)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_items_category ON items(category);
         CREATE INDEX IF NOT EXISTS idx_items_gid ON items(gid);
         CREATE INDEX IF NOT EXISTS idx_items_posted ON items(posted DESC);
@@ -236,6 +256,13 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_flags_fp ON user_flags(fingerprint);")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fav_folders_user ON favorite_folders(user_id, sort_order, name);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_favorites_folder ON user_favorites(user_id, folder_id);"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_favorites_fp ON user_favorites(fingerprint);")
 
     # Backfill source-agnostic fields from legacy EH columns if present
     conn.execute(
@@ -274,6 +301,40 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
                 )
                 for iid, gid, tok in legacy_urls
             ],
+        )
+
+    # One-time migration of legacy user_flags.favorite rows into per-user user_favorites
+    mig_row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'migrated_user_favorites_v1';"
+    ).fetchone()
+    if mig_row is None:
+        urow = conn.execute(
+            """
+            SELECT id FROM users
+            WHERE is_active = 1
+            ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1;
+            """
+        ).fetchone()
+        default_uid = int(urow[0]) if urow else 1
+        now_ts = int(time.time())
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO user_favorites (
+                user_id, item_id, folder_id, rel_path, fingerprint, created_at
+            )
+            SELECT
+                ?, i.id, NULL, i.rel_path,
+                COALESCE(NULLIF(i.fingerprint, ''), uf.fingerprint, ''),
+                ?
+            FROM items i
+            JOIN user_flags uf ON uf.rel_path = i.rel_path
+            WHERE uf.favorite = 1;
+            """,
+            (default_uid, now_ts),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('migrated_user_favorites_v1', '1');"
         )
 
     conn.commit()

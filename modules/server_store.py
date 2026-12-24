@@ -197,6 +197,8 @@ def _row_to_item_summary(r: tuple[Any, ...]) -> dict[str, Any]:
         "progress_pct": float(r[27] or 0.0),
         "completed": bool(r[28]),
         "progress_updated_at": int(r[29] or 0),
+        "favorite_folder_id": int(r[30]) if len(r) > 30 and r[30] is not None else None,
+        "favorite_folder_name": str(r[31] or "") if len(r) > 31 else "",
     }
 
 
@@ -220,6 +222,7 @@ def _build_items_where(
     include_tags: list[str] | None = None,
     exclude_tags: list[str] | None = None,
     fav_only: bool = False,
+    fav_folder_id: int | None = None,
     include_hidden: bool = False,
 ) -> tuple[str, list[Any]]:
     where: list[str] = ["1=1"]
@@ -243,8 +246,14 @@ def _build_items_where(
         where.append("i.category = ?")
         params.append(clean_cat)
 
-    if fav_only:
-        where.append("COALESCE(uf.favorite, 0) = 1")
+    if fav_only or fav_folder_id is not None:
+        where.append("ufav.item_id IS NOT NULL")
+    if fav_folder_id is not None:
+        if int(fav_folder_id) == 0:
+            where.append("ufav.folder_id IS NULL")
+        else:
+            where.append("ufav.folder_id = ?")
+            params.append(int(fav_folder_id))
 
     if not include_hidden:
         where.append("COALESCE(uf.hidden, 0) = 0")
@@ -316,6 +325,7 @@ def list_items(
     include_tags: list[str] | None = None,
     exclude_tags: list[str] | None = None,
     fav_only: bool = False,
+    fav_folder_id: int | None = None,
     include_hidden: bool = False,
     sort: str = "posted_desc",
     limit: int = 50,
@@ -331,6 +341,7 @@ def list_items(
         include_tags=include_tags,
         exclude_tags=exclude_tags,
         fav_only=fav_only,
+        fav_folder_id=fav_folder_id,
         include_hidden=include_hidden,
     )
     total = int(
@@ -339,9 +350,10 @@ def list_items(
             SELECT COUNT(*)
             FROM items i
             LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+            LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
             WHERE {where_sql};
             """,
-            params,
+            [user_id, *params],
         ).fetchone()[0]
     )
 
@@ -357,7 +369,7 @@ def list_items(
             i.volume, i.number, i.category, i.publisher, i.isbn,
             i.language_iso, i.rtl, i.posted, i.rating, i.filecount,
             i.artists_text, i.sort_order,
-            COALESCE(uf.favorite, 0),
+            CASE WHEN ufav.item_id IS NOT NULL THEN 1 ELSE 0 END,
             COALESCE(uf.hidden, 0),
             CASE
                 WHEN rp.page IS NOT NULL THEN rp.page
@@ -367,15 +379,19 @@ def list_items(
             COALESCE(rp.location, ''),
             COALESCE(rp.progress_pct, 0.0),
             COALESCE(rp.completed, 0),
-            COALESCE(rp.updated_at, 0)
+            COALESCE(rp.updated_at, 0),
+            ufav.folder_id,
+            COALESCE(ff.name, '')
         FROM items i
         LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+        LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
+        LEFT JOIN favorite_folders ff ON ff.id = ufav.folder_id AND ff.user_id = ?
         LEFT JOIN reading_progress rp ON rp.item_id = i.id AND rp.user_id = ?
         WHERE {where_sql}
         ORDER BY {order_sql}
         LIMIT ? OFFSET ?;
         """,
-        [user_id, *params, lim, off],
+        [user_id, user_id, user_id, *params, lim, off],
     ).fetchall()
 
     return total, [_row_to_item_summary(r) for r in rows]
@@ -441,7 +457,7 @@ def get_item_detail(
             i.volume, i.number, i.category, i.publisher, i.isbn,
             i.language_iso, i.rtl, i.posted, i.rating, i.filecount,
             i.artists_text, i.sort_order,
-            COALESCE(uf.favorite, 0),
+            CASE WHEN ufav.item_id IS NOT NULL THEN 1 ELSE 0 END,
             COALESCE(uf.hidden, 0),
             CASE
                 WHEN rp.page IS NOT NULL THEN rp.page
@@ -452,24 +468,28 @@ def get_item_detail(
             COALESCE(rp.progress_pct, 0.0),
             COALESCE(rp.completed, 0),
             COALESCE(rp.updated_at, 0),
+            ufav.folder_id,
+            COALESCE(ff.name, ''),
             i.summary, i.age_rating, i.source, i.source_id, i.urls_json, i.extra_json
         FROM items i
         LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+        LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
+        LEFT JOIN favorite_folders ff ON ff.id = ufav.folder_id AND ff.user_id = ?
         LEFT JOIN reading_progress rp ON rp.item_id = i.id AND rp.user_id = ?
         WHERE i.id = ?;
         """,
-        (user_id, item_id),
+        (user_id, user_id, user_id, item_id),
     ).fetchone()
     if not row:
         return None
 
-    item = _row_to_item_summary(row[:30])
-    item["summary"] = str(row[30] or "")
-    item["age_rating"] = str(row[31] or "")
-    item["source"] = str(row[32] or "")
-    item["source_id"] = str(row[33] or "")
-    item["urls"] = _safe_json_loads(row[34], [])
-    item["extra"] = _safe_json_loads(row[35], {})
+    item = _row_to_item_summary(row[:32])
+    item["summary"] = str(row[32] or "")
+    item["age_rating"] = str(row[33] or "")
+    item["source"] = str(row[34] or "")
+    item["source_id"] = str(row[35] or "")
+    item["urls"] = _safe_json_loads(row[36], [])
+    item["extra"] = _safe_json_loads(row[37], {})
     item["tags"] = [
         {"ns": str(r[0]), "tag": str(r[1]), "full_tag": str(r[2])}
         for r in conn.execute(
@@ -515,10 +535,12 @@ def list_tags(
     include_tags: list[str] | None = None,
     exclude_tags: list[str] | None = None,
     fav_only: bool = False,
+    fav_folder_id: int | None = None,
     include_hidden: bool = False,
     ns: str = "",
     q: str = "",
     limit: int = 100,
+    user_id: int = 1,
 ) -> list[dict[str, Any]]:
     item_where, params = _build_items_where(
         library_id=library_id,
@@ -529,6 +551,7 @@ def list_tags(
         include_tags=include_tags,
         exclude_tags=exclude_tags,
         fav_only=fav_only,
+        fav_folder_id=fav_folder_id,
         include_hidden=include_hidden,
     )
     where_parts = [item_where]
@@ -546,12 +569,13 @@ def list_tags(
         FROM item_tags t
         JOIN items i ON i.id = t.item_id
         LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+        LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
         WHERE {" AND ".join(where_parts)}
         GROUP BY t.full_tag
         ORDER BY cnt DESC, t.full_tag ASC
         LIMIT ?;
         """,
-        [*params, lim],
+        [user_id, *params, lim],
     ).fetchall()
     return [
         {"ns": str(r[0]), "tag": str(r[1]), "full_tag": str(r[2]), "count": int(r[3])} for r in rows
@@ -656,26 +680,192 @@ def list_continue_reading(
             i.volume, i.number, i.category, i.publisher, i.isbn,
             i.language_iso, i.rtl, i.posted, i.rating, i.filecount,
             i.artists_text, i.sort_order,
-            COALESCE(uf.favorite, 0),
+            CASE WHEN ufav.item_id IS NOT NULL THEN 1 ELSE 0 END,
             COALESCE(uf.hidden, 0),
-            rp.page, rp.location, rp.progress_pct, rp.completed, rp.updated_at
+            rp.page, rp.location, rp.progress_pct, rp.completed, rp.updated_at,
+            ufav.folder_id,
+            COALESCE(ff.name, '')
         FROM reading_progress rp
         JOIN items i ON i.id = rp.item_id
         LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
+        LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
+        LEFT JOIN favorite_folders ff ON ff.id = ufav.folder_id AND ff.user_id = ?
         WHERE rp.user_id = ? AND rp.completed = 0 AND (rp.page > 0 OR rp.progress_pct > 0 OR rp.location != '')
         ORDER BY rp.updated_at DESC
         LIMIT ? OFFSET ?;
         """,
-        (user_id, lim, off),
+        (user_id, user_id, user_id, lim, off),
     ).fetchall()
     return [_row_to_item_summary(r) for r in rows]
+
+
+def _default_admin_user_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        """
+        SELECT id FROM users
+        WHERE is_active = 1
+        ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
+        LIMIT 1;
+        """
+    ).fetchone()
+    return int(row[0]) if row else 1
+
+
+def list_favorite_folders(conn: sqlite3.Connection, *, user_id: int = 1) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT
+            ff.id, ff.name, ff.sort_order, ff.created_at,
+            (
+                SELECT COUNT(*)
+                FROM user_favorites uf
+                JOIN items i ON i.id = uf.item_id
+                WHERE uf.user_id = ff.user_id AND uf.folder_id = ff.id
+            ) AS item_count
+        FROM favorite_folders ff
+        WHERE ff.user_id = ?
+        ORDER BY ff.sort_order ASC, LOWER(ff.name) ASC, ff.id ASC;
+        """,
+        (user_id,),
+    ).fetchall()
+    total_favs = int(
+        conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM user_favorites uf
+            JOIN items i ON i.id = uf.item_id
+            WHERE uf.user_id = ?;
+            """,
+            (user_id,),
+        ).fetchone()[0]
+    )
+    unsorted_cnt = int(
+        conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM user_favorites uf
+            JOIN items i ON i.id = uf.item_id
+            WHERE uf.user_id = ? AND uf.folder_id IS NULL;
+            """,
+            (user_id,),
+        ).fetchone()[0]
+    )
+    return {
+        "total_favorites": total_favs,
+        "unsorted_count": unsorted_cnt,
+        "folders": [
+            {
+                "id": int(r[0]),
+                "name": str(r[1]),
+                "sort_order": int(r[2] or 0),
+                "created_at": int(r[3] or 0),
+                "item_count": int(r[4] or 0),
+            }
+            for r in rows
+        ],
+    }
+
+
+def create_favorite_folder(conn: sqlite3.Connection, *, user_id: int, name: str) -> dict[str, Any]:
+    clean = " ".join(name.strip().split())
+    if not clean:
+        raise ValueError("Folder name cannot be empty")
+    if len(clean) > 80:
+        raise ValueError("Folder name must be 80 characters or fewer")
+    exists = conn.execute(
+        "SELECT id FROM favorite_folders WHERE user_id = ? AND LOWER(name) = LOWER(?);",
+        (user_id, clean),
+    ).fetchone()
+    if exists:
+        raise ValueError(f"Folder '{clean}' already exists")
+    max_ord = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) FROM favorite_folders WHERE user_id = ?;",
+        (user_id,),
+    ).fetchone()[0]
+    now = int(time.time())
+    cur = conn.execute(
+        """
+        INSERT INTO favorite_folders (user_id, name, sort_order, created_at)
+        VALUES (?, ?, ?, ?);
+        """,
+        (user_id, clean, int(max_ord) + 1, now),
+    )
+    conn.commit()
+    return {
+        "id": int(cur.lastrowid or 0),
+        "name": clean,
+        "sort_order": int(max_ord) + 1,
+        "created_at": now,
+        "item_count": 0,
+    }
+
+
+def rename_favorite_folder(
+    conn: sqlite3.Connection, *, user_id: int, folder_id: int, name: str
+) -> dict[str, Any] | None:
+    clean = " ".join(name.strip().split())
+    if not clean:
+        raise ValueError("Folder name cannot be empty")
+    if len(clean) > 80:
+        raise ValueError("Folder name must be 80 characters or fewer")
+    row = conn.execute(
+        "SELECT id, sort_order, created_at FROM favorite_folders WHERE id = ? AND user_id = ?;",
+        (folder_id, user_id),
+    ).fetchone()
+    if not row:
+        return None
+    dup = conn.execute(
+        "SELECT id FROM favorite_folders WHERE user_id = ? AND LOWER(name) = LOWER(?) AND id != ?;",
+        (user_id, clean, folder_id),
+    ).fetchone()
+    if dup:
+        raise ValueError(f"Folder '{clean}' already exists")
+    conn.execute(
+        "UPDATE favorite_folders SET name = ? WHERE id = ? AND user_id = ?;",
+        (clean, folder_id, user_id),
+    )
+    conn.commit()
+    cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM user_favorites WHERE user_id = ? AND folder_id = ?;",
+            (user_id, folder_id),
+        ).fetchone()[0]
+    )
+    return {
+        "id": int(row[0]),
+        "name": clean,
+        "sort_order": int(row[1] or 0),
+        "created_at": int(row[2] or 0),
+        "item_count": cnt,
+    }
+
+
+def delete_favorite_folder(conn: sqlite3.Connection, *, user_id: int, folder_id: int) -> bool:
+    row = conn.execute(
+        "SELECT id FROM favorite_folders WHERE id = ? AND user_id = ?;",
+        (folder_id, user_id),
+    ).fetchone()
+    if not row:
+        return False
+    conn.execute(
+        "UPDATE user_favorites SET folder_id = NULL WHERE user_id = ? AND folder_id = ?;",
+        (user_id, folder_id),
+    )
+    conn.execute(
+        "DELETE FROM favorite_folders WHERE id = ? AND user_id = ?;",
+        (folder_id, user_id),
+    )
+    conn.commit()
+    return True
 
 
 def set_user_flag(
     conn: sqlite3.Connection,
     item_id: int,
     *,
+    user_id: int = 1,
     favorite: bool | None = None,
+    favorite_folder_id: int | None = None,
     hidden: bool | None = None,
 ) -> dict[str, Any] | None:
     row = conn.execute(
@@ -688,26 +878,90 @@ def set_user_flag(
         "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;",
         (rel_path,),
     ).fetchone()
-    cur_fav = int(cur_flag[0]) if cur_flag else 0
+    cur_uf_fav = int(cur_flag[0]) if cur_flag else 0
     cur_hid = int(cur_flag[1]) if cur_flag else 0
     cur_lp = int(cur_flag[2]) if cur_flag else 0
 
-    new_fav = cur_fav if favorite is None else (1 if favorite else 0)
-    new_hid = cur_hid if hidden is None else (1 if hidden else 0)
-
-    conn.execute(
-        """
-        INSERT INTO user_flags (rel_path, favorite, hidden, last_page, fingerprint)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(rel_path) DO UPDATE SET
-            favorite = excluded.favorite,
-            hidden = excluded.hidden,
-            fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint);
-        """,
-        (rel_path, new_fav, new_hid, cur_lp, fp),
+    cur_fav_row = conn.execute(
+        "SELECT folder_id FROM user_favorites WHERE user_id = ? AND item_id = ?;",
+        (user_id, item_id),
+    ).fetchone()
+    res_fav = cur_fav_row is not None
+    res_folder_id: int | None = (
+        int(cur_fav_row[0]) if (cur_fav_row and cur_fav_row[0] is not None) else None
     )
+
+    # Per-user favorite + single-folder assignment
+    if favorite is not None or favorite_folder_id is not None:
+        want_fav = (favorite is not False) if favorite_folder_id is not None else bool(favorite)
+        if want_fav:
+            target_fid: int | None = None
+            if favorite_folder_id is not None and int(favorite_folder_id) > 0:
+                frow = conn.execute(
+                    "SELECT id FROM favorite_folders WHERE id = ? AND user_id = ?;",
+                    (int(favorite_folder_id), user_id),
+                ).fetchone()
+                if not frow:
+                    raise ValueError("Favorite folder not found")
+                target_fid = int(frow[0])
+            conn.execute(
+                """
+                INSERT INTO user_favorites (
+                    user_id, item_id, folder_id, rel_path, fingerprint, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, item_id) DO UPDATE SET
+                    folder_id = excluded.folder_id,
+                    rel_path = excluded.rel_path,
+                    fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_favorites.fingerprint);
+                """,
+                (user_id, item_id, target_fid, rel_path, fp, int(time.time())),
+            )
+            res_fav = True
+            res_folder_id = target_fid
+        else:
+            conn.execute(
+                "DELETE FROM user_favorites WHERE user_id = ? AND item_id = ?;",
+                (user_id, item_id),
+            )
+            res_fav = False
+            res_folder_id = None
+
+    new_hid = cur_hid if hidden is None else (1 if hidden else 0)
+    mirror_admin_fav = user_id == _default_admin_user_id(conn) and (
+        favorite is not None or favorite_folder_id is not None
+    )
+    new_uf_fav = (1 if res_fav else 0) if mirror_admin_fav else cur_uf_fav
+
+    if hidden is not None or mirror_admin_fav:
+        conn.execute(
+            """
+            INSERT INTO user_flags (rel_path, favorite, hidden, last_page, fingerprint)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(rel_path) DO UPDATE SET
+                favorite = excluded.favorite,
+                hidden = excluded.hidden,
+                fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint);
+            """,
+            (rel_path, new_uf_fav, new_hid, cur_lp, fp),
+        )
+
     conn.commit()
-    return {"item_id": item_id, "favorite": bool(new_fav), "hidden": bool(new_hid)}
+    folder_name = ""
+    if res_fav and res_folder_id is not None:
+        fn_row = conn.execute(
+            "SELECT name FROM favorite_folders WHERE id = ? AND user_id = ?;",
+            (res_folder_id, user_id),
+        ).fetchone()
+        if fn_row:
+            folder_name = str(fn_row[0])
+
+    return {
+        "item_id": item_id,
+        "favorite": res_fav,
+        "favorite_folder_id": res_folder_id,
+        "favorite_folder_name": folder_name,
+        "hidden": bool(new_hid),
+    }
 
 
 def resolve_item_abs_path(

@@ -176,6 +176,7 @@ def quarantine_invalid_payload(
                 iid = int(row[0])
                 local_conn.execute("DELETE FROM item_tags WHERE item_id = ?;", (iid,))
                 local_conn.execute("DELETE FROM reading_progress WHERE item_id = ?;", (iid,))
+                local_conn.execute("DELETE FROM user_favorites WHERE item_id = ?;", (iid,))
                 local_conn.execute(
                     "DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
                     (iid,),
@@ -636,6 +637,14 @@ def _capture_removed_state(
             """,
             (old_id,),
         ).fetchall()
+        favs = lcur.execute(
+            """
+            SELECT user_id, folder_id, created_at
+            FROM user_favorites
+            WHERE item_id = ?;
+            """,
+            (old_id,),
+        ).fetchall()
         locks = lcur.execute(
             "SELECT field_name, locked_at FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
             (old_id,),
@@ -662,6 +671,7 @@ def _capture_removed_state(
             "rel_path": norm_rel,
             "fingerprint": old_fp or "",
             "progress": prog,
+            "favs": favs,
             "locks": locks,
             "flag": flag_row,
             "prev_fields": prev_fields,
@@ -799,6 +809,7 @@ def index_libraries(
                     qm = ",".join("?" for _ in chunk)
                     lcur.execute(f"DELETE FROM item_tags WHERE item_id IN ({qm});", chunk)
                     lcur.execute(f"DELETE FROM reading_progress WHERE item_id IN ({qm});", chunk)
+                    lcur.execute(f"DELETE FROM user_favorites WHERE item_id IN ({qm});", chunk)
                     lcur.execute(
                         f"DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id IN ({qm});",
                         chunk,
@@ -871,6 +882,7 @@ def index_libraries(
                             iid = int(row[0])
                             lcur.execute("DELETE FROM item_tags WHERE item_id = ?;", (iid,))
                             lcur.execute("DELETE FROM reading_progress WHERE item_id = ?;", (iid,))
+                            lcur.execute("DELETE FROM user_favorites WHERE item_id = ?;", (iid,))
                             lcur.execute(
                                 "DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
                                 (iid,),
@@ -1249,6 +1261,18 @@ def index_libraries(
                                 for uid, pg, tot, loc, pct, done, upd in mig["progress"]
                             ],
                         )
+                    if mig["favs"]:
+                        lcur.executemany(
+                            """
+                            INSERT OR REPLACE INTO user_favorites (
+                                user_id, item_id, folder_id, rel_path, fingerprint, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?);
+                            """,
+                            [
+                                (uid, item_id, fid, it.rel_path, it.fingerprint, cat)
+                                for uid, fid, cat in mig["favs"]
+                            ],
+                        )
                     if mig["locks"]:
                         lcur.executemany(
                             """
@@ -1278,6 +1302,10 @@ def index_libraries(
                     lcur.execute(
                         "UPDATE user_flags SET fingerprint = ? WHERE rel_path = ?;",
                         (it.fingerprint, it.rel_path),
+                    )
+                    lcur.execute(
+                        "UPDATE user_favorites SET rel_path = ?, fingerprint = ? WHERE item_id = ?;",
+                        (it.rel_path, it.fingerprint, item_id),
                     )
                 total_indexed += 1
 

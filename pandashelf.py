@@ -90,16 +90,20 @@ from modules.opds import (
 )
 from modules.server_store import (
     count_continue_reading,
+    create_favorite_folder,
+    delete_favorite_folder,
     ensure_item_thumb,
     get_item_detail,
     get_library,
     get_series_detail,
     list_categories,
     list_continue_reading,
+    list_favorite_folders,
     list_items,
     list_libraries,
     list_series,
     list_tags,
+    rename_favorite_folder,
     resolve_item_abs_path,
     set_user_flag,
     upsert_reading_progress,
@@ -683,7 +687,11 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
 
     class FlagsPayload(BaseModel):
         favorite: bool | None = None
+        favorite_folder_id: int | None = None
         hidden: bool | None = None
+
+    class FavFolderPayload(BaseModel):
+        name: str
 
     class ScanPayload(BaseModel):
         force: bool = False
@@ -940,6 +948,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         include_tag: list[str] = Query(default=[]),  # noqa: B008
         exclude_tag: list[str] = Query(default=[]),  # noqa: B008
         fav_only: bool = False,
+        fav_folder_id: int | None = None,
         include_hidden: bool = False,
         sort: str = "posted_desc",
         limit: int = 50,
@@ -957,6 +966,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 include_tags=include_tag,
                 exclude_tags=exclude_tag,
                 fav_only=fav_only,
+                fav_folder_id=fav_folder_id,
                 include_hidden=include_hidden,
                 sort=sort,
                 limit=limit,
@@ -1189,12 +1199,66 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         )
         return saved
 
+    @app.get("/api/favorites/folders")
+    def api_list_fav_folders(request: Request) -> dict[str, Any]:
+        with ctx.db_ro() as conn:
+            user = _require_user(request, conn)
+            return list_favorite_folders(conn, user_id=user.id)
+
+    @app.post("/api/favorites/folders")
+    def api_create_fav_folder(payload: FavFolderPayload, request: Request) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            user = _require_user(request, conn)
+            try:
+                return create_favorite_folder(conn, user_id=user.id, name=payload.name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/favorites/folders/{folder_id}")
+    def api_rename_fav_folder(
+        folder_id: int, payload: FavFolderPayload, request: Request
+    ) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            user = _require_user(request, conn)
+            try:
+                updated = rename_favorite_folder(
+                    conn, user_id=user.id, folder_id=folder_id, name=payload.name
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Favorite folder not found")
+        return updated
+
+    @app.delete("/api/favorites/folders/{folder_id}")
+    def api_delete_fav_folder(folder_id: int, request: Request) -> dict[str, Any]:
+        with ctx.db_rw() as conn:
+            user = _require_user(request, conn)
+            ok = delete_favorite_folder(conn, user_id=user.id, folder_id=folder_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Favorite folder not found")
+        return {"ok": True, "id": folder_id}
+
     @app.post("/api/items/{item_id}/flags")
     def api_item_flags(item_id: int, payload: FlagsPayload, request: Request) -> dict[str, Any]:
         with ctx.db_rw() as conn:
-            # user_flags is shared instance-wide; restrict mutations to admins
-            _require_user(request, conn, admin=True)
-            saved = set_user_flag(conn, item_id, favorite=payload.favorite, hidden=payload.hidden)
+            user = _require_user(request, conn)
+            # hidden is instance-wide; favorites & favorite folders are per-user
+            if payload.hidden is not None and user.role != "admin":
+                raise HTTPException(
+                    status_code=403, detail="Admin privileges required to hide items"
+                )
+            try:
+                saved = set_user_flag(
+                    conn,
+                    item_id,
+                    user_id=user.id,
+                    favorite=payload.favorite,
+                    favorite_folder_id=payload.favorite_folder_id,
+                    hidden=payload.hidden,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if saved is None:
             raise HTTPException(status_code=404, detail="Item not found")
         return saved
@@ -1220,13 +1284,14 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         include_tag: list[str] = Query(default=[]),  # noqa: B008
         exclude_tag: list[str] = Query(default=[]),  # noqa: B008
         fav_only: bool = False,
+        fav_folder_id: int | None = None,
         include_hidden: bool = False,
         ns: str = "",
         q: str = "",
         limit: int = 100,
     ) -> dict[str, Any]:
         with ctx.db_ro() as conn:
-            _require_user(request, conn)
+            user = _require_user(request, conn)
             tags = list_tags(
                 conn,
                 library_id=library_id,
@@ -1237,10 +1302,12 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 include_tags=include_tag,
                 exclude_tags=exclude_tag,
                 fav_only=fav_only,
+                fav_folder_id=fav_folder_id,
                 include_hidden=include_hidden,
                 ns=ns,
                 q=q,
                 limit=limit,
+                user_id=user.id,
             )
         return {"tags": tags}
 

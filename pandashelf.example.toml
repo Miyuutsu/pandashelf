@@ -27,8 +27,8 @@ torrent_cache = ""
 downloads_audit_csv = ""
 
 [providers]
-# Priority order for plugins inside plugins_dir
-enabled = ["files_sqlite", "files_jsonl", "comicinfo", "sidecar", "eh_sqlite"]
+# Priority order for plugins inside plugins_dir (epub/pdf auto-skip when no books are present)
+enabled = ["files_sqlite", "files_jsonl", "epub", "pdf", "comicinfo", "sidecar", "eh_sqlite"]
 stop_on_first_match = true
 compute_fingerprints = true
 
@@ -108,6 +108,13 @@ zip_mode = "append"
 repack_compression = "store"
 verify_crc = true
 
+[validation]
+# How promote, package, and scan handle broken/unsupported/zero-page payloads:
+# "quarantine" = move to paths.invalid_dir (Completed/ only; other libraries ignore in-place)
+# "ignore"     = leave on disk, skip in local_library.sqlite
+# "keep"       = index anyway (legacy behavior)
+invalid_action = "quarantine"
+
 [server]
 host = "127.0.0.1"
 port = 8080
@@ -122,25 +129,6 @@ server_url = "http://127.0.0.1:8080"
 api_key = ""
 verify_tls = true
 
-# Optional multi-library definitions (if omitted, defaults to a single gallery library at paths.completed_dir).
-# series_mode: "auto" | "folder" | "top_folder" | "flat" | "metadata_only"
-# [[libraries]]
-# slug = "completed"
-# name = "Doujinshi"
-# path = "Completed"
-# type = "gallery"
-# series_mode = "auto"
-#
-# [[libraries]]
-# slug = "light_novels"
-# name = "Light Novels"
-# path = "/path/to/Light Novels"
-# type = "book"
-# series_mode = "auto"
-# # Optional external lookup (disabled by default unless explicitly listed per library):
-# # Choices: "anilist", "mangadex", "openlibrary", "google_books"
-# # external_providers = ["anilist", "openlibrary", "google_books"]
-
 [ui]
 open_mode = "tab"
 single_click_open = true
@@ -148,6 +136,10 @@ view_mode = "list"
 thumb_size = 180
 show_info_pane = true
 show_hover_thumb = true
+# "infinite" or "paged"
+browse_paging = "infinite"
+# 24, 48, 72, or 96
+page_size = 48
 remember_sort = true
 remember_filters = true
 remember_search_history = false
@@ -177,3 +169,47 @@ toggle_fav = "F"
 toggle_hide = "H"
 close_viewer = "Ctrl+W"
 quit_app = "Ctrl+Q"
+
+# ------------------------------------------------------------------
+# Multi-library definitions (keep at the bottom of the file)
+# ------------------------------------------------------------------
+# If omitted, defaults to a single gallery library at paths.completed_dir.
+# Adding ANY [[libraries]] block replaces that default, so include `slug = "completed"`
+# first to keep your existing Completed/ items, favorites, and progress intact.
+#
+# Fields per [[libraries]] block:
+#   slug               : Stable unique ID (optional; derived from name if omitted)
+#   name               : Display name in the sidebar/dropdown
+#   path               : Absolute path, ~/path, or relative to paths.base_dir
+#   type               : "gallery" | "book" | "mixed"
+#   series_mode        : "auto" | "folder" | "top_folder" | "flat" | "metadata_only"
+#   providers          : Optional list overriding [providers].enabled for this library
+#   external_providers : Optional opt-in list: "anilist", "mangadex", "openlibrary", "google_books"
+#   enabled            : true | false (default: true)
+#
+# [[libraries]]
+# slug = "completed"
+# name = "Doujinshi"
+# path = "Completed"
+# type = "gallery"
+# series_mode = "auto"
+# enabled = true
+#
+# [[libraries]]
+# slug = "light_novels"
+# name = "Light Novels"
+# path = "/path/to/Light Novels"
+# type = "book"
+# series_mode = "auto"
+# external_providers = ["anilist", "openlibrary", "google_books"]
+# enabled = true
+#
+# [[libraries]]
+# slug = "manga"
+# name = "Manga"
+# path = "/path/to/Manga"
+# type = "mixed"
+# series_mode = "folder"
+# # providers = ["comicinfo", "sidecar", "epub", "pdf"]
+# external_providers = ["anilist", "mangadex"]
+# enabled = true

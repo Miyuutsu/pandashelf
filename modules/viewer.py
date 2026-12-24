@@ -618,6 +618,7 @@ class ViewerWidget(QtWidgets.QWidget):
     """Self-contained gallery reader widget usable inside a Tab or a Separate Window."""
 
     flags_changed = Signal(str, int, int)
+    fav_folder_menu_requested = Signal(str, object)
     last_page_changed = Signal(str, int)
     pop_out_requested = Signal(object)
     fullscreen_requested = Signal()
@@ -764,12 +765,13 @@ class ViewerWidget(QtWidgets.QWidget):
         bl.addStretch(1)
 
         self.btn_fav = QtWidgets.QPushButton("★")
-        self.btn_fav.setToolTip("Toggle Favorite (F)")
         self.btn_fav.setCheckable(True)
         self.btn_fav.setFixedWidth(32)
         self.btn_fav.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.btn_fav.setChecked(bool(self.item.get("favorite")))
+        self.btn_fav.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_fav.customContextMenuRequested.connect(self._on_fav_btn_context_menu)
         self.btn_fav.clicked.connect(self.toggle_favorite)
+        self._refresh_fav_btn_ui()
         bl.addWidget(self.btn_fav)
 
         self.btn_hide = QtWidgets.QPushButton("⊘")
@@ -1235,10 +1237,36 @@ class ViewerWidget(QtWidgets.QWidget):
             self.zoom_factor = self.effective_scale
         self.render_current()
 
-    def sync_flags_ui(self, fav: int, hid: int) -> None:
+    def _refresh_fav_btn_ui(self) -> None:
+        fav = bool(self.item.get("favorite"))
+        self.btn_fav.setChecked(fav)
+        if fav:
+            fname = str(self.item.get("favorite_folder_name") or "Unsorted")
+            self.btn_fav.setToolTip(
+                f"Favorited ({fname})\nLeft-click / F: unfavorite | Right-click: choose folder"
+            )
+        else:
+            self.btn_fav.setToolTip("Left-click / F: favorite | Right-click: favorite to folder")
+
+    def _on_fav_btn_context_menu(self, _pos) -> None:
+        anchor = self.btn_fav.mapToGlobal(QtCore.QPoint(self.btn_fav.width(), 0))
+        self.fav_folder_menu_requested.emit(self.item["rel_path"], anchor)
+
+    def sync_flags_ui(
+        self,
+        fav: int,
+        hid: int,
+        folder_id: int | None = None,
+        folder_name: str = "",
+        *,
+        update_folder: bool = False,
+    ) -> None:
         self.item["favorite"] = fav
         self.item["hidden"] = hid
-        self.btn_fav.setChecked(bool(fav))
+        if update_folder or not fav:
+            self.item["favorite_folder_id"] = folder_id if fav else None
+            self.item["favorite_folder_name"] = folder_name if fav else ""
+        self._refresh_fav_btn_ui()
         self.btn_hide.setChecked(bool(hid))
 
     def toggle_favorite(self) -> None:
@@ -1300,6 +1328,7 @@ class ViewerWidget(QtWidgets.QWidget):
         act_fav = menu.addAction(
             "Unmark Favorite" if self.item.get("favorite") else "Mark Favorite"
         )
+        act_fav_folder = menu.addAction("Favorite Folder...")
         act_hide = menu.addAction("Unhide" if self.item.get("hidden") else "Hide")
         menu.addSeparator()
         act_fs = menu.addAction("Toggle Fullscreen")
@@ -1315,6 +1344,8 @@ class ViewerWidget(QtWidgets.QWidget):
             QtWidgets.QApplication.clipboard().setText(self.abs_path)
         elif chosen == act_fav:
             self.toggle_favorite()
+        elif chosen == act_fav_folder:
+            self.fav_folder_menu_requested.emit(self.item["rel_path"], sender.mapToGlobal(pos))
         elif chosen == act_hide:
             self.toggle_hidden()
         elif chosen == act_fs:

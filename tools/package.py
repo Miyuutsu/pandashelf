@@ -95,6 +95,10 @@ def _sync_local_db_packaged_file(
                     "UPDATE reading_progress SET rel_path = ? WHERE item_id = ?;",
                     (new_rel, item_id),
                 )
+                local_conn.execute(
+                    "UPDATE user_favorites SET rel_path = ?, fingerprint = ? WHERE item_id = ?;",
+                    (new_rel, new_fp, item_id),
+                )
 
         frow = local_conn.execute(
             "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;",
@@ -128,6 +132,10 @@ def _sync_local_db_packaged_dir(
         )
         local_conn.execute(
             "UPDATE user_flags SET fingerprint = ? WHERE rel_path = ?;",
+            (new_fp, rel),
+        )
+        local_conn.execute(
+            "UPDATE user_favorites SET fingerprint = ? WHERE rel_path = ?;",
             (new_fp, rel),
         )
         local_conn.commit()

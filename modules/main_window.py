@@ -31,6 +31,13 @@ from modules.metadata_dialogs import (
 from modules.qt_compat import QtCore, QtGui, QtWidgets
 from modules.remote_client import RemoteClient, RemoteClientError
 from modules.remote_source import RemoteGallerySource
+from modules.server_store import (
+    create_favorite_folder,
+    delete_favorite_folder,
+    list_favorite_folders,
+    rename_favorite_folder,
+    set_user_flag,
+)
 from modules.settings_dialog import SettingsDialog
 from modules.thumbnails import ThumbnailManager, ThumbPregenThread
 from modules.utils import fmt_bytes, fmt_ts, open_with_system, reveal_in_folder
@@ -108,6 +115,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.indexer: IndexerThread | None = None
         self.pregen_thread: ThumbPregenThread | None = None
         self._info_item: dict[str, Any] | None = None
+        self._fav_folders: list[dict[str, Any]] = []
+        self._fav_total: int = 0
+        self._fav_unsorted: int = 0
+        self._selected_fav_folder_id: int | None = None
         self._viewer_tabs: dict[str, ViewerWidget] = {}
         self._viewer_windows: dict[str, ViewerWindow] = {}
         self._tab_fullscreen_active = False
@@ -270,8 +281,14 @@ class MainWindow(QtWidgets.QMainWindow):
         top_bar.addWidget(self.sort_combo)
 
         self.chk_fav_only = QtWidgets.QCheckBox("★ Favs")
-        self.chk_fav_only.stateChanged.connect(self._on_filter_toggled)
+        self.chk_fav_only.stateChanged.connect(self._on_fav_only_toggled)
         top_bar.addWidget(self.chk_fav_only)
+
+        self.fav_folder_combo = QtWidgets.QComboBox()
+        self.fav_folder_combo.setToolTip("Filter favorites by folder (or manage folders)")
+        self.fav_folder_combo.currentIndexChanged.connect(self._on_fav_folder_changed)
+        self.fav_folder_combo.setVisible(False)
+        top_bar.addWidget(self.fav_folder_combo)
 
         self.chk_continue = QtWidgets.QCheckBox("Continue")
         self.chk_continue.setToolTip("Show items currently in progress (Continue Reading)")
@@ -530,9 +547,12 @@ class MainWindow(QtWidgets.QMainWindow):
         info_layout.addLayout(act_row1)
 
         act_row2 = QtWidgets.QHBoxLayout()
-        self.btn_info_fav = QtWidgets.QPushButton("★ Favorite")
+        self.btn_info_fav = QtWidgets.QPushButton("☆ Favorite")
         self.btn_info_fav.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.btn_info_fav.setCheckable(True)
+        self.btn_info_fav.setToolTip("Left-click: favorite | Right-click: choose folder")
+        self.btn_info_fav.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_info_fav.customContextMenuRequested.connect(self._on_info_fav_context_menu)
         self.btn_info_fav.clicked.connect(self._toggle_info_favorite)
         self.btn_info_hide = QtWidgets.QPushButton("⊘ Hide")
         self.btn_info_hide.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
@@ -841,6 +861,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_mode_ui()
             self._sync_library_dropdown()
             self._sync_category_dropdown()
+            self._load_favorite_folders()
             if initial:
                 self._restore_browse_state()
             self.refresh_results()
@@ -853,6 +874,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_mode_ui()
         self._sync_library_dropdown()
         self._sync_category_dropdown()
+        self._load_favorite_folders()
         if not initial:
             self.refresh_results()
 
@@ -885,6 +907,283 @@ class MainWindow(QtWidgets.QMainWindow):
         self._current_page = 1
         self._sync_category_dropdown()
         self.refresh_results()
+
+    def _local_user_id(self) -> int:
+        urow = self.conn.execute(
+            """
+            SELECT id FROM users
+            WHERE is_active = 1
+            ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1;
+            """
+        ).fetchone()
+        return int(urow[0]) if urow else 1
+
+    def _active_fav_folder_id(self) -> int | None:
+        if not self.chk_fav_only.isChecked():
+            return None
+        return self._selected_fav_folder_id
+
+    def _load_favorite_folders(self) -> None:
+        try:
+            if self._is_remote() and self.remote_client is not None:
+                data = self.remote_client.list_favorite_folders()
+            else:
+                data = list_favorite_folders(self.conn, user_id=self._local_user_id())
+        except (RemoteClientError, Exception):
+            return
+
+        self._fav_folders = list(data.get("folders") or [])
+        self._fav_total = int(data.get("total_favorites") or 0)
+        self._fav_unsorted = int(data.get("unsorted_count") or 0)
+        if (
+            self._selected_fav_folder_id is not None
+            and self._selected_fav_folder_id > 0
+            and not any(int(f["id"]) == self._selected_fav_folder_id for f in self._fav_folders)
+        ):
+            self._selected_fav_folder_id = None
+
+        self.fav_folder_combo.blockSignals(True)
+        self.fav_folder_combo.clear()
+        self.fav_folder_combo.addItem(f"All Favorites ({self._fav_total:,})", None)
+        self.fav_folder_combo.addItem(f"Unsorted ({self._fav_unsorted:,})", 0)
+        for f in self._fav_folders:
+            self.fav_folder_combo.addItem(
+                f"{f['name']} ({int(f.get('item_count') or 0):,})", int(f["id"])
+            )
+        self.fav_folder_combo.insertSeparator(self.fav_folder_combo.count())
+        self.fav_folder_combo.addItem("Manage Folders…", "__manage__")
+        idx = self.fav_folder_combo.findData(self._selected_fav_folder_id)
+        self.fav_folder_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.fav_folder_combo.blockSignals(False)
+
+    def _on_fav_only_toggled(self, _state: int) -> None:
+        checked = self.chk_fav_only.isChecked()
+        self.fav_folder_combo.setVisible(checked)
+        if checked:
+            self._load_favorite_folders()
+        self._current_page = 1
+        self.refresh_results()
+
+    def _on_fav_folder_changed(self, _idx: int) -> None:
+        val = self.fav_folder_combo.currentData()
+        if val == "__manage__":
+            self.fav_folder_combo.blockSignals(True)
+            prev_idx = self.fav_folder_combo.findData(self._selected_fav_folder_id)
+            self.fav_folder_combo.setCurrentIndex(prev_idx if prev_idx >= 0 else 0)
+            self.fav_folder_combo.blockSignals(False)
+            self._open_manage_fav_folders_dialog()
+            return
+        self._selected_fav_folder_id = int(val) if isinstance(val, int) else None
+        self._current_page = 1
+        self.refresh_results()
+
+    def _create_fav_folder_prompt(self) -> dict[str, Any] | None:
+        name, ok = QtWidgets.QInputDialog.getText(self, "New Favorite Folder", "Folder name:")
+        clean = name.strip() if ok else ""
+        if not clean:
+            return None
+        try:
+            if self._is_remote() and self.remote_client is not None:
+                created = self.remote_client.create_favorite_folder(clean)
+            else:
+                created = create_favorite_folder(
+                    self.conn, user_id=self._local_user_id(), name=clean
+                )
+        except (RemoteClientError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Favorite Folder Error", str(exc))
+            return None
+        self._load_favorite_folders()
+        return created
+
+    def _open_manage_fav_folders_dialog(self) -> None:
+        self._load_favorite_folders()
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Manage Favorite Folders")
+        dlg.resize(380, 340)
+        lay = QtWidgets.QVBoxLayout(dlg)
+
+        lst = QtWidgets.QListWidget()
+        lay.addWidget(lst, stretch=1)
+
+        def reload_list() -> None:
+            self._load_favorite_folders()
+            lst.clear()
+            for f in self._fav_folders:
+                it = QtWidgets.QListWidgetItem(f"{f['name']}  ({int(f.get('item_count') or 0):,})")
+                it.setData(QtCore.Qt.ItemDataRole.UserRole, (int(f["id"]), str(f["name"])))
+                lst.addItem(it)
+
+        reload_list()
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_new = QtWidgets.QPushButton("New…")
+        btn_ren = QtWidgets.QPushButton("Rename…")
+        btn_del = QtWidgets.QPushButton("Delete")
+        btn_close = QtWidgets.QPushButton("Close")
+        for b in (btn_new, btn_ren, btn_del):
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        def on_new() -> None:
+            if self._create_fav_folder_prompt() is not None:
+                reload_list()
+
+        def on_rename() -> None:
+            cur = lst.currentItem()
+            if not cur:
+                return
+            fid, cur_name = cur.data(QtCore.Qt.ItemDataRole.UserRole)
+            new_name, ok = QtWidgets.QInputDialog.getText(
+                dlg, "Rename Folder", "New name:", text=cur_name
+            )
+            clean = new_name.strip() if ok else ""
+            if not clean or clean == cur_name:
+                return
+            try:
+                if self._is_remote() and self.remote_client is not None:
+                    self.remote_client.rename_favorite_folder(fid, clean)
+                else:
+                    rename_favorite_folder(
+                        self.conn, user_id=self._local_user_id(), folder_id=fid, name=clean
+                    )
+            except (RemoteClientError, ValueError) as exc:
+                QtWidgets.QMessageBox.warning(dlg, "Rename Error", str(exc))
+                return
+            reload_list()
+            self._remote_detail_cache.clear()
+            self.refresh_results()
+
+        def on_delete() -> None:
+            cur = lst.currentItem()
+            if not cur:
+                return
+            fid, cur_name = cur.data(QtCore.Qt.ItemDataRole.UserRole)
+            ans = QtWidgets.QMessageBox.question(
+                dlg,
+                "Delete Folder",
+                f"Delete folder '{cur_name}'?\nFavorited items inside it will move to Unsorted.",
+            )
+            if ans != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+            try:
+                if self._is_remote() and self.remote_client is not None:
+                    self.remote_client.delete_favorite_folder(fid)
+                else:
+                    delete_favorite_folder(self.conn, user_id=self._local_user_id(), folder_id=fid)
+            except RemoteClientError as exc:
+                QtWidgets.QMessageBox.warning(dlg, "Delete Error", str(exc))
+                return
+            reload_list()
+            self._remote_detail_cache.clear()
+            self.refresh_results()
+
+        btn_new.clicked.connect(on_new)
+        btn_ren.clicked.connect(on_rename)
+        btn_del.clicked.connect(on_delete)
+        btn_close.clicked.connect(dlg.accept)
+        dlg.exec()
+
+    def _populate_fav_folder_menu(self, menu: QtWidgets.QMenu, item: dict[str, Any]) -> None:
+        is_fav = bool(item.get("favorite"))
+        cur_fid = item.get("favorite_folder_id")
+        rel = item["rel_path"]
+        hid = int(item.get("hidden") or 0)
+
+        act_unsorted = menu.addAction(f"Unsorted ({self._fav_unsorted:,})")
+        act_unsorted.setCheckable(True)
+        act_unsorted.setChecked(is_fav and cur_fid is None)
+        act_unsorted.triggered.connect(
+            lambda _=False, r=rel, h=hid: self._persist_flags(
+                r, 1, h, folder_id=0, update_fav=True, update_hidden=False
+            )
+        )
+
+        for f in self._fav_folders:
+            fid = int(f["id"])
+            act = menu.addAction(f"{f['name']} ({int(f.get('item_count') or 0):,})")
+            act.setCheckable(True)
+            act.setChecked(is_fav and cur_fid == fid)
+            act.triggered.connect(
+                lambda _=False, r=rel, h=hid, target=fid: self._persist_flags(
+                    r, 1, h, folder_id=target, update_fav=True, update_hidden=False
+                )
+            )
+
+        menu.addSeparator()
+        act_new = menu.addAction("+ New Folder…")
+        act_new.triggered.connect(lambda _=False, r=rel, h=hid: self._new_folder_and_assign(r, h))
+
+        if is_fav:
+            act_unfav = menu.addAction("Remove Favorite")
+            act_unfav.triggered.connect(
+                lambda _=False, r=rel, h=hid: self._persist_flags(
+                    r, 0, h, folder_id=None, update_fav=True, update_hidden=False
+                )
+            )
+
+        menu.addSeparator()
+        act_mgr = menu.addAction("Manage Folders…")
+        act_mgr.triggered.connect(self._open_manage_fav_folders_dialog)
+
+    def _new_folder_and_assign(self, rel_path: str, cur_hid: int) -> None:
+        created = self._create_fav_folder_prompt()
+        if created is not None:
+            self._persist_flags(
+                rel_path,
+                1,
+                cur_hid,
+                folder_id=int(created["id"]),
+                update_fav=True,
+                update_hidden=False,
+            )
+
+    def _show_fav_folder_popup(self, item: dict[str, Any], global_pos: QtCore.QPoint) -> None:
+        self._load_favorite_folders()
+        menu = QtWidgets.QMenu(self)
+        self._populate_fav_folder_menu(menu, item)
+        menu.exec(global_pos)
+
+    def _on_info_fav_context_menu(self, _pos) -> None:
+        if not self._info_item:
+            return
+        anchor = self.btn_info_fav.mapToGlobal(QtCore.QPoint(self.btn_info_fav.width(), 0))
+        self._show_fav_folder_popup(self._info_item, anchor)
+
+    def _on_viewer_fav_folder_menu(self, rel_path: str, global_pos: QtCore.QPoint) -> None:
+        item: dict[str, Any] | None = None
+        if rel_path in self._viewer_tabs:
+            item = self._viewer_tabs[rel_path].item
+        elif rel_path in self._viewer_windows:
+            item = self._viewer_windows[rel_path].viewer.item
+        else:
+            row_idx = self.model.find_row_by_rel(rel_path)
+            if row_idx >= 0:
+                item = self.model.get_row(row_idx)
+        if item:
+            self._show_fav_folder_popup(item, global_pos)
+
+    def _sync_info_fav_btn(self, item: dict[str, Any] | None) -> None:
+        if not item:
+            self.btn_info_fav.setChecked(False)
+            self.btn_info_fav.setText("☆ Favorite")
+            self.btn_info_fav.setToolTip("Left-click: favorite | Right-click: choose folder")
+            return
+        fav = bool(item.get("favorite"))
+        self.btn_info_fav.setChecked(fav)
+        if fav:
+            fname = str(item.get("favorite_folder_name") or "")
+            short = (fname[:14] + "…") if len(fname) > 15 else fname
+            self.btn_info_fav.setText(f"★ {short}" if short else "★ Favorited")
+            self.btn_info_fav.setToolTip(
+                f"Favorited ({fname or 'Unsorted'})\n"
+                "Left-click: unfavorite | Right-click: change folder"
+            )
+        else:
+            self.btn_info_fav.setText("☆ Favorite")
+            self.btn_info_fav.setToolTip("Left-click: favorite | Right-click: favorite to folder")
 
     def _on_filter_toggled(self, _state: int) -> None:
         self._current_page = 1
@@ -1296,7 +1595,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.chk_show_hidden.isChecked():
             clauses.append("COALESCE(uf.hidden, 0) = 0")
         if self.chk_fav_only.isChecked():
-            clauses.append("COALESCE(uf.favorite, 0) = 1")
+            clauses.append("ufav.item_id IS NOT NULL")
+            fid = self._active_fav_folder_id()
+            if fid == 0:
+                clauses.append("ufav.folder_id IS NULL")
+            elif fid is not None and fid > 0:
+                clauses.append("ufav.folder_id = ?")
+                params.append(fid)
 
         lib_id = self._selected_library_id()
         if lib_id is not None:
@@ -1378,6 +1683,10 @@ class MainWindow(QtWidgets.QMainWindow):
             "artists_text": str(it.get("artists_text") or ""),
             "urls_json": json.dumps(it.get("urls") or [], ensure_ascii=False),
             "favorite": 1 if it.get("favorite") else 0,
+            "favorite_folder_id": (
+                int(it["favorite_folder_id"]) if it.get("favorite_folder_id") is not None else None
+            ),
+            "favorite_folder_name": str(it.get("favorite_folder_name") or ""),
             "hidden": 1 if it.get("hidden") else 0,
             "last_page": max(0, prog_page - 1) if prog_page > 0 else 0,
             "progress_pct": float(it.get("progress_pct") or 0.0),
@@ -1415,6 +1724,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 include_tags=sorted(self.include_tags),
                 exclude_tags=sorted(self.exclude_tags),
                 fav_only=self.chk_fav_only.isChecked(),
+                fav_folder_id=self._active_fav_folder_id(),
                 include_hidden=self.chk_show_hidden.isChecked(),
                 sort=sort_key,
                 limit=self._remote_infinite_batch,
@@ -1515,6 +1825,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 include_tags=sorted(self.include_tags),
                 exclude_tags=sorted(self.exclude_tags),
                 fav_only=self.chk_fav_only.isChecked(),
+                fav_folder_id=self._active_fav_folder_id(),
                 include_hidden=self.chk_show_hidden.isChecked(),
                 sort=sort_key,
                 limit=limit,
@@ -1650,29 +1961,28 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             order_sql = sort_map.get(self.sort_combo.currentText(), "i.posted DESC")
 
+        uid = self._local_user_id()
         sql = f"""
             SELECT i.id, i.library_id, i.rel_path, i.name, i.is_dir, i.size_bytes, i.fingerprint,
                    i.source, i.source_id, i.gid, i.token,
                    i.title, i.alt_title, i.series, i.volume, i.number,
                    i.category, i.summary, i.language_iso, i.rtl, i.age_rating,
                    i.posted, i.rating, i.filecount, i.artists_text, i.urls_json,
-                   COALESCE(uf.favorite, 0), COALESCE(uf.hidden, 0), COALESCE(uf.last_page, 0),
+                   CASE WHEN ufav.item_id IS NOT NULL THEN 1 ELSE 0 END,
+                   COALESCE(uf.hidden, 0), COALESCE(uf.last_page, 0),
                    COALESCE(i.media_type, 'comic'),
-                   COALESCE(rp.progress_pct, 0.0), COALESCE(rp.completed, 0)
+                   COALESCE(rp.progress_pct, 0.0), COALESCE(rp.completed, 0),
+                   ufav.folder_id, COALESCE(ff.name, '')
             FROM items i
             LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
-            LEFT JOIN reading_progress rp ON rp.item_id = i.id AND rp.user_id = (
-                SELECT COALESCE(
-                    (SELECT id FROM users WHERE is_active = 1
-                     ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC LIMIT 1),
-                    1
-                )
-            )
+            LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
+            LEFT JOIN favorite_folders ff ON ff.id = ufav.folder_id AND ff.user_id = ?
+            LEFT JOIN reading_progress rp ON rp.item_id = i.id AND rp.user_id = ?
             {where_sql}
             ORDER BY {order_sql}
         """
         cur = self.conn.cursor()
-        raw_rows = cur.execute(sql, params).fetchall()
+        raw_rows = cur.execute(sql, [uid, uid, uid, *params]).fetchall()
         cols = (
             "id",
             "library_id",
@@ -1706,6 +2016,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "media_type",
             "progress_pct",
             "completed",
+            "favorite_folder_id",
+            "favorite_folder_name",
         )
         rows = [dict(zip(cols, r, strict=True)) for r in raw_rows]
         self._local_all_rows = rows
@@ -1771,6 +2083,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     include_tags=sorted(self.include_tags),
                     exclude_tags=sorted(self.exclude_tags),
                     fav_only=self.chk_fav_only.isChecked(),
+                    fav_folder_id=self._active_fav_folder_id(),
                     include_hidden=self.chk_show_hidden.isChecked(),
                     ns="" if ns == "All Tags" else ns,
                     q=q,
@@ -1936,7 +2249,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for b in btns:
                 b.setEnabled(False)
             self.btn_info_match.setVisible(False)
-            self.btn_info_fav.setChecked(False)
+            self._sync_info_fav_btn(None)
             self.btn_info_hide.setChecked(False)
             return
 
@@ -1946,7 +2259,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_info_dir.setEnabled(False)
         ext_provs = self._get_library_external_providers(int(item.get("library_id") or 1))
         self.btn_info_match.setVisible(bool(ext_provs))
-        self.btn_info_fav.setChecked(bool(item["favorite"]))
+        self._sync_info_fav_btn(item)
         self.btn_info_hide.setChecked(bool(item["hidden"]))
 
         remote_tags: list[tuple[str, str, str]] | None = None
@@ -2103,10 +2416,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.warning(self, "Missing File", f"Path not found:\n{abs_p}")
                 return
             frow = self.conn.execute(
-                "SELECT favorite, hidden, last_page FROM user_flags WHERE rel_path = ?;", (rel,)
+                "SELECT hidden, last_page FROM user_flags WHERE rel_path = ?;", (rel,)
             ).fetchone()
             if frow:
-                item_copy["favorite"], item_copy["hidden"], item_copy["last_page"] = frow
+                item_copy["hidden"], item_copy["last_page"] = frow
+            uid = self._local_user_id()
+            fav_row = self.conn.execute(
+                """
+                SELECT ufav.folder_id, COALESCE(ff.name, '')
+                FROM user_favorites ufav
+                LEFT JOIN favorite_folders ff ON ff.id = ufav.folder_id AND ff.user_id = ?
+                WHERE ufav.user_id = ? AND ufav.item_id = ?;
+                """,
+                (uid, uid, int(item_copy["id"])),
+            ).fetchone()
+            item_copy["favorite"] = 1 if fav_row else 0
+            item_copy["favorite_folder_id"] = (
+                int(fav_row[0]) if (fav_row and fav_row[0] is not None) else None
+            )
+            item_copy["favorite_folder_name"] = str(fav_row[1] or "") if fav_row else ""
 
         if mode == "tab":
             if rel in self._viewer_tabs:
@@ -2117,6 +2445,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     return
             viewer = ViewerWidget(item_copy, abs_p, self.config, is_tab=True, source=source_obj)
             viewer.flags_changed.connect(self._on_viewer_flags_changed)
+            viewer.fav_folder_menu_requested.connect(self._on_viewer_fav_folder_menu)
             viewer.last_page_changed.connect(self._on_last_page_changed)
             viewer.pop_out_requested.connect(self._pop_out_viewer_tab)
             viewer.fullscreen_requested.connect(self._toggle_tab_fullscreen)
@@ -2139,6 +2468,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         viewer = ViewerWidget(item_copy, abs_p, self.config, is_tab=False, source=source_obj)
         viewer.flags_changed.connect(self._on_viewer_flags_changed)
+        viewer.fav_folder_menu_requested.connect(self._on_viewer_fav_folder_menu)
         viewer.last_page_changed.connect(self._on_last_page_changed)
         win = ViewerWindow(viewer)
         win.closed.connect(self._on_viewer_window_closed)
@@ -2250,63 +2580,136 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         return viewer_id, viewer_pages
 
-    def _persist_flags(self, rel_path: str, fav: int, hid: int) -> None:
+    def _persist_flags(
+        self,
+        rel_path: str,
+        fav: int,
+        hid: int,
+        *,
+        folder_id: int | None = None,
+        update_fav: bool = True,
+        update_hidden: bool = True,
+    ) -> None:
+        iid, _ = self._find_item_meta_by_rel(rel_path)
+        if iid is None and not self._is_remote():
+            irow = self.conn.execute(
+                "SELECT id FROM items WHERE rel_path = ?;", (rel_path,)
+            ).fetchone()
+            if irow:
+                iid = int(irow[0])
+        if iid is None:
+            return
+
+        res_fav = bool(fav)
+        res_hid = bool(hid)
+        res_fid: int | None = None
+        res_fname = ""
+
         if self._is_remote() and self.remote_client is not None:
-            iid, _ = self._find_item_meta_by_rel(rel_path)
-            if iid is None:
-                return
             try:
-                self.remote_client.set_flags(iid, favorite=bool(fav), hidden=bool(hid))
+                saved = self.remote_client.set_flags(
+                    iid,
+                    favorite=bool(fav) if update_fav else None,
+                    favorite_folder_id=folder_id if (update_fav and fav) else None,
+                    hidden=bool(hid) if update_hidden else None,
+                )
                 self._remote_detail_cache.pop(iid, None)
             except RemoteClientError as exc:
                 self.status_bar.showMessage(f"Failed to update remote flags: {exc}", 6000)
                 return
-        else:
-            fp_row = self.conn.execute(
-                "SELECT fingerprint FROM items WHERE rel_path = ?;", (rel_path,)
-            ).fetchone()
-            fp = fp_row[0] if fp_row and fp_row[0] else ""
-            self.conn.execute(
-                """
-                INSERT INTO user_flags (rel_path, favorite, hidden, fingerprint)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(rel_path) DO UPDATE SET
-                    favorite = excluded.favorite,
-                    hidden = excluded.hidden,
-                    fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint)
-                """,
-                (rel_path, int(fav), int(hid), fp),
+            res_fav = bool(saved.get("favorite"))
+            res_hid = bool(saved.get("hidden"))
+            res_fid = (
+                int(saved["favorite_folder_id"])
+                if saved.get("favorite_folder_id") is not None
+                else None
             )
-            self.conn.commit()
+            res_fname = str(saved.get("favorite_folder_name") or "")
+        else:
+            try:
+                saved = set_user_flag(
+                    self.conn,
+                    iid,
+                    user_id=self._local_user_id(),
+                    favorite=bool(fav) if update_fav else None,
+                    favorite_folder_id=folder_id if (update_fav and fav) else None,
+                    hidden=bool(hid) if update_hidden else None,
+                )
+            except ValueError as exc:
+                self.status_bar.showMessage(f"Favorite error: {exc}", 6000)
+                return
+            if saved is None:
+                return
+            res_fav = bool(saved["favorite"])
+            res_hid = bool(saved["hidden"])
+            res_fid = saved["favorite_folder_id"]
+            res_fname = str(saved.get("favorite_folder_name") or "")
+
+        fav_int = 1 if res_fav else 0
+        hid_int = 1 if res_hid else 0
 
         row_idx = self.model.find_row_by_rel(rel_path)
         if row_idx >= 0:
-            self.model.update_row_flags(row_idx, int(fav), int(hid))
+            row = self.model.get_row(row_idx)
+            if row is not None:
+                row["favorite_folder_id"] = res_fid
+                row["favorite_folder_name"] = res_fname
+            self.model.update_row_flags(row_idx, fav_int, hid_int)
         if not self._is_remote():
             for r in self._local_all_rows:
                 if r["rel_path"] == rel_path:
-                    r["favorite"] = int(fav)
-                    r["hidden"] = int(hid)
+                    r["favorite"] = fav_int
+                    r["hidden"] = hid_int
+                    r["favorite_folder_id"] = res_fid
+                    r["favorite_folder_name"] = res_fname
                     break
 
         if self._info_item and self._info_item["rel_path"] == rel_path:
-            self._info_item["favorite"] = int(fav)
-            self._info_item["hidden"] = int(hid)
-            self.btn_info_fav.setChecked(bool(fav))
-            self.btn_info_hide.setChecked(bool(hid))
+            self._info_item["favorite"] = fav_int
+            self._info_item["hidden"] = hid_int
+            self._info_item["favorite_folder_id"] = res_fid
+            self._info_item["favorite_folder_name"] = res_fname
+            self._sync_info_fav_btn(self._info_item)
+            self.btn_info_hide.setChecked(res_hid)
 
         if rel_path in self._viewer_tabs:
-            self._viewer_tabs[rel_path].sync_flags_ui(int(fav), int(hid))
+            self._viewer_tabs[rel_path].sync_flags_ui(
+                fav_int, hid_int, res_fid, res_fname, update_folder=True
+            )
         if rel_path in self._viewer_windows:
-            self._viewer_windows[rel_path].viewer.sync_flags_ui(int(fav), int(hid))
+            self._viewer_windows[rel_path].viewer.sync_flags_ui(
+                fav_int, hid_int, res_fid, res_fname, update_folder=True
+            )
 
-        if (hid == 1 and not self.chk_show_hidden.isChecked()) or (
-            fav == 0 and self.chk_fav_only.isChecked()
-        ):
+        if update_fav:
+            self._load_favorite_folders()
+
+        active_fid = self._active_fav_folder_id()
+        left_fav_filter = self.chk_fav_only.isChecked() and (
+            not res_fav
+            or (active_fid == 0 and res_fid is not None)
+            or (active_fid is not None and active_fid > 0 and res_fid != active_fid)
+        )
+        if (hid_int == 1 and not self.chk_show_hidden.isChecked()) or left_fav_filter:
             self.refresh_results()
 
     def _on_viewer_flags_changed(self, rel_path: str, fav: int, hid: int) -> None:
-        self._persist_flags(rel_path, fav, hid)
+        row_idx = self.model.find_row_by_rel(rel_path)
+        row = self.model.get_row(row_idx) if row_idx >= 0 else None
+        if row is not None:
+            upd_fav = int(fav) != int(row.get("favorite") or 0)
+            upd_hid = int(hid) != int(row.get("hidden") or 0)
+        else:
+            upd_fav = True
+            upd_hid = True
+        self._persist_flags(
+            rel_path,
+            fav,
+            hid,
+            folder_id=0 if (upd_fav and fav) else None,
+            update_fav=upd_fav,
+            update_hidden=upd_hid,
+        )
 
     def _on_last_page_changed(self, rel_path: str, page_idx: int) -> None:
         if self._is_remote():
@@ -2407,10 +2810,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _toggle_info_favorite(self) -> None:
         if self._info_item:
+            next_fav = 0 if self._info_item["favorite"] else 1
             self._persist_flags(
                 self._info_item["rel_path"],
-                0 if self._info_item["favorite"] else 1,
+                next_fav,
                 int(self._info_item["hidden"]),
+                folder_id=0 if next_fav else None,
+                update_fav=True,
+                update_hidden=False,
             )
 
     def _toggle_info_hidden(self) -> None:
@@ -2419,19 +2826,35 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._info_item["rel_path"],
                 int(self._info_item["favorite"]),
                 0 if self._info_item["hidden"] else 1,
+                update_fav=False,
+                update_hidden=True,
             )
 
     def toggle_active_favorite(self) -> None:
         idx = self._active_view().currentIndex()
         row = self.model.get_row(idx.row()) if idx.isValid() else self._info_item
         if row:
-            self._persist_flags(row["rel_path"], 0 if row["favorite"] else 1, int(row["hidden"]))
+            next_fav = 0 if row["favorite"] else 1
+            self._persist_flags(
+                row["rel_path"],
+                next_fav,
+                int(row["hidden"]),
+                folder_id=0 if next_fav else None,
+                update_fav=True,
+                update_hidden=False,
+            )
 
     def toggle_active_hidden(self) -> None:
         idx = self._active_view().currentIndex()
         row = self.model.get_row(idx.row()) if idx.isValid() else self._info_item
         if row:
-            self._persist_flags(row["rel_path"], int(row["favorite"]), 0 if row["hidden"] else 1)
+            self._persist_flags(
+                row["rel_path"],
+                int(row["favorite"]),
+                0 if row["hidden"] else 1,
+                update_fav=False,
+                update_hidden=True,
+            )
 
     # ---- Metadata Editing & Opt-In External Matching ----
     def _get_library_external_providers(self, library_id: int) -> list[str]:
@@ -2554,6 +2977,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act_fav = menu.addAction(
             f"Unmark Favorite{fav_hint}" if row["favorite"] else f"Mark Favorite{fav_hint}"
         )
+        fav_sub = menu.addMenu("Favorite Folder")
+        self._populate_fav_folder_menu(fav_sub, row)
         act_hide = menu.addAction(f"Unhide{hide_hint}" if row["hidden"] else f"Hide{hide_hint}")
         menu.addSeparator()
         act_edit_meta = menu.addAction("Edit Metadata...")
@@ -2598,9 +3023,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 copy_txt = self._abs_item_path(row["rel_path"])
             QtWidgets.QApplication.clipboard().setText(copy_txt)
         elif chosen == act_fav:
-            self._persist_flags(row["rel_path"], 0 if row["favorite"] else 1, int(row["hidden"]))
+            next_fav = 0 if row["favorite"] else 1
+            self._persist_flags(
+                row["rel_path"],
+                next_fav,
+                int(row["hidden"]),
+                folder_id=0 if next_fav else None,
+                update_fav=True,
+                update_hidden=False,
+            )
         elif chosen == act_hide:
-            self._persist_flags(row["rel_path"], int(row["favorite"]), 0 if row["hidden"] else 1)
+            self._persist_flags(
+                row["rel_path"],
+                int(row["favorite"]),
+                0 if row["hidden"] else 1,
+                update_fav=False,
+                update_hidden=True,
+            )
         elif chosen == act_edit_meta:
             self._open_edit_metadata(row)
         elif act_match_meta is not None and chosen == act_match_meta:

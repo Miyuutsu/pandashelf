@@ -228,6 +228,7 @@ class RemoteClient:
         include_tags: list[str] | None = None,
         exclude_tags: list[str] | None = None,
         fav_only: bool = False,
+        fav_folder_id: int | None = None,
         include_hidden: bool = False,
         sort: str = "posted_desc",
         limit: int = 200,
@@ -250,6 +251,8 @@ class RemoteClient:
             pairs.append(("q", q.strip()))
         if fav_only:
             pairs.append(("fav_only", "true"))
+        if fav_folder_id is not None:
+            pairs.append(("fav_folder_id", str(int(fav_folder_id))))
         if include_hidden:
             pairs.append(("include_hidden", "true"))
         for t in include_tags or []:
@@ -283,6 +286,7 @@ class RemoteClient:
         include_tags: list[str] | None = None,
         exclude_tags: list[str] | None = None,
         fav_only: bool = False,
+        fav_folder_id: int | None = None,
         include_hidden: bool = False,
         ns: str = "",
         q: str = "",
@@ -301,6 +305,8 @@ class RemoteClient:
             pairs.append(("item_q", item_q.strip()))
         if fav_only:
             pairs.append(("fav_only", "true"))
+        if fav_folder_id is not None:
+            pairs.append(("fav_folder_id", str(int(fav_folder_id))))
         if include_hidden:
             pairs.append(("include_hidden", "true"))
         if ns.strip():
@@ -408,18 +414,42 @@ class RemoteClient:
         except urllib.error.URLError as exc:
             raise RemoteClientError(f"Download failed: {exc.reason}") from exc
 
+    def list_favorite_folders(self) -> dict[str, Any]:
+        return dict(self._request_json("GET", "/api/favorites/folders"))
+
+    def create_favorite_folder(self, name: str) -> dict[str, Any]:
+        return dict(self._request_json("POST", "/api/favorites/folders", json_body={"name": name}))
+
+    def rename_favorite_folder(self, folder_id: int, name: str) -> dict[str, Any]:
+        return dict(
+            self._request_json(
+                "PATCH", f"/api/favorites/folders/{int(folder_id)}", json_body={"name": name}
+            )
+        )
+
+    def delete_favorite_folder(self, folder_id: int) -> dict[str, Any]:
+        return dict(self._request_json("DELETE", f"/api/favorites/folders/{int(folder_id)}"))
+
     def set_flags(
         self,
         item_id: int,
         *,
         favorite: bool | None = None,
+        favorite_folder_id: int | None = None,
         hidden: bool | None = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if favorite is not None:
+            body["favorite"] = bool(favorite)
+        if favorite_folder_id is not None:
+            body["favorite_folder_id"] = int(favorite_folder_id)
+        if hidden is not None:
+            body["hidden"] = bool(hidden)
         return dict(
             self._request_json(
                 "POST",
                 f"/api/items/{item_id}/flags",
-                json_body={"favorite": favorite, "hidden": hidden},
+                json_body=body,
             )
         )
 
