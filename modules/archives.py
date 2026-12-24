@@ -16,7 +16,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
-from modules.config import ARCHIVE_EXTS, IMAGE_EXTS, PDF_EXTS, VIDEO_EXTS, ZIP_EXTS
+from modules.config import ARCHIVE_EXTS, EPUB_EXTS, IMAGE_EXTS, PDF_EXTS, VIDEO_EXTS, ZIP_EXTS
 from modules.ebooks import read_pdf_metadata, render_pdf_page_bytes
 from modules.utils import clean_archive_basename, natural_path_key
 
@@ -366,6 +366,66 @@ def _strip_invalid_png_chunks(data: bytes) -> bytes | None:
     return bytes(out) if out is not None else None
 
 
+def transcode_psd_to_jpeg_bytes(
+    data: bytes, max_size: tuple[int, int] | None = (3200, 3200)
+) -> bytes:
+    """Converts a PSD composite image to browser- and Qt-friendly JPEG bytes via Pillow/ffmpeg."""
+    if not data:
+        return b""
+    with contextlib.suppress(Exception):
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(data)) as im:
+            transposed = ImageOps.exif_transpose(im)
+            if transposed.mode in ("RGBA", "LA") or (
+                transposed.mode == "P" and "transparency" in transposed.info
+            ):
+                rgba = transposed.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                rgb = bg
+            elif transposed.mode != "RGB":
+                rgb = transposed.convert("RGB")
+            else:
+                rgb = transposed.copy()
+            if max_size is not None and (rgb.width > max_size[0] or rgb.height > max_size[1]):
+                rgb.thumbnail(max_size, Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=90)
+            return out.getvalue()
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        with contextlib.suppress(Exception):
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "3",
+                    "pipe:1",
+                ],
+                input=data,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout
+    return b""
+
+
 def _decode_image_bytes(
     data: bytes, ext: str, max_size: tuple[int, int] | None = None
 ) -> tuple[Any, bool]:
@@ -384,6 +444,13 @@ def _decode_image_bytes(
     img, is_anim = _read_qimage_buffer(src_data, ext=ext, max_size=max_size)
     if not img.isNull():
         return img, is_anim
+
+    if ext == ".psd" or data.startswith(b"8BPS"):
+        jpg = transcode_psd_to_jpeg_bytes(data, max_size=max_size)
+        if jpg:
+            img, _ = _read_qimage_buffer(jpg, ext=".jpg", max_size=max_size)
+            if not img.isNull():
+                return img, False
 
     if src_data.startswith(_PNG_SIG):
         cleaned = _sanitize_png_chunks(src_data)
@@ -869,3 +936,53 @@ class GallerySource:
                 with contextlib.suppress(Exception):
                     self._temp_dir.cleanup()
                 self._temp_dir = None
+
+
+def inspect_media_payload(abs_path: str) -> tuple[bool, str, int, bool]:
+    """
+    Lightweight payload validation and format inspection.
+    Returns (is_valid, reason, page_count, has_psd).
+    Never flags missing/unreadable mount paths as invalid.
+    """
+    if not os.path.exists(abs_path):
+        return True, "", 0, False
+
+    if not os.path.isdir(abs_path):
+        try:
+            if os.path.getsize(abs_path) == 0:
+                return False, "zero-byte file", 0, False
+        except OSError:
+            return True, "", 0, False
+
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext in EPUB_EXTS:
+            return (
+                (True, "", 0, False)
+                if zipfile.is_zipfile(abs_path)
+                else (False, "invalid epub archive", 0, False)
+            )
+        if ext in PDF_EXTS:
+            try:
+                with open(abs_path, "rb") as f:
+                    head = f.read(1024)
+            except OSError:
+                return True, "", 0, False
+            return (
+                (True, "", 0, False)
+                if b"%PDF-" in head
+                else (False, "invalid pdf header", 0, False)
+            )
+
+    src = GallerySource(abs_path)
+    try:
+        if src.error:
+            if src.error.startswith("Path does not exist:"):
+                return True, "", 0, False
+            return False, src.error.splitlines()[0], 0, False
+        pcount = src.page_count()
+        if pcount <= 0:
+            return False, "no viewable image or video entries", 0, False
+        has_psd = any(e.get("ext") == ".psd" for e in src.entries)
+        return True, "", pcount, has_psd
+    finally:
+        src.close()

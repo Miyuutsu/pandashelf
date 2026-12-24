@@ -48,9 +48,11 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
 
     # 1. Disk overview
     comp_n, _ = _count_dir_entries(paths.completed_dir)
+    inv_n, _ = _count_dir_entries(paths.invalid_dir)
     dl_n, dl_aria = _count_dir_entries(paths.downloads_dir)
+    inv_str = f" | Completed_Invalid/: {inv_n:,} items" if inv_n else ""
     print(
-        f"[Disk] Completed/: {comp_n:,} top-level entries | Downloads/: {dl_n:,} items ({dl_aria:,} .aria2)"
+        f"[Disk] Completed/: {comp_n:,} top-level entries{inv_str} | Downloads/: {dl_n:,} items ({dl_aria:,} .aria2)"
     )
 
     # 2. Local GUI library DB

@@ -9,6 +9,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
+from modules.archives import inspect_media_payload
 from modules.config import AppPaths, LibraryConfig, make_library_rel_path, resolve_libraries
 from modules.database import open_master_ro
 from modules.providers import compute_fingerprint
@@ -120,16 +121,36 @@ def promote_single_item(
         expected_files <= 0 or disk_files == expected_files
     )
 
-    dest_root = paths.completed_dir if verified else paths.mismatch_dir
+    invalid_action = (
+        str((config or {}).get("validation", {}).get("invalid_action", "quarantine"))
+        .strip()
+        .lower()
+    )
+    invalid_reason = ""
+    if verified and invalid_action == "quarantine":
+        is_valid, inv_reason, _, _ = inspect_media_payload(src_path)
+        if not is_valid:
+            invalid_reason = inv_reason
+
+    if not verified:
+        dest_root = paths.mismatch_dir
+        outcome = "mismatch"
+    elif invalid_reason:
+        dest_root = paths.invalid_dir
+        outcome = "invalid"
+    else:
+        dest_root = paths.completed_dir
+        outcome = "completed"
+
     dst_dir = os.path.join(dest_root, target_subdir) if target_subdir else dest_root
     dst_path = os.path.join(dst_dir, target_name)
 
     if os.path.lexists(dst_path):
         return "dest_exists", f"destination already exists: {dst_path}"
 
-    outcome = "completed" if verified else "mismatch"
     if dry_run:
-        return outcome, f"{fmt_bytes(disk_bytes)} ({disk_files}f) -> {dst_path}"
+        extra = f" [{invalid_reason}]" if invalid_reason else ""
+        return outcome, f"{fmt_bytes(disk_bytes)} ({disk_files}f){extra} -> {dst_path}"
 
     try:
         safe_move_payload(src_path, dst_path)
@@ -146,8 +167,11 @@ def promote_single_item(
     if verified:
         is_dir = os.path.isdir(dst_path)
         fp = compute_fingerprint(dst_path, is_dir)[0] if compute_fp else ""
-        lib = comp_lib if comp_lib is not None else _find_completed_library(paths, config)
-        rel_final = make_library_rel_path(dst_path, paths, lib)
+        if outcome == "invalid":
+            rel_final = os.path.relpath(dst_path, paths.base_dir).replace("\\", "/")
+        else:
+            lib = comp_lib if comp_lib is not None else _find_completed_library(paths, config)
+            rel_final = make_library_rel_path(dst_path, paths, lib)
         upsert_ledger_record(
             lconn,
             {
@@ -168,11 +192,19 @@ def promote_single_item(
         )
         lconn.commit()
         if info_hash:
-            pconn.execute(
-                "UPDATE queue_items SET status = 'completed', last_error = '', updated_at = ? WHERE info_hash = ?;",
-                (now, info_hash),
-            )
+            if outcome == "invalid":
+                pconn.execute(
+                    "UPDATE queue_items SET status = 'invalid', last_error = ?, updated_at = ? WHERE info_hash = ?;",
+                    (invalid_reason, now, info_hash),
+                )
+            else:
+                pconn.execute(
+                    "UPDATE queue_items SET status = 'completed', last_error = '', updated_at = ? WHERE info_hash = ?;",
+                    (now, info_hash),
+                )
             pconn.commit()
+        if outcome == "invalid":
+            return "invalid", f"{invalid_reason} -> {rel_final}"
         return "completed", f"{fmt_bytes(disk_bytes)} -> {rel_final}"
 
     msg = f"size/file mismatch: disk={disk_bytes}B/{disk_files}f vs expected={expected_bytes}B/{expected_files}f"
@@ -327,6 +359,7 @@ def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             expected_files=int(exp_f or 0),
             compute_fp=compute_fp,
             dry_run=args.dry_run,
+            config=config,
             comp_lib=comp_lib,
         )
         counts[outcome] += 1

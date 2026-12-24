@@ -14,9 +14,10 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
-from modules.archives import _FastZipHandle
+from modules.archives import _FastZipHandle, inspect_media_payload
 from modules.config import (
     ARCHIVE_EXTS,
+    BOOK_EXTS,
     IMAGE_EXTS,
     VIDEO_EXTS,
     ZIP_EXTS,
@@ -25,6 +26,7 @@ from modules.config import (
     make_library_rel_path,
     resolve_libraries,
 )
+from modules.library_indexer import quarantine_invalid_payload
 from modules.providers import (
     DiskItem,
     MetadataRecord,
@@ -335,9 +337,15 @@ def _verify_cbz(cbz_path: str, *, check_crc: bool = True) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _is_rar_magic(path: str) -> bool:
+    with contextlib.suppress(OSError), open(path, "rb") as f:
+        return f.read(4) == b"Rar!"
+    return False
+
+
 def _extract_archive_to_dir(archive_path: str, dest_dir: str) -> tuple[bool, str]:
     ext = os.path.splitext(archive_path)[1].lower()
-    if ext in ZIP_EXTS or zipfile.is_zipfile(archive_path):
+    if zipfile.is_zipfile(archive_path):
         try:
             with zipfile.ZipFile(archive_path, "r") as zf:
                 zf.extractall(dest_dir)
@@ -347,7 +355,7 @@ def _extract_archive_to_dir(archive_path: str, dest_dir: str) -> tuple[bool, str
 
     order = (
         ("unrar", "7z", "7zz", "bsdtar")
-        if ext in (".rar", ".cbr")
+        if (ext in (".rar", ".cbr") or _is_rar_magic(archive_path))
         else ("7z", "7zz", "bsdtar", "unrar")
     )
     tools = [t for t in order if shutil.which(t)]
@@ -519,10 +527,8 @@ def _classify_item(abs_path: str, is_dir: bool) -> tuple[str, list[str]]:
     """
     if not is_dir:
         ext = os.path.splitext(abs_path)[1].lower()
-        if ext in ZIP_EXTS or (ext in ARCHIVE_EXTS and zipfile.is_zipfile(abs_path)):
-            return "zip", []
-        if ext in ARCHIVE_EXTS:
-            return "archive", []
+        if ext in ZIP_EXTS or ext in ARCHIVE_EXTS:
+            return ("zip", []) if zipfile.is_zipfile(abs_path) else ("archive", [])
         return "unsupported", []
 
     sub_archives: list[str] = []
@@ -688,6 +694,9 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
 
     comp_lib = _find_completed_library(paths, config)
     pkg_cfg = config.get("package", {})
+    invalid_action = (
+        str(config.get("validation", {}).get("invalid_action", "quarantine")).strip().lower()
+    )
     verify_crc = False if args.no_verify_crc else bool(pkg_cfg.get("verify_crc", True))
     zip_mode = str(pkg_cfg.get("zip_mode", "append")).lower()
     comp_mode = str(pkg_cfg.get("repack_compression", "store")).lower()
@@ -710,13 +719,19 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     raw_items = _discover_completed(paths, comp_lib)
 
     worklist: list[tuple[dict[str, Any], str, list[str]]] = []
+    unsupported_invalid: list[tuple[dict[str, Any], str]] = []
     skipped_pkg = 0
     for it in raw_items:
         if not args.force and it["rel_path"] in already_packaged:
             skipped_pkg += 1
             continue
         kind, sub_arcs = _classify_item(it["abs_path"], it["is_dir"])
-        if kind == "unsupported" or kind not in allowed_types:
+        if kind == "unsupported":
+            ext = os.path.splitext(it["abs_path"])[1].lower()
+            if ext not in BOOK_EXTS and invalid_action == "quarantine":
+                unsupported_invalid.append((it, f"Unsupported file type: {ext or '(none)'}"))
+            continue
+        if kind not in allowed_types:
             continue
         if (
             not args.force
@@ -732,11 +747,16 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         worklist = worklist[: args.limit]
 
     kind_counts = Counter(k for _, k, _ in worklist)
+    inv_note = (
+        f" | Invalid/unsupported to quarantine: {len(unsupported_invalid):,}"
+        if unsupported_invalid
+        else ""
+    )
     print(
         f"[*] Candidates to package: {len(worklist):,} "
-        f"(skipped {skipped_pkg:,} already packaged) | Breakdown: {dict(kind_counts)}"
+        f"(skipped {skipped_pkg:,} already packaged) | Breakdown: {dict(kind_counts)}{inv_note}"
     )
-    if not worklist:
+    if not worklist and not unsupported_invalid:
         lconn.close()
         pconn.close()
         return
@@ -792,6 +812,8 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             print(f"  [{kind:<9} | {has_m}] {it['rel_path']}{extra}")
         if len(worklist) > 25:
             print(f"  ... and {len(worklist) - 25:,} more")
+        for it, reason in unsupported_invalid[:25]:
+            print(f"  [quarantine] {it['rel_path']} ({reason})")
         lconn.close()
         pconn.close()
         return
@@ -814,6 +836,26 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     stats: Counter[str] = Counter()
 
     try:
+        for it, reason in unsupported_invalid:
+            if stop_requested:
+                break
+            try:
+                dst = quarantine_invalid_payload(
+                    paths,
+                    it["abs_path"],
+                    it["rel_path"],
+                    reason,
+                    ledger_conn=lconn,
+                    local_conn=local_conn,
+                )
+                pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (it["rel_path"],))
+                pconn.commit()
+                stats["quarantined"] += 1
+                print(f"  [QUARANTINED] {it['rel_path']} -> {dst} ({reason})")
+            except OSError as exc:
+                stats["failed"] += 1
+                print(f"  [ERROR] Could not quarantine {it['rel_path']}: {exc}")
+
         for idx, (it, kind, sub_arcs) in enumerate(worklist, 1):
             if stop_requested:
                 break
@@ -828,6 +870,27 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 else os.path.basename(real_src)
             )
             print(f"[{idx:,}/{len(worklist):,}] ({kind}) {it['name'][:72]}")
+
+            if invalid_action != "keep":
+                is_valid, inv_reason, _, _ = inspect_media_payload(abs_p)
+                if not is_valid:
+                    if invalid_action == "quarantine":
+                        dst = quarantine_invalid_payload(
+                            paths,
+                            abs_p,
+                            rel,
+                            inv_reason,
+                            ledger_conn=lconn,
+                            local_conn=local_conn,
+                        )
+                        pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                        pconn.commit()
+                        stats["quarantined"] += 1
+                        print(f"  [QUARANTINED] {rel} -> {dst} ({inv_reason})")
+                    else:
+                        stats["ignored"] += 1
+                        print(f"  [IGNORED] {rel} ({inv_reason})")
+                    continue
 
             # Ensure original identity is in ledger before any mutation
             upsert_ledger_record(
@@ -860,9 +923,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                             continue
                         tmp_cbz = f"{sub_dst}.pandashelf.{os.getpid()}.tmp"
                         try:
-                            if os.path.splitext(sub_real)[
-                                1
-                            ].lower() in ZIP_EXTS or zipfile.is_zipfile(sub_real):
+                            if zipfile.is_zipfile(sub_real):
                                 vol_pages = _count_zip_media(sub_real)
                                 xml_b = build_comicinfo_xml(
                                     rec,

@@ -34,6 +34,7 @@ NS_ORDER = [
     "language",
     "genre",
     "series",
+    "format",
     "mixed",
     "translator",
     "other",
@@ -53,6 +54,7 @@ NS_COLORS = {
     "language": "rgba(90, 195, 200, 0.20)",
     "genre": "rgba(120, 175, 220, 0.20)",
     "series": "rgba(180, 130, 225, 0.20)",
+    "format": "rgba(220, 145, 70, 0.24)",
     "mixed": "rgba(195, 175, 80, 0.20)",
     "other": "rgba(140, 140, 150, 0.20)",
 }
@@ -68,6 +70,7 @@ IMAGE_EXTS = {
     ".tiff",
     ".jfif",
     ".gif",
+    ".psd",
 }
 VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".wmv", ".flv"}
 ZIP_EXTS = {".zip", ".cbz"}
@@ -80,6 +83,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "base_dir": "./data",
         "completed_dir": "Completed",
+        "invalid_dir": "Completed_Invalid",
         "downloads_dir": "Downloads",
         "mismatch_dir": "Downloads_Mismatch",
         "local_db": "local_library.sqlite",
@@ -167,6 +171,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "repack_compression": "store",
         "verify_crc": True,
     },
+    "validation": {
+        # "quarantine" (move to paths.invalid_dir), "ignore" (skip in DB), or "keep"
+        "invalid_action": "quarantine",
+    },
     "ui": {
         "open_mode": "tab",
         "single_click_open": True,
@@ -231,6 +239,7 @@ _KNOWN_SECTIONS = (
     "queue",
     "download",
     "package",
+    "validation",
     "server",
     "client",
     "ui",
@@ -259,6 +268,7 @@ class LibraryConfig:
 class AppPaths:
     base_dir: str
     completed_dir: str
+    invalid_dir: str
     downloads_dir: str
     mismatch_dir: str
     local_db: str
@@ -473,6 +483,7 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
     return AppPaths(
         base_dir=base_dir,
         completed_dir=res(p.get("completed_dir", "Completed")),
+        invalid_dir=res(p.get("invalid_dir", "Completed_Invalid")),
         downloads_dir=res(p.get("downloads_dir", "Downloads")),
         mismatch_dir=res(p.get("mismatch_dir", "Downloads_Mismatch")),
         local_db=res(p.get("local_db", "local_library.sqlite")),

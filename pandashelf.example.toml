@@ -4,6 +4,7 @@
 [paths]
 base_dir = "./data"
 completed_dir = "Completed"
+invalid_dir = "Completed_Invalid"
 downloads_dir = "Downloads"
 mismatch_dir = "Downloads_Mismatch"
 local_db = "local_library.sqlite"

@@ -29,7 +29,12 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
-from modules.archives import _PNG_SIG, GallerySource, _strip_invalid_png_chunks
+from modules.archives import (
+    _PNG_SIG,
+    GallerySource,
+    _strip_invalid_png_chunks,
+    transcode_psd_to_jpeg_bytes,
+)
 from modules.auth import (
     AuthUser,
     authenticate_api_token,
@@ -1091,11 +1096,18 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
             raw = src.read_raw_bytes(page_index)
             if not raw:
                 raise HTTPException(status_code=404, detail="Unable to read page bytes")
-            if raw.startswith(_PNG_SIG):
-                cleaned = _strip_invalid_png_chunks(raw)
-                if cleaned is not None:
-                    raw = cleaned
-            mime = _sniff_image_mime(raw, fallback_name=fallback_name)
+            if raw.startswith(b"8BPS") or fallback_name.lower().endswith(".psd"):
+                converted = transcode_psd_to_jpeg_bytes(raw)
+                if not converted:
+                    raise HTTPException(status_code=415, detail="Unable to render PSD page")
+                raw = converted
+                mime = "image/jpeg"
+            else:
+                if raw.startswith(_PNG_SIG):
+                    cleaned = _strip_invalid_png_chunks(raw)
+                    if cleaned is not None:
+                        raw = cleaned
+                mime = _sniff_image_mime(raw, fallback_name=fallback_name)
             return Response(
                 content=raw,
                 media_type=mime,

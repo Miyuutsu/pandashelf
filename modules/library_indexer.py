@@ -1,10 +1,12 @@
 """Headless multi-library scanner, metadata resolver, and series grouper."""
 
 import contextlib
+import errno
 import json
 import os
 import posixpath
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -13,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from modules.archives import inspect_media_payload
 from modules.config import (
     ARCHIVE_EXTS,
     BOOK_EXTS,
@@ -59,6 +62,130 @@ _LOCKABLE_ITEM_FIELDS = (
 )
 
 
+def _move_payload_cross_fs(src: str, dst: str) -> None:
+    dst_parent = os.path.realpath(os.path.dirname(os.path.abspath(dst)))
+    os.makedirs(dst_parent, exist_ok=True)
+    real_dst = os.path.join(dst_parent, os.path.basename(dst))
+    real_src = os.path.realpath(src)
+
+    try:
+        os.rename(real_src, real_dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+
+    tmp_dst = f"{real_dst}.moving.{os.getpid()}"
+    try:
+        if os.path.isdir(real_src):
+            shutil.copytree(real_src, tmp_dst)
+            os.rename(tmp_dst, real_dst)
+            shutil.rmtree(real_src)
+        else:
+            shutil.copy2(real_src, tmp_dst)
+            os.replace(tmp_dst, real_dst)
+            os.remove(real_src)
+    except Exception:
+        if os.path.isdir(tmp_dst):
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+        elif os.path.exists(tmp_dst):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_dst)
+        raise
+
+
+def _unique_dest_path(dest_dir: str, name: str, is_dir: bool) -> str:
+    cand = os.path.join(dest_dir, name)
+    if not os.path.lexists(cand):
+        return cand
+    stem, ext = (name, "") if is_dir else os.path.splitext(name)
+    idx = 2
+    while True:
+        cand = os.path.join(dest_dir, f"{stem} ({idx}){ext}")
+        if not os.path.lexists(cand):
+            return cand
+        idx += 1
+
+
+def quarantine_invalid_payload(
+    paths: AppPaths,
+    abs_path: str,
+    rel_path: str,
+    reason: str,
+    *,
+    target_subdir: str = "",
+    ledger_conn: sqlite3.Connection | None = None,
+    local_conn: sqlite3.Connection | None = None,
+) -> str:
+    """
+    Moves an invalid/unviewable file or folder into paths.invalid_dir,
+    updates ledger.sqlite final_path so queue will not re-download it,
+    and prunes any existing row from local_library.sqlite.
+    """
+    norm_rel = rel_path.replace("\\", "/")
+    subdir = target_subdir.strip("/")
+    if not subdir and "/_collisions/" in f"/{norm_rel}":
+        parts = norm_rel.split("/")
+        with contextlib.suppress(ValueError):
+            c_idx = parts.index("_collisions")
+            if c_idx + 1 < len(parts) - 1:
+                subdir = f"_collisions/{parts[c_idx + 1]}"
+
+    dest_dir = os.path.join(paths.invalid_dir, subdir) if subdir else paths.invalid_dir
+    os.makedirs(dest_dir, exist_ok=True)
+    is_dir = os.path.isdir(abs_path)
+    dst_path = _unique_dest_path(dest_dir, os.path.basename(abs_path), is_dir)
+
+    was_symlink = os.path.islink(abs_path)
+    src_parent = os.path.dirname(abs_path)
+    _move_payload_cross_fs(abs_path, dst_path)
+    if was_symlink and os.path.lexists(abs_path):
+        with contextlib.suppress(OSError):
+            os.remove(abs_path)
+
+    if subdir and os.path.isdir(src_parent):
+        with contextlib.suppress(OSError):
+            if not os.listdir(src_parent):
+                os.rmdir(src_parent)
+
+    inv_rel = os.path.relpath(dst_path, paths.base_dir).replace("\\", "/")
+
+    # Keep ledger record intact (updating final_path) so broken torrents aren't re-queued
+    own_ledger = ledger_conn is None and os.path.isfile(paths.ledger_db)
+    lconn = ledger_conn
+    if own_ledger:
+        with contextlib.suppress(sqlite3.Error):
+            lconn = sqlite3.connect(paths.ledger_db, timeout=30.0)
+            lconn.execute("PRAGMA busy_timeout = 5000;")
+    if lconn is not None:
+        with contextlib.suppress(sqlite3.Error):
+            lconn.execute(
+                "UPDATE acquired SET final_path = ? WHERE final_path = ?;",
+                (inv_rel, norm_rel),
+            )
+            lconn.commit()
+        if own_ledger:
+            lconn.close()
+
+    if local_conn is not None:
+        with contextlib.suppress(sqlite3.Error):
+            row = local_conn.execute(
+                "SELECT id FROM items WHERE rel_path = ?;", (norm_rel,)
+            ).fetchone()
+            if row:
+                iid = int(row[0])
+                local_conn.execute("DELETE FROM item_tags WHERE item_id = ?;", (iid,))
+                local_conn.execute("DELETE FROM reading_progress WHERE item_id = ?;", (iid,))
+                local_conn.execute(
+                    "DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
+                    (iid,),
+                )
+                local_conn.execute("DELETE FROM items WHERE id = ?;", (iid,))
+                local_conn.commit()
+
+    return dst_path
+
+
 @dataclass(frozen=True)
 class IndexResult:
     scanned_libraries: int
@@ -69,19 +196,27 @@ class IndexResult:
     total_series: int
     providers_used: tuple[str, ...]
     cancelled: bool = False
+    quarantined_items: int = 0
+    ignored_items: int = 0
 
     def summary_line(self) -> str:
         if self.cancelled:
             return "Library scan cancelled."
+        inv_bits = []
+        if self.quarantined_items:
+            inv_bits.append(f"{self.quarantined_items:,} quarantined")
+        if self.ignored_items:
+            inv_bits.append(f"{self.ignored_items:,} invalid ignored")
+        inv_suffix = f", {', '.join(inv_bits)}" if inv_bits else ""
         if self.indexed_items == 0:
             return (
                 f"Up to date ({self.total_items:,} items, {self.total_series:,} series, "
-                f"{self.removed_items:,} removed)."
+                f"{self.removed_items:,} removed{inv_suffix})."
             )
         prov_names = ", ".join(self.providers_used) or "none"
         return (
             f"Indexed {self.indexed_items:,} items ({self.enriched_items:,} enriched via "
-            f"[{prov_names}], {self.removed_items:,} removed). "
+            f"[{prov_names}], {self.removed_items:,} removed{inv_suffix}). "
             f"Library total: {self.total_items:,} items, {self.total_series:,} series."
         )
 
@@ -581,10 +716,18 @@ def index_libraries(
         want_fp = bool(pcfg.get("compute_fingerprints", True))
         stop_on_first = bool(pcfg.get("stop_on_first_match", True))
 
+        vcfg = config.get("validation", {})
+        invalid_action = str(vcfg.get("invalid_action", "quarantine")).strip().lower()
+        if invalid_action not in ("quarantine", "ignore", "keep"):
+            invalid_action = "quarantine"
+        comp_real = os.path.realpath(paths.completed_dir)
+
         scanned_libs = 0
         total_indexed = 0
         total_enriched = 0
         total_removed = 0
+        total_quarantined = 0
+        total_ignored = 0
         used_providers: list[str] = []
 
         for lib in target_libs:
@@ -682,7 +825,11 @@ def index_libraries(
                 local_conn.commit()
                 continue
 
+            can_quarantine = (
+                invalid_action == "quarantine" and os.path.realpath(lib.root_dir) == comp_real
+            )
             disk_items: list[DiskItem] = []
+            payload_meta: dict[str, tuple[int, bool]] = {}
             for idx, (rel, abs_p, name, is_dir, mtime_ns, egid) in enumerate(to_process_raw, 1):
                 if cancelled():
                     return IndexResult(
@@ -694,9 +841,47 @@ def index_libraries(
                         total_series=0,
                         providers_used=tuple(used_providers),
                         cancelled=True,
+                        quarantined_items=total_quarantined,
+                        ignored_items=total_ignored,
                     )
                 if idx % 200 == 0 or idx == len(to_process_raw):
                     emit(f"[{lib.name}] Inspecting files {idx:,}/{len(to_process_raw):,}...")
+
+                is_valid, inv_reason, detected_pages, has_psd = inspect_media_payload(abs_p)
+                if not is_valid and invalid_action != "keep":
+                    if can_quarantine:
+                        try:
+                            quarantine_invalid_payload(
+                                paths,
+                                abs_p,
+                                rel,
+                                inv_reason,
+                                local_conn=local_conn,
+                            )
+                            total_quarantined += 1
+                            emit(f"[{lib.name}] Quarantined invalid item: {name} ({inv_reason})")
+                            continue
+                        except OSError as exc:
+                            emit(f"[{lib.name}] Failed to quarantine {name}: {exc}")
+                    else:
+                        row = lcur.execute(
+                            "SELECT id FROM items WHERE rel_path = ?;", (rel,)
+                        ).fetchone()
+                        if row:
+                            iid = int(row[0])
+                            lcur.execute("DELETE FROM item_tags WHERE item_id = ?;", (iid,))
+                            lcur.execute("DELETE FROM reading_progress WHERE item_id = ?;", (iid,))
+                            lcur.execute(
+                                "DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
+                                (iid,),
+                            )
+                            lcur.execute("DELETE FROM items WHERE id = ?;", (iid,))
+                            local_conn.commit()
+                        total_ignored += 1
+                        emit(f"[{lib.name}] Ignoring invalid item: {name} ({inv_reason})")
+                        continue
+
+                payload_meta[rel] = (detected_pages, has_psd)
                 if want_fp:
                     fp, size_bytes = compute_fingerprint(abs_p, is_dir)
                 else:
@@ -716,6 +901,15 @@ def index_libraries(
                         series_mode=lib.series_mode,
                     )
                 )
+
+            if not disk_items:
+                sync_library_series(local_conn, lib_id, lib.lib_type, lib.series_mode)
+                lcur.execute(
+                    "UPDATE libraries SET last_scanned = ? WHERE id = ?;",
+                    (int(time.time()), lib_id),
+                )
+                local_conn.commit()
+                continue
 
             # Match newly added items to removed items (same fingerprint or same-dir stem after repack)
             migrated_from: dict[str, dict[str, Any]] = {}
@@ -844,8 +1038,13 @@ def index_libraries(
                 else:
                     rec = MetadataRecord(source="local")
 
+                detected_pages, has_psd = payload_meta.get(it.rel_path, (0, False))
+                item_tags = list(rec.tags)
+                if has_psd and ("format", "psd") not in item_tags:
+                    item_tags.append(("format", "psd"))
+
                 media_type = _detect_media_type(it.abs_path, it.is_dir)
-                creators = sorted({val for ns, val in rec.tags if ns in ("artist", "author")})
+                creators = sorted({val for ns, val in item_tags if ns in ("artist", "author")})
                 artists_text = ", ".join(creators[:6]) + ("..." if len(creators) > 6 else "")
                 rtl_int = None if rec.rtl is None else (1 if rec.rtl else 0)
                 raw_extra_gid = rec.extra.get("gid")
@@ -1004,7 +1203,7 @@ def index_libraries(
                         values["age_rating"],
                         values["posted"],
                         values["rating"],
-                        int(rec.page_count or 0),
+                        int(rec.page_count or detected_pages or 0),
                         artists_text,
                         json.dumps(merged_urls, ensure_ascii=False),
                         json.dumps(merged_extra, ensure_ascii=False),
@@ -1068,11 +1267,11 @@ def index_libraries(
 
                 if "tags" not in locked:
                     lcur.execute("DELETE FROM item_tags WHERE item_id = ?;", (item_id,))
-                    if rec.tags:
+                    if item_tags:
                         lcur.executemany(
                             "INSERT OR IGNORE INTO item_tags (item_id, ns, tag, full_tag) "
                             "VALUES (?, ?, ?, ?);",
-                            [(item_id, ns, val, f"{ns}:{val}") for ns, val in rec.tags],
+                            [(item_id, ns, val, f"{ns}:{val}") for ns, val in item_tags],
                         )
 
                 if it.fingerprint:
@@ -1100,6 +1299,8 @@ def index_libraries(
             total_items=total_items,
             total_series=total_series,
             providers_used=tuple(used_providers),
+            quarantined_items=total_quarantined,
+            ignored_items=total_ignored,
         )
     finally:
         local_conn.close()
