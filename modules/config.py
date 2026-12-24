@@ -204,19 +204,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_solo_cover": True,
         "remember_last_page": True,
     },
-    "server": {
-        "host": "127.0.0.1",
-        "port": 8080,
-        "base_url": "",
-        "auth_enabled": True,
-        "session_ttl_days": 30,
-    },
-    "client": {
-        "mode": "local",
-        "server_url": "http://127.0.0.1:8080",
-        "api_key": "",
-        "verify_tls": True,
-    },
     "libraries": [],
     "keys": {
         "prev_page": "Left",
@@ -244,12 +231,11 @@ _KNOWN_SECTIONS = (
     "download",
     "package",
     "validation",
-    "server",
-    "client",
     "ui",
     "viewer",
     "keys",
 )
+_LEGACY_IGNORED_SECTIONS = frozenset({"server", "client"})
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -357,7 +343,7 @@ def _merge_config(raw: dict[str, Any]) -> dict[str, Any]:
 
     # Preserve extra custom CLI sections (e.g. [defaults], [ledger], [status])
     for k, v in raw.items():
-        if k not in cfg and isinstance(v, dict):
+        if k not in cfg and k not in _LEGACY_IGNORED_SECTIONS and isinstance(v, dict):
             cfg[k] = json.loads(json.dumps(v))
 
     # Tolerate flat top-level keys (e.g. hand-written flat JSON)

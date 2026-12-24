@@ -30,8 +30,6 @@ _CORE_CONFIG_SECTIONS = frozenset(
         "download",
         "package",
         "validation",
-        "server",
-        "client",
         "ui",
         "viewer",
         "keys",
@@ -151,38 +149,6 @@ def _add_scan_parser(subparsers) -> None:
         action="store_true",
         help="Re-inspect and re-enrich all items regardless of mtime",
     )
-
-
-def _add_user_parser(subparsers) -> None:
-    p = subparsers.add_parser(
-        "user",
-        help="Manage optional server user accounts and OPDS/API tokens",
-        formatter_class=ColorHelpFormatter,
-    )
-    usub = p.add_subparsers(dest="user_action", required=True)
-
-    p_list = usub.add_parser("list", help="List server users")
-    p_list.add_argument("--show-tokens", action="store_true", help="Print full OPDS/API tokens")
-
-    p_create = usub.add_parser("create", help="Create a new user account")
-    p_create.add_argument("username", help="Username to create")
-    p_create.add_argument(
-        "--role", choices=("admin", "user"), default="admin", help="Account role (Default: admin)"
-    )
-    p_create.add_argument("--password", default=None, help="Password (omit to prompt securely)")
-
-    p_pw = usub.add_parser("passwd", help="Reset a user's password and revoke sessions")
-    p_pw.add_argument("username", help="Username to update")
-    p_pw.add_argument("--password", default=None, help="New password (omit to prompt securely)")
-
-    p_rot = usub.add_parser("rotate-token", help="Generate a new OPDS/API token for a user")
-    p_rot.add_argument("username", help="Username to update")
-
-    p_en = usub.add_parser("enable", help="Enable a disabled user")
-    p_en.add_argument("username", help="Username to enable")
-
-    p_dis = usub.add_parser("disable", help="Disable a user and revoke active sessions")
-    p_dis.add_argument("username", help="Username to disable")
 
 
 def _add_enrich_parser(subparsers) -> None:
@@ -728,7 +694,6 @@ def setup_parser():
     _add_package_parser(subparsers)
     _add_export_manifest_parser(subparsers)
     _add_scan_parser(subparsers)
-    _add_user_parser(subparsers)
     _add_enrich_parser(subparsers)
     _add_pregen_thumbs_parser(subparsers)
 
@@ -816,10 +781,6 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
             progress_cb=lambda msg: print(f"[*] {msg}"),
         )
         print(f"[✓] {res.summary_line()} ({time.monotonic() - t0:.2f}s)")
-    elif args.command == "user":
-        from tools.user import run_user_cli
-
-        run_user_cli(paths, args)
     elif args.command == "enrich":
         from tools.enrich import run_enrich_cli
 

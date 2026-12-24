@@ -125,20 +125,6 @@ verify_crc = true
 # "keep"       = index anyway (legacy behavior)
 invalid_action = "quarantine"
 
-[server]
-host = "127.0.0.1"
-port = 8080
-base_url = ""
-auth_enabled = true
-session_ttl_days = 30
-
-[client]
-# "local" = direct disk/SQLite access; "remote" = thin client talking to pandashelf server
-mode = "local"
-server_url = "http://127.0.0.1:8080"
-api_key = ""
-verify_tls = true
-
 [ui]
 open_mode = "tab"
 single_click_open = true

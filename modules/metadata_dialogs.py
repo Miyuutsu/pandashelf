@@ -12,7 +12,6 @@ from modules.external_metadata import (
     update_item_metadata,
 )
 from modules.qt_compat import QtCore, QtWidgets, Signal
-from modules.remote_client import RemoteClient, RemoteClientError
 
 _ITEM_EDIT_SCHEMA: list[tuple[str, str, str]] = [
     ("title", "Title", "text"),
@@ -28,9 +27,7 @@ _ITEM_EDIT_SCHEMA: list[tuple[str, str, str]] = [
 ]
 
 
-def _get_sqlite_db_path(conn: sqlite3.Connection | None) -> str:
-    if conn is None:
-        return ""
+def _get_sqlite_db_path(conn: sqlite3.Connection) -> str:
     with contextlib.suppress(sqlite3.Error):
         for _seq, name, db_file in conn.execute("PRAGMA database_list;"):
             if name == "main" and db_file:
@@ -51,8 +48,7 @@ class _ExternalSearchThread(QtCore.QThread):
         isbn: str,
         providers: list[str],
         refresh: bool,
-        remote_client: RemoteClient | None = None,
-        db_path: str = "",
+        db_path: str,
         ranobedb_path: str = "",
         prefer_novel: bool = False,
         authors: list[str] | None = None,
@@ -65,67 +61,51 @@ class _ExternalSearchThread(QtCore.QThread):
         self.isbn = isbn
         self.providers = list(providers)
         self.refresh = refresh
-        self.remote_client = remote_client
         self.db_path = db_path
         self.ranobedb_path = ranobedb_path
         self.prefer_novel = prefer_novel
         self.authors = list(authors or [])
 
     def run(self) -> None:
+        if not self.db_path:
+            self.failed.emit(self.seq, "Local library database path unavailable.")
+            return
         try:
-            if self.remote_client is not None:
-                data = self.remote_client.external_search(
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            try:
+                data = search_external_for_library(
+                    conn,
                     self.library_id,
                     self.query,
                     isbn=self.isbn,
+                    authors=self.authors or None,
                     target="item",
+                    prefer_novel=self.prefer_novel,
+                    ranobedb_path=self.ranobedb_path,
                     providers=self.providers,
                     limit_per_provider=6,
                     refresh=self.refresh,
                 )
-            elif self.db_path:
-                conn = sqlite3.connect(self.db_path, timeout=30.0)
-                conn.execute("PRAGMA busy_timeout = 5000;")
-                try:
-                    data = search_external_for_library(
-                        conn,
-                        self.library_id,
-                        self.query,
-                        isbn=self.isbn,
-                        authors=self.authors or None,
-                        target="item",
-                        prefer_novel=self.prefer_novel,
-                        ranobedb_path=self.ranobedb_path,
-                        providers=self.providers,
-                        limit_per_provider=6,
-                        refresh=self.refresh,
-                    )
-                finally:
-                    conn.close()
-            else:
-                self.failed.emit(self.seq, "No metadata backend available.")
-                return
+            finally:
+                conn.close()
             self.finished_ok.emit(self.seq, data)
         except Exception as exc:
             self.failed.emit(self.seq, str(exc))
 
 
 class EditMetadataDialog(QtWidgets.QDialog):
-    """Manual metadata editor with per-field lock checkboxes (Local & Remote)."""
+    """Manual metadata editor with per-field lock checkboxes."""
 
     def __init__(
         self,
         item: dict[str, Any],
-        *,
-        conn: sqlite3.Connection | None = None,
-        remote_client: RemoteClient | None = None,
+        conn: sqlite3.Connection,
         parent=None,
     ):
         super().__init__(parent)
         self.item_id = int(item["id"])
         self.conn = conn
-        self.remote_client = remote_client
-        self._load_error = ""
         self.setWindowTitle(f"Edit Metadata — {item.get('title') or item.get('name')}")
         self.resize(620, 620)
 
@@ -133,14 +113,6 @@ class EditMetadataDialog(QtWidgets.QDialog):
         locked_set = set(detail.get("locked_fields") or [])
 
         root = QtWidgets.QVBoxLayout(self)
-        if self._load_error:
-            err_lbl = QtWidgets.QLabel(
-                f"{self._load_error}\nSaving is disabled to prevent overwriting tags or locked fields."
-            )
-            err_lbl.setWordWrap(True)
-            err_lbl.setStyleSheet("color: #e05d6f; font-weight: bold;")
-            root.addWidget(err_lbl)
-
         note = QtWidgets.QLabel(
             "Locked fields are preserved across future library rescans and external matches."
         )
@@ -204,60 +176,46 @@ class EditMetadataDialog(QtWidgets.QDialog):
             QtWidgets.QDialogButtonBox.StandardButton.Save
             | QtWidgets.QDialogButtonBox.StandardButton.Cancel
         )
-        if self._load_error:
-            save_btn = btns.button(QtWidgets.QDialogButtonBox.StandardButton.Save)
-            if save_btn is not None:
-                save_btn.setEnabled(False)
         btns.accepted.connect(self._on_save)
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
 
     def _load_detail(self, item: dict[str, Any]) -> dict[str, Any]:
-        if self.remote_client is not None:
-            try:
-                return self.remote_client.get_item_detail(self.item_id)
-            except RemoteClientError as exc:
-                self._load_error = f"Could not load full item details from server: {exc}"
-                return dict(item)
-
         out = dict(item)
-        if self.conn is not None:
-            row = self.conn.execute(
-                """
-                SELECT title, alt_title, series, volume, number, category, summary,
-                       publisher, isbn, language_iso
-                FROM items WHERE id = ?;
-                """,
+        row = self.conn.execute(
+            """
+            SELECT title, alt_title, series, volume, number, category, summary,
+                   publisher, isbn, language_iso
+            FROM items WHERE id = ?;
+            """,
+            (self.item_id,),
+        ).fetchone()
+        if row:
+            keys = (
+                "title",
+                "alt_title",
+                "series",
+                "volume",
+                "number",
+                "category",
+                "summary",
+                "publisher",
+                "isbn",
+                "language_iso",
+            )
+            for k, v in zip(keys, row, strict=True):
+                out[k] = str(v or "")
+        out["tags"] = [
+            str(r[0])
+            for r in self.conn.execute(
+                "SELECT full_tag FROM item_tags WHERE item_id = ? ORDER BY ns, tag;",
                 (self.item_id,),
-            ).fetchone()
-            if row:
-                keys = (
-                    "title",
-                    "alt_title",
-                    "series",
-                    "volume",
-                    "number",
-                    "category",
-                    "summary",
-                    "publisher",
-                    "isbn",
-                    "language_iso",
-                )
-                for k, v in zip(keys, row, strict=True):
-                    out[k] = str(v or "")
-            out["tags"] = [
-                str(r[0])
-                for r in self.conn.execute(
-                    "SELECT full_tag FROM item_tags WHERE item_id = ? ORDER BY ns, tag;",
-                    (self.item_id,),
-                )
-            ]
-            out["locked_fields"] = sorted(get_locked_fields(self.conn, "item", self.item_id))
+            )
+        ]
+        out["locked_fields"] = sorted(get_locked_fields(self.conn, "item", self.item_id))
         return out
 
     def _on_save(self) -> None:
-        if self._load_error:
-            return
         fields: dict[str, Any] = {}
         for key, ctrl in self._field_widgets.items():
             if isinstance(ctrl, QtWidgets.QPlainTextEdit):
@@ -269,23 +227,14 @@ class EditMetadataDialog(QtWidgets.QDialog):
         locked_fields = [k for k, chk in self._lock_checks.items() if chk.isChecked()]
 
         try:
-            if self.remote_client is not None:
-                self.remote_client.patch_item_metadata(
-                    self.item_id,
-                    fields,
-                    tags=tags,
-                    locked_fields=locked_fields,
-                    auto_lock_edited=False,
-                )
-            elif self.conn is not None:
-                update_item_metadata(
-                    self.conn,
-                    self.item_id,
-                    fields,
-                    tags=tags,
-                    locked_fields=locked_fields,
-                    auto_lock_edited=False,
-                )
+            update_item_metadata(
+                self.conn,
+                self.item_id,
+                fields,
+                tags=tags,
+                locked_fields=locked_fields,
+                auto_lock_edited=False,
+            )
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Save Failed", str(exc))
             return
@@ -293,15 +242,14 @@ class EditMetadataDialog(QtWidgets.QDialog):
 
 
 class MatchMetadataDialog(QtWidgets.QDialog):
-    """Opt-in external metadata Search & Match dialog (Local & Remote, non-blocking search)."""
+    """Opt-in external metadata Search & Match dialog (non-blocking search)."""
 
     def __init__(
         self,
         item: dict[str, Any],
         providers: list[str],
+        conn: sqlite3.Connection,
         *,
-        conn: sqlite3.Connection | None = None,
-        remote_client: RemoteClient | None = None,
         ranobedb_path: str = "",
         parent=None,
     ):
@@ -311,7 +259,6 @@ class MatchMetadataDialog(QtWidgets.QDialog):
         self.library_id = int(item.get("library_id") or 1)
         self.providers = list(providers)
         self.conn = conn
-        self.remote_client = remote_client
         self.ranobedb_path = ranobedb_path
         self._db_path = _get_sqlite_db_path(conn)
         self._prefer_novel = False
@@ -399,8 +346,6 @@ class MatchMetadataDialog(QtWidgets.QDialog):
             if clean and clean not in self._local_authors:
                 self._local_authors.append(clean)
 
-        if self.conn is None:
-            return
         with contextlib.suppress(sqlite3.Error):
             lib_row = self.conn.execute(
                 "SELECT lib_type FROM libraries WHERE id = ?;", (self.library_id,)
@@ -445,7 +390,6 @@ class MatchMetadataDialog(QtWidgets.QDialog):
             isbn=isbn,
             providers=chosen_provs,
             refresh=self.chk_refresh.isChecked(),
-            remote_client=self.remote_client,
             db_path=self._db_path,
             ranobedb_path=self.ranobedb_path,
             prefer_novel=self._prefer_novel,
@@ -513,21 +457,13 @@ class MatchMetadataDialog(QtWidgets.QDialog):
             return
         match = self._results[row]
         try:
-            if self.remote_client is not None:
-                self.remote_client.apply_external_to_item(
-                    self.item_id,
-                    match,
-                    lock_fields=self.chk_lock.isChecked(),
-                    force_locked=self.chk_force.isChecked(),
-                )
-            elif self.conn is not None:
-                apply_match_to_item(
-                    self.conn,
-                    self.item_id,
-                    match,
-                    lock_fields=self.chk_lock.isChecked(),
-                    force_locked=self.chk_force.isChecked(),
-                )
+            apply_match_to_item(
+                self.conn,
+                self.item_id,
+                match,
+                lock_fields=self.chk_lock.isChecked(),
+                force_locked=self.chk_force.isChecked(),
+            )
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Apply Failed", str(exc))
             return

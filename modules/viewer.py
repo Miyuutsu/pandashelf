@@ -653,7 +653,6 @@ class ViewerWidget(QtWidgets.QWidget):
         abs_path: str,
         settings: dict[str, Any],
         is_tab: bool = True,
-        source: Any | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -662,7 +661,7 @@ class ViewerWidget(QtWidgets.QWidget):
         self.settings = settings
         self.is_tab = is_tab
 
-        self.source = source if source is not None else GallerySource(abs_path)
+        self.source = GallerySource(abs_path)
         self._page_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
@@ -1319,20 +1318,10 @@ class ViewerWidget(QtWidgets.QWidget):
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
 
     def _open_gallery_externally(self) -> None:
-        if os.path.exists(self.abs_path):
-            if not open_with_system(self.abs_path):
-                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(self.abs_path))
+        if not os.path.exists(self.abs_path):
             return
-        if hasattr(self.source, "download_item"):
-            try:
-                dl_path = self.source.download_item()
-            except Exception as exc:
-                QtWidgets.QMessageBox.warning(
-                    self, "Download Failed", f"Could not download remote item:\n{exc}"
-                )
-                return
-            if dl_path and os.path.exists(dl_path) and not open_with_system(dl_path):
-                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(dl_path))
+        if not open_with_system(self.abs_path):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(self.abs_path))
 
     def _reveal_in_folder(self) -> None:
         if not os.path.exists(self.abs_path):
@@ -1344,15 +1333,11 @@ class ViewerWidget(QtWidgets.QWidget):
 
     def _show_context_menu(self, pos) -> None:
         sender = self.sender()
-        is_local = os.path.exists(self.abs_path)
         menu = QtWidgets.QMenu(self)
         act_ext_page = menu.addAction("Open Current Page Externally")
-        act_ext_gal = menu.addAction(
-            "Open Gallery Externally" if is_local else "Download & Open Externally"
-        )
+        act_ext_gal = menu.addAction("Open Gallery Externally")
         act_reveal = menu.addAction("Show Gallery in Folder")
-        act_reveal.setEnabled(is_local)
-        act_copy = menu.addAction("Copy Gallery Path" if is_local else "Copy Remote URL")
+        act_copy = menu.addAction("Copy Gallery Path")
         menu.addSeparator()
         act_fav = menu.addAction(
             "Unmark Favorite" if self.item.get("favorite") else "Mark Favorite"
