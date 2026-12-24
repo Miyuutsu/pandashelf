@@ -459,6 +459,8 @@ def _build_provider_config(
         enabled = [p for p in enabled if p != "epub"]
     if not has_pdf:
         enabled = [p for p in enabled if p != "pdf"]
+    if not has_epub and not has_pdf:
+        enabled = [p for p in enabled if p != "ranobedb_sqlite"]
 
     if lib.lib_type == "gallery":
         book_provs = [p for p in ("epub", "pdf") if p in enabled]
@@ -987,6 +989,7 @@ def index_libraries(
             )
             prov_cfg = _build_provider_config(config, lib, has_epub=has_epub, has_pdf=has_pdf)
             providers = load_providers(paths, prov_cfg)
+            providers.sort(key=lambda p: 1 if getattr(p, "is_enricher", False) else 0)
 
             records: dict[str, MetadataRecord] = {}
             unmatched = list(disk_items)
@@ -1003,7 +1006,8 @@ def index_libraries(
                         providers_used=tuple(used_providers),
                         cancelled=True,
                     )
-                targets = unmatched if stop_on_first else disk_items
+                is_enricher = bool(getattr(provider, "is_enricher", False))
+                targets = disk_items if (is_enricher or not stop_on_first) else unmatched
                 if not targets:
                     break
                 emit(
@@ -1025,16 +1029,19 @@ def index_libraries(
                                 providers_used=tuple(used_providers),
                                 cancelled=True,
                             )
-                        rec = provider.resolve(it)
+                        if is_enricher and hasattr(provider, "enrich"):
+                            rec = provider.enrich(it, records.get(it.rel_path))
+                        else:
+                            rec = provider.resolve(it)
                         if rec and rec.has_data():
                             matched_here += 1
                             if it.rel_path in records:
                                 merge_records(records[it.rel_path], rec)
                             else:
                                 records[it.rel_path] = rec
-                        elif stop_on_first:
+                        elif stop_on_first and not is_enricher:
                             still_unmatched.append(it)
-                    if stop_on_first:
+                    if stop_on_first and not is_enricher:
                         unmatched = still_unmatched
                 finally:
                     provider.close()

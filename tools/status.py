@@ -161,6 +161,16 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
             conn.close()
             disc_info = f"{disc_info} ({dg:,} galleries, {dt:,} torrents, {dp:,} pending gdata)"
         print(f"[Discover]   {disc_info}")
+    if paths.ranobedb_db and os.path.isfile(paths.ranobedb_db):
+        rdb_info = _safe_file_size(paths.ranobedb_db)
+        with contextlib.suppress(sqlite3.Error):
+            conn = open_master_ro(paths.ranobedb_db)
+            rs = conn.execute("SELECT COUNT(*) FROM series;").fetchone()[0]
+            rb = conn.execute("SELECT COUNT(*) FROM book;").fetchone()[0]
+            rr = conn.execute("SELECT COUNT(*) FROM release;").fetchone()[0]
+            conn.close()
+            rdb_info = f"{rdb_info} ({rs:,} series, {rb:,} books, {rr:,} releases)"
+        print(f"[RanobeDB]   {rdb_info}")
     print(f"[Files DB]   {files_info}")
     if paths.files_jsonl and os.path.isfile(paths.files_jsonl):
         print(f"[Files JSONL] {_safe_file_size(paths.files_jsonl)} ({paths.files_jsonl})")

@@ -21,7 +21,14 @@ class Provider(MetadataProvider):
         hint = infer_book_hierarchy(item.abs_path, item.rel_path, series_mode=item.series_mode)
 
         title = opf.get("title") or hint["title"]
-        series = opf.get("series") or hint["series"]
+        opf_series = str(opf.get("series") or "").strip()
+        hint_series = str(hint.get("series") or "").strip()
+        if item.series_mode in ("folder", "top_folder") and hint_series:
+            series = hint_series
+        elif opf_series and (not opf_series.isdigit() or not hint_series or hint_series.isdigit()):
+            series = opf_series
+        else:
+            series = hint_series or opf_series
         volume = opf.get("volume") or hint["volume"]
         number = opf.get("number") or hint["number"]
         sort_order = float(opf.get("sort_order") or hint["sort_order"] or 0.0)

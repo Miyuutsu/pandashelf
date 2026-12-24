@@ -6,9 +6,9 @@ Strictly opt-in per library: no outbound requests are issued for libraries whose
 """
 
 import contextlib
-import difflib
 import html
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -23,6 +23,7 @@ from typing import Any
 from modules.config import EXTERNAL_METADATA_PROVIDERS
 from modules.library_indexer import sync_library_series
 from modules.providers import normalize_tag_list
+from modules.ranobedb import score_title_and_authors, search_ranobedb_local
 
 _USER_AGENT = "PandaShelf/0.1 (self-hosted library manager)"
 _CACHE_TTL_SECONDS = 7 * 86400
@@ -35,10 +36,11 @@ _YEAR_RE = re.compile(r"\b(1[89]\d{2}|20\d{2})\b")
 _RATE_LOCK = threading.Lock()
 _LAST_REQ_AT: dict[str, float] = {}
 _MIN_INTERVALS: dict[str, float] = {
-    "anilist": 0.85,
+    "ranobedb": 1.05,
+    "anilist": 1.15,
     "mangadex": 0.75,
-    "openlibrary": 0.50,
-    "google_books": 0.50,
+    "openlibrary": 0.60,
+    "google_books": 1.50,
 }
 
 _ANILIST_QUERY = """
@@ -53,6 +55,7 @@ query ($search: String, $perPage: Int) {
         english
         native
       }
+      synonyms
       description(asHtml: false)
       startDate {
         year
@@ -121,27 +124,26 @@ def _clean_text(raw: str | None) -> str:
     return "\n".join(ln for ln in lines if ln).strip()
 
 
-def _norm_title(raw: str) -> str:
-    return _NORM_TITLE_RE.sub(" ", (raw or "").lower()).strip()
-
-
-def _title_similarity(query: str, title: str, alt_title: str = "") -> float:
-    nq = _norm_title(query)
-    if not nq:
-        return 0.0
-    candidates = [_norm_title(t) for t in (title, alt_title) if t]
-    best = 0.0
-    for cand in candidates:
-        if not cand:
-            continue
-        if cand == nq:
-            return 1.0
-        ratio = difflib.SequenceMatcher(None, nq, cand).ratio()
-        if nq in cand or cand in nq:
-            ratio = min(0.96, ratio + 0.12)
-        if ratio > best:
-            best = ratio
-    return round(best, 3)
+def _title_similarity(
+    query: str,
+    title: str,
+    alt_title: str = "",
+    *,
+    extra_titles: list[str] | None = None,
+    alt_queries: list[str] | None = None,
+    local_authors: list[str] | None = None,
+    cand_authors: list[str] | None = None,
+    target: str = "series",
+) -> float:
+    queries = [query, *(alt_queries or [])]
+    cands = [title, alt_title, *(extra_titles or [])]
+    return score_title_and_authors(
+        queries,
+        cands,
+        local_authors=local_authors,
+        cand_authors=cand_authors,
+        target=target,
+    )
 
 
 def _throttle(provider: str) -> None:
@@ -164,7 +166,6 @@ def _http_json(
 ) -> Any:
     if not url.startswith("https://"):
         raise ValueError("Refusing non-HTTPS external metadata request")
-    _throttle(provider)
     headers = {
         "User-Agent": _USER_AGENT,
         "Accept": "application/json",
@@ -173,10 +174,39 @@ def _http_json(
     if post_payload is not None:
         data = json.dumps(post_payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        raw = resp.read().decode("utf-8", errors="replace")
-    return json.loads(raw)
+
+    for attempt in range(3):
+        _throttle(provider)
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 2:
+                ra = exc.headers.get("Retry-After") if exc.headers else None
+                wait_s = 4.0 * (attempt + 1)
+                if ra and ra.strip().isdigit():
+                    wait_s = min(30.0, max(1.0, float(ra.strip())))
+                time.sleep(wait_s)
+                continue
+            raise
+    raise urllib.error.URLError("Request failed after retries")
+
+
+def _infer_ranobedb_path(conn: sqlite3.Connection | None, explicit_path: str = "") -> str:
+    if explicit_path and os.path.isfile(explicit_path):
+        return explicit_path
+    if conn is not None:
+        with contextlib.suppress(sqlite3.Error):
+            for _seq, name, db_file in conn.execute("PRAGMA database_list;"):
+                if name == "main" and db_file:
+                    cand = os.path.join(
+                        os.path.dirname(os.path.abspath(db_file)), "ranobedb.sqlite"
+                    )
+                    if os.path.isfile(cand):
+                        return cand
+    return ""
 
 
 def _cache_get(
@@ -268,24 +298,77 @@ def resolve_allowed_providers(
 # ------------------------------------------------------------------
 # Individual Free Providers
 # ------------------------------------------------------------------
-def _search_anilist(query: str, limit: int = 8) -> list[ExternalMatch]:
+def _search_ranobedb_api(
+    query: str,
+    *,
+    limit: int = 8,
+    alt_queries: list[str] | None = None,
+    local_authors: list[str] | None = None,
+    target: str = "series",
+) -> list[ExternalMatch]:
+    params = urllib.parse.urlencode({"q": query, "limit": str(min(24, limit)), "rl": "en"})
+    data = _http_json("ranobedb", f"https://ranobedb.org/api/v0/series?{params}")
+    rows = data.get("series") or []
+    out: list[ExternalMatch] = []
+    for s in rows:
+        sid = str(s.get("id") or "")
+        title = str(s.get("title") or "").strip()
+        romaji = str(s.get("romaji") or "").strip()
+        alt = romaji if romaji and romaji != title else ""
+        book = s.get("book") or {}
+        img = book.get("image") or {}
+        fname = str(img.get("filename") or "").strip()
+        out.append(
+            ExternalMatch(
+                provider="ranobedb",
+                external_id=sid,
+                title=title,
+                alt_title=alt,
+                media_format="Light Novel",
+                cover_url=f"https://images.ranobedb.org/{fname}" if fname else "",
+                url=f"https://ranobedb.org/series/{sid}" if sid else "",
+                score=_title_similarity(
+                    query,
+                    title,
+                    alt,
+                    alt_queries=alt_queries,
+                    local_authors=local_authors,
+                    target=target,
+                ),
+            )
+        )
+    return out
+
+
+def _search_anilist(
+    query: str,
+    limit: int = 8,
+    *,
+    alt_queries: list[str] | None = None,
+    local_authors: list[str] | None = None,
+    target: str = "series",
+    prefer_novel: bool = False,
+) -> list[ExternalMatch]:
     data = _http_json(
         "anilist",
         "https://graphql.anilist.co",
-        post_payload={"query": _ANILIST_QUERY, "variables": {"search": query, "perPage": limit}},
+        post_payload={
+            "query": _ANILIST_QUERY,
+            "variables": {"search": query, "perPage": max(8, limit)},
+        },
     )
     media_list = (data.get("data") or {}).get("Page", {}).get("media") or []
     out: list[ExternalMatch] = []
     for m in media_list:
         titles = m.get("title") or {}
-        title = str(
-            titles.get("english") or titles.get("romaji") or titles.get("native") or ""
-        ).strip()
-        alt = str(titles.get("native") or titles.get("romaji") or "").strip()
+        t_eng = str(titles.get("english") or "").strip()
+        t_rom = str(titles.get("romaji") or "").strip()
+        t_nat = str(titles.get("native") or "").strip()
+        synonyms = [str(s).strip() for s in (m.get("synonyms") or []) if str(s).strip()]
+        title = t_eng or t_rom or t_nat
+        alt = t_nat or t_rom
         if alt == title:
-            alt = str(titles.get("romaji") or "").strip()
-            if alt == title:
-                alt = ""
+            alt = t_rom if t_rom != title else ""
 
         authors: list[str] = []
         artists: list[str] = []
@@ -317,6 +400,22 @@ def _search_anilist(query: str, limit: int = 8) -> list[ExternalMatch]:
         raw_fmt = str(m.get("format") or "").upper()
         year = int(((m.get("startDate") or {}).get("year")) or 0)
 
+        sim = _title_similarity(
+            query,
+            title,
+            alt,
+            extra_titles=[t_rom, t_nat, *synonyms],
+            alt_queries=alt_queries,
+            local_authors=local_authors,
+            cand_authors=[*authors, *artists],
+            target=target,
+        )
+        if prefer_novel:
+            if raw_fmt == "NOVEL":
+                sim = min(1.0, round(sim + 0.03, 3))
+            elif raw_fmt == "MANGA":
+                sim = max(0.0, round(sim - 0.06, 3))
+
         out.append(
             ExternalMatch(
                 provider="anilist",
@@ -334,10 +433,13 @@ def _search_anilist(query: str, limit: int = 8) -> list[ExternalMatch]:
                 tags=tags[:12],
                 cover_url=str((m.get("coverImage") or {}).get("large") or ""),
                 url=str(m.get("siteUrl") or ""),
-                score=_title_similarity(query, title, alt),
+                score=sim,
             )
         )
-    return out
+    out.sort(
+        key=lambda x: (x.score, 1 if x.media_format == "Light Novel" else 0, x.rating), reverse=True
+    )
+    return out[:limit]
 
 
 def _pick_lang_text(mapping: dict[str, Any] | None) -> str:
@@ -558,24 +660,70 @@ def search_provider(
     query: str,
     *,
     isbn: str = "",
+    isbns: list[str] | None = None,
+    authors: list[str] | None = None,
+    alt_queries: list[str] | None = None,
+    target: str = "series",
+    prefer_novel: bool = False,
+    ranobedb_path: str = "",
+    ranobedb_series_id: int | None = None,
     limit: int = 8,
     cache_conn: sqlite3.Connection | None = None,
     refresh: bool = False,
 ) -> list[ExternalMatch]:
-    """Queries a single free external metadata provider with SQLite caching."""
+    """Queries a single free external (or local RanobeDB) metadata provider with SQLite caching."""
     clean_q = query.strip()
-    clean_isbn = _ISBN_CLEAN_RE.sub("", isbn)
-    if not clean_q and not clean_isbn:
+    all_isbns = list(
+        dict.fromkeys(
+            _ISBN_CLEAN_RE.sub("", x)
+            for x in [isbn, *(isbns or [])]
+            if x and _ISBN_CLEAN_RE.sub("", x)
+        )
+    )
+    clean_isbn = all_isbns[0] if all_isbns else ""
+    if not clean_q and not all_isbns:
         return []
 
-    cache_key = f"q={clean_q.lower()}|isbn={clean_isbn}|lim={limit}"
+    if provider == "ranobedb":
+        local_rdb = _infer_ranobedb_path(cache_conn, ranobedb_path)
+        if local_rdb:
+            rows = search_ranobedb_local(
+                local_rdb,
+                clean_q,
+                isbns=all_isbns,
+                authors=authors,
+                alt_queries=alt_queries,
+                target=target,
+                ranobedb_series_id=ranobedb_series_id,
+                limit=limit,
+            )
+            return [ExternalMatch(**row) for row in rows]
+
+    cache_key = (
+        f"q={clean_q.lower()}|isbn={clean_isbn}|lim={limit}|tgt={target}|nov={int(prefer_novel)}"
+    )
     if not refresh:
         cached = _cache_get(cache_conn, provider, cache_key)
         if cached is not None:
             return [ExternalMatch(**row) for row in cached]
 
-    if provider == "anilist":
-        matches = _search_anilist(clean_q, limit=limit)
+    if provider == "ranobedb":
+        matches = _search_ranobedb_api(
+            clean_q,
+            limit=limit,
+            alt_queries=alt_queries,
+            local_authors=authors,
+            target=target,
+        )
+    elif provider == "anilist":
+        matches = _search_anilist(
+            clean_q,
+            limit=limit,
+            alt_queries=alt_queries,
+            local_authors=authors,
+            target=target,
+            prefer_novel=prefer_novel,
+        )
     elif provider == "mangadex":
         matches = _search_mangadex(clean_q, limit=limit)
     elif provider == "openlibrary":
@@ -595,6 +743,13 @@ def search_external_for_library(
     query: str,
     *,
     isbn: str = "",
+    isbns: list[str] | None = None,
+    authors: list[str] | None = None,
+    alt_queries: list[str] | None = None,
+    target: str = "series",
+    prefer_novel: bool = False,
+    ranobedb_path: str = "",
+    ranobedb_series_id: int | None = None,
     providers: list[str] | None = None,
     limit_per_provider: int = 6,
     refresh: bool = False,
@@ -613,6 +768,13 @@ def search_external_for_library(
                 prov,
                 query,
                 isbn=isbn,
+                isbns=isbns,
+                authors=authors,
+                alt_queries=alt_queries,
+                target=target,
+                prefer_novel=prefer_novel,
+                ranobedb_path=ranobedb_path,
+                ranobedb_series_id=ranobedb_series_id,
                 limit=limit_per_provider,
                 cache_conn=conn,
                 refresh=refresh,
@@ -622,7 +784,12 @@ def search_external_for_library(
             errors[prov] = str(exc)
 
     results.sort(
-        key=lambda r: (float(r.get("score") or 0.0), float(r.get("rating") or 0.0)), reverse=True
+        key=lambda r: (
+            float(r.get("score") or 0.0),
+            1 if r.get("provider") == "ranobedb" else 0,
+            float(r.get("rating") or 0.0),
+        ),
+        reverse=True,
     )
     return {
         "providers": allowed,
@@ -653,6 +820,7 @@ def set_field_locks(
     fields: list[str],
     *,
     locked: bool = True,
+    commit: bool = True,
 ) -> list[str]:
     now = int(time.time())
     for fld in fields:
@@ -674,7 +842,8 @@ def set_field_locks(
                 "DELETE FROM metadata_locks WHERE entity_type = ? AND entity_id = ? AND field_name = ?;",
                 (entity_type, entity_id, clean),
             )
-    conn.commit()
+    if commit:
+        conn.commit()
     return sorted(get_locked_fields(conn, entity_type, entity_id))
 
 
@@ -705,6 +874,7 @@ def apply_match_to_series(
     lock_fields: bool = True,
     force_locked: bool = False,
     propagate_tags: bool = True,
+    commit: bool = True,
 ) -> dict[str, Any]:
     row = conn.execute(
         """
@@ -744,27 +914,49 @@ def apply_match_to_series(
         ext_ids[prov] = {"id": ext_id, "url": str(match.get("url") or "")}
 
     now = int(time.time())
-    conn.execute(
-        """
-        UPDATE series
-        SET title = ?, alt_title = ?, summary = ?, publisher = ?, status = ?,
-            external_ids_json = ?, updated_at = ?
-        WHERE id = ?;
-        """,
-        (
-            new_title,
-            new_alt,
-            new_sum,
-            new_pub,
-            new_status,
-            json.dumps(ext_ids, ensure_ascii=False),
-            now,
-            series_id,
-        ),
-    )
+    new_sort_title = _make_sort_title(new_title) if "title" in updated_fields else None
+    if new_sort_title is not None:
+        conn.execute(
+            """
+            UPDATE series
+            SET title = ?, sort_title = ?, alt_title = ?, summary = ?, publisher = ?, status = ?,
+                external_ids_json = ?, updated_at = ?
+            WHERE id = ?;
+            """,
+            (
+                new_title,
+                new_sort_title,
+                new_alt,
+                new_sum,
+                new_pub,
+                new_status,
+                json.dumps(ext_ids, ensure_ascii=False),
+                now,
+                series_id,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE series
+            SET title = ?, alt_title = ?, summary = ?, publisher = ?, status = ?,
+                external_ids_json = ?, updated_at = ?
+            WHERE id = ?;
+            """,
+            (
+                new_title,
+                new_alt,
+                new_sum,
+                new_pub,
+                new_status,
+                json.dumps(ext_ids, ensure_ascii=False),
+                now,
+                series_id,
+            ),
+        )
 
     if lock_fields and updated_fields:
-        set_field_locks(conn, "series", series_id, updated_fields, locked=True)
+        set_field_locks(conn, "series", series_id, updated_fields, locked=True, commit=False)
 
     # Optionally propagate authors/artists/genres/publisher tags to series items
     if propagate_tags:
@@ -788,7 +980,8 @@ def apply_match_to_series(
             if new_pub and not cur_pub and "publisher" not in ilocks:
                 conn.execute("UPDATE items SET publisher = ? WHERE id = ?;", (new_pub, iid))
 
-    conn.commit()
+    if commit:
+        conn.commit()
     return {
         "series_id": series_id,
         "updated_fields": updated_fields,
@@ -804,6 +997,7 @@ def apply_match_to_item(
     *,
     lock_fields: bool = True,
     force_locked: bool = False,
+    commit: bool = True,
 ) -> dict[str, Any]:
     row = conn.execute(
         """
@@ -918,8 +1112,8 @@ def apply_match_to_item(
     )
 
     if lock_fields and updated_fields:
-        set_field_locks(conn, "item", item_id, updated_fields, locked=True)
-    else:
+        set_field_locks(conn, "item", item_id, updated_fields, locked=True, commit=commit)
+    elif commit:
         conn.commit()
 
     return {

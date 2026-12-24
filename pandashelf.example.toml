@@ -201,7 +201,7 @@ quit_app = "Ctrl+Q"
 # path = "/path/to/Light Novels"
 # type = "book"
 # series_mode = "auto"
-# external_providers = ["anilist", "openlibrary", "google_books"]
+# external_providers = ["ranobedb", "anilist", "openlibrary", "google_books"]
 # enabled = true
 #
 # [[libraries]]

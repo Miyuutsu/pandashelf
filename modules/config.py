@@ -96,6 +96,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "files_jsonl": "files.jsonl",
         "eh_db": "eh_database.sqlite",
         "discover_db": "eh_discover.sqlite",
+        "ranobedb_db": "ranobedb.sqlite",
         "torrent_dirs": ["torrent_files_dl"],
         "torrent_cache": "",
         "downloads_audit_csv": "",
@@ -106,6 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "files_jsonl",
             "epub",
             "pdf",
+            "ranobedb_sqlite",
             "comicinfo",
             "sidecar",
             "eh_sqlite",
@@ -249,7 +251,7 @@ _KNOWN_SECTIONS = (
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-EXTERNAL_METADATA_PROVIDERS = ("anilist", "mangadex", "openlibrary", "google_books")
+EXTERNAL_METADATA_PROVIDERS = ("ranobedb", "anilist", "mangadex", "openlibrary", "google_books")
 
 
 @dataclass(frozen=True)
@@ -281,6 +283,7 @@ class AppPaths:
     files_jsonl: str
     eh_db: str
     discover_db: str
+    ranobedb_db: str
     torrent_dirs: tuple[str, ...]
     torrent_cache: str
     downloads_audit_csv: str
@@ -496,6 +499,7 @@ def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppP
         files_jsonl=res(p.get("files_jsonl", "files.jsonl"), optional=True),
         eh_db=res(eh_db_raw, optional=True),
         discover_db=res(p.get("discover_db", "eh_discover.sqlite"), optional=True),
+        ranobedb_db=res(p.get("ranobedb_db", "ranobedb.sqlite"), optional=True),
         torrent_dirs=tor_dirs,
         torrent_cache=res(p.get("torrent_cache", ""), optional=True),
         downloads_audit_csv=res(p.get("downloads_audit_csv", ""), optional=True),
