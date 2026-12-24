@@ -11,7 +11,7 @@ from modules.external_metadata import (
     search_external_for_library,
     update_item_metadata,
 )
-from modules.qt_compat import QtCore, QtWidgets
+from modules.qt_compat import QtCore, QtWidgets, Signal
 from modules.remote_client import RemoteClient, RemoteClientError
 
 _ITEM_EDIT_SCHEMA: list[tuple[str, str, str]] = [
@@ -26,6 +26,88 @@ _ITEM_EDIT_SCHEMA: list[tuple[str, str, str]] = [
     ("language_iso", "Language (ISO)", "text"),
     ("summary", "Summary", "textarea"),
 ]
+
+
+def _get_sqlite_db_path(conn: sqlite3.Connection | None) -> str:
+    if conn is None:
+        return ""
+    with contextlib.suppress(sqlite3.Error):
+        for _seq, name, db_file in conn.execute("PRAGMA database_list;"):
+            if name == "main" and db_file:
+                return str(db_file)
+    return ""
+
+
+class _ExternalSearchThread(QtCore.QThread):
+    finished_ok = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        seq: int,
+        *,
+        library_id: int,
+        query: str,
+        isbn: str,
+        providers: list[str],
+        refresh: bool,
+        remote_client: RemoteClient | None = None,
+        db_path: str = "",
+        ranobedb_path: str = "",
+        prefer_novel: bool = False,
+        authors: list[str] | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.seq = seq
+        self.library_id = library_id
+        self.query = query
+        self.isbn = isbn
+        self.providers = list(providers)
+        self.refresh = refresh
+        self.remote_client = remote_client
+        self.db_path = db_path
+        self.ranobedb_path = ranobedb_path
+        self.prefer_novel = prefer_novel
+        self.authors = list(authors or [])
+
+    def run(self) -> None:
+        try:
+            if self.remote_client is not None:
+                data = self.remote_client.external_search(
+                    self.library_id,
+                    self.query,
+                    isbn=self.isbn,
+                    target="item",
+                    providers=self.providers,
+                    limit_per_provider=6,
+                    refresh=self.refresh,
+                )
+            elif self.db_path:
+                conn = sqlite3.connect(self.db_path, timeout=30.0)
+                conn.execute("PRAGMA busy_timeout = 5000;")
+                try:
+                    data = search_external_for_library(
+                        conn,
+                        self.library_id,
+                        self.query,
+                        isbn=self.isbn,
+                        authors=self.authors or None,
+                        target="item",
+                        prefer_novel=self.prefer_novel,
+                        ranobedb_path=self.ranobedb_path,
+                        providers=self.providers,
+                        limit_per_provider=6,
+                        refresh=self.refresh,
+                    )
+                finally:
+                    conn.close()
+            else:
+                self.failed.emit(self.seq, "No metadata backend available.")
+                return
+            self.finished_ok.emit(self.seq, data)
+        except Exception as exc:
+            self.failed.emit(self.seq, str(exc))
 
 
 class EditMetadataDialog(QtWidgets.QDialog):
@@ -43,6 +125,7 @@ class EditMetadataDialog(QtWidgets.QDialog):
         self.item_id = int(item["id"])
         self.conn = conn
         self.remote_client = remote_client
+        self._load_error = ""
         self.setWindowTitle(f"Edit Metadata — {item.get('title') or item.get('name')}")
         self.resize(620, 620)
 
@@ -50,6 +133,14 @@ class EditMetadataDialog(QtWidgets.QDialog):
         locked_set = set(detail.get("locked_fields") or [])
 
         root = QtWidgets.QVBoxLayout(self)
+        if self._load_error:
+            err_lbl = QtWidgets.QLabel(
+                f"{self._load_error}\nSaving is disabled to prevent overwriting tags or locked fields."
+            )
+            err_lbl.setWordWrap(True)
+            err_lbl.setStyleSheet("color: #e05d6f; font-weight: bold;")
+            root.addWidget(err_lbl)
+
         note = QtWidgets.QLabel(
             "Locked fields are preserved across future library rescans and external matches."
         )
@@ -113,15 +204,21 @@ class EditMetadataDialog(QtWidgets.QDialog):
             QtWidgets.QDialogButtonBox.StandardButton.Save
             | QtWidgets.QDialogButtonBox.StandardButton.Cancel
         )
+        if self._load_error:
+            save_btn = btns.button(QtWidgets.QDialogButtonBox.StandardButton.Save)
+            if save_btn is not None:
+                save_btn.setEnabled(False)
         btns.accepted.connect(self._on_save)
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
 
     def _load_detail(self, item: dict[str, Any]) -> dict[str, Any]:
         if self.remote_client is not None:
-            with contextlib.suppress(RemoteClientError):
+            try:
                 return self.remote_client.get_item_detail(self.item_id)
-            return dict(item)
+            except RemoteClientError as exc:
+                self._load_error = f"Could not load full item details from server: {exc}"
+                return dict(item)
 
         out = dict(item)
         if self.conn is not None:
@@ -159,6 +256,8 @@ class EditMetadataDialog(QtWidgets.QDialog):
         return out
 
     def _on_save(self) -> None:
+        if self._load_error:
+            return
         fields: dict[str, Any] = {}
         for key, ctrl in self._field_widgets.items():
             if isinstance(ctrl, QtWidgets.QPlainTextEdit):
@@ -194,7 +293,7 @@ class EditMetadataDialog(QtWidgets.QDialog):
 
 
 class MatchMetadataDialog(QtWidgets.QDialog):
-    """Opt-in external metadata Search & Match dialog (Local & Remote)."""
+    """Opt-in external metadata Search & Match dialog (Local & Remote, non-blocking search)."""
 
     def __init__(
         self,
@@ -203,6 +302,7 @@ class MatchMetadataDialog(QtWidgets.QDialog):
         *,
         conn: sqlite3.Connection | None = None,
         remote_client: RemoteClient | None = None,
+        ranobedb_path: str = "",
         parent=None,
     ):
         super().__init__(parent)
@@ -212,7 +312,15 @@ class MatchMetadataDialog(QtWidgets.QDialog):
         self.providers = list(providers)
         self.conn = conn
         self.remote_client = remote_client
+        self.ranobedb_path = ranobedb_path
+        self._db_path = _get_sqlite_db_path(conn)
+        self._prefer_novel = False
+        self._local_authors: list[str] = []
         self._results: list[dict[str, Any]] = []
+        self._search_seq = 0
+        self._workers: list[_ExternalSearchThread] = []
+
+        self._load_local_hints()
 
         self.setWindowTitle(f"Match External Metadata — {item.get('title') or item.get('name')}")
         self.resize(740, 540)
@@ -226,7 +334,7 @@ class MatchMetadataDialog(QtWidgets.QDialog):
         self.ed_query.returnPressed.connect(self._run_search)
         search_row.addWidget(self.ed_query, stretch=3)
 
-        self.ed_isbn = QtWidgets.QLineEdit(str(item.get("isbn") or ""))
+        self.ed_isbn = QtWidgets.QLineEdit(str(self.item.get("isbn") or ""))
         self.ed_isbn.setPlaceholderText("Optional ISBN")
         self.ed_isbn.returnPressed.connect(self._run_search)
         search_row.addWidget(self.ed_isbn, stretch=1)
@@ -284,6 +392,34 @@ class MatchMetadataDialog(QtWidgets.QDialog):
 
         QtCore.QTimer.singleShot(0, self._run_search)
 
+    def _load_local_hints(self) -> None:
+        raw_art = str(self.item.get("artists_text") or "")
+        for part in raw_art.split(","):
+            clean = part.strip().removesuffix("...").strip()
+            if clean and clean not in self._local_authors:
+                self._local_authors.append(clean)
+
+        if self.conn is None:
+            return
+        with contextlib.suppress(sqlite3.Error):
+            lib_row = self.conn.execute(
+                "SELECT lib_type FROM libraries WHERE id = ?;", (self.library_id,)
+            ).fetchone()
+            self._prefer_novel = bool(lib_row and str(lib_row[0]).lower() == "book")
+            if not self.item.get("isbn"):
+                irow = self.conn.execute(
+                    "SELECT isbn FROM items WHERE id = ?;", (self.item_id,)
+                ).fetchone()
+                if irow and irow[0]:
+                    self.item["isbn"] = str(irow[0])
+            for (tag_val,) in self.conn.execute(
+                "SELECT tag FROM item_tags WHERE item_id = ? AND ns IN ('author', 'artist');",
+                (self.item_id,),
+            ):
+                clean = str(tag_val or "").strip()
+                if clean and clean not in self._local_authors:
+                    self._local_authors.append(clean)
+
     def _run_search(self) -> None:
         query = self.ed_query.text().strip()
         isbn = self.ed_isbn.text().strip()
@@ -294,40 +430,48 @@ class MatchMetadataDialog(QtWidgets.QDialog):
             self.lbl_status.setText("Select at least one provider.")
             return
 
+        self._search_seq += 1
+        seq = self._search_seq
         self.btn_search.setEnabled(False)
         self.btn_apply.setEnabled(False)
         self.list_results.clear()
         self._results = []
         self.lbl_status.setText("Searching external providers...")
-        QtWidgets.QApplication.processEvents()
 
-        try:
-            if self.remote_client is not None:
-                data = self.remote_client.external_search(
-                    self.library_id,
-                    query,
-                    isbn=isbn,
-                    providers=chosen_provs,
-                    limit_per_provider=6,
-                    refresh=self.chk_refresh.isChecked(),
-                )
-            elif self.conn is not None:
-                data = search_external_for_library(
-                    self.conn,
-                    self.library_id,
-                    query,
-                    isbn=isbn,
-                    providers=chosen_provs,
-                    limit_per_provider=6,
-                    refresh=self.chk_refresh.isChecked(),
-                )
-            else:
-                return
-        except Exception as exc:
-            self.lbl_status.setText(f"Search failed: {exc}")
-            self.btn_search.setEnabled(True)
+        worker = _ExternalSearchThread(
+            seq,
+            library_id=self.library_id,
+            query=query,
+            isbn=isbn,
+            providers=chosen_provs,
+            refresh=self.chk_refresh.isChecked(),
+            remote_client=self.remote_client,
+            db_path=self._db_path,
+            ranobedb_path=self.ranobedb_path,
+            prefer_novel=self._prefer_novel,
+            authors=self._local_authors,
+            parent=self,
+        )
+        worker.finished_ok.connect(self._on_search_ok)
+        worker.failed.connect(self._on_search_failed)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+        self._workers.append(worker)
+        worker.start()
+
+    def _cleanup_worker(self, worker: _ExternalSearchThread) -> None:
+        if worker in self._workers:
+            self._workers.remove(worker)
+        worker.deleteLater()
+
+    def _on_search_failed(self, seq: int, err: str) -> None:
+        if seq != self._search_seq:
             return
+        self.lbl_status.setText(f"Search failed: {err}")
+        self.btn_search.setEnabled(True)
 
+    def _on_search_ok(self, seq: int, data: dict[str, Any]) -> None:
+        if seq != self._search_seq:
+            return
         self.btn_search.setEnabled(True)
         errs = data.get("errors") or {}
         err_txt = " | ".join(f"{k}: {v}" for k, v in errs.items())
@@ -388,6 +532,13 @@ class MatchMetadataDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "Apply Failed", str(exc))
             return
         self.accept()
+
+    def done(self, result: int) -> None:
+        self._search_seq += 1
+        for w in list(self._workers):
+            if w.isRunning():
+                w.wait(500)
+        super().done(result)
 
 
 def get_local_library_external_providers(conn: sqlite3.Connection, library_id: int) -> list[str]:

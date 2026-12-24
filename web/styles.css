@@ -1070,6 +1070,10 @@ input:focus,
   padding: 12px 0 48px;
 }
 
+.reader-comic-stage.mode-webtoon.overflow-x {
+  align-items: flex-start;
+}
+
 .reader-comic-stage img.reader-page-img {
   display: block;
   object-fit: contain;
@@ -1631,6 +1635,7 @@ input:focus,
     display: none !important;
   }
 }
+
 /* Favorite Folders Sidebar & Right-Click Outward Popover */
 .section-head {
   display: flex;
@@ -1814,6 +1819,7 @@ input:focus,
   padding: 4px 8px;
   font-size: 12px;
 }
+
 /* Mobile Helpers, Touch Favorite Group & Sidebar Backdrop */
 .mobile-only {
   display: none;
@@ -2060,6 +2066,10 @@ input:focus,
     max-width: none;
   }
 
+  .reader-comic-stage.mode-webtoon {
+    padding: calc(56px + env(safe-area-inset-top)) 0 calc(68px + env(safe-area-inset-bottom));
+  }
+
   .reader-toc-drawer {
     top: 0;
     bottom: 0;
@@ -2099,6 +2109,9 @@ input:focus,
   /* Modals & Series Banner */
   .overlay {
     padding: 8px;
+  }
+
+  .overlay:not(#auth-overlay) {
     align-items: flex-end;
   }
 
@@ -2139,6 +2152,16 @@ input:focus,
 
   .series-banner h3 {
     font-size: 15px;
+  }
+
+  .match-row {
+    flex-wrap: wrap;
+  }
+
+  .match-row-actions {
+    flex-direction: row;
+    width: 100%;
+    justify-content: flex-end;
   }
 
   /* Reader Compact Controls */

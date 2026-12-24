@@ -13,6 +13,7 @@ from typing import Any
 
 _WRITE_LOCK = threading.Lock()
 _OPEN_CONNS: set[sqlite3.Connection] = set()
+_MAX_BENCODE_DEPTH = 64
 
 
 def _close_all_conns() -> None:
@@ -143,6 +144,18 @@ def init_pipeline_db(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _merge_source_name(existing_source: str, incoming_source: str) -> str:
+    if existing_source == "ehentai" or incoming_source == "ehentai":
+        return "ehentai"
+    if existing_source not in ("", "local", "comicinfo") and incoming_source in (
+        "",
+        "local",
+        "comicinfo",
+    ):
+        return existing_source
+    return incoming_source if (incoming_source and incoming_source != "local") else existing_source
+
+
 def upsert_ledger_record(conn: sqlite3.Connection, rec: dict[str, Any]) -> None:
     """Inserts or updates an acquired item in state/ledger.sqlite, preserving original identity."""
     now = int(time.time())
@@ -161,15 +174,26 @@ def upsert_ledger_record(conn: sqlite3.Connection, rec: dict[str, Any]) -> None:
     packaged_at = int(rec.get("packaged_at") or 0)
     notes = str(rec.get("notes") or "")
 
-    # Avoid violating idx_acquired_hash_unique if the same (source, source_id, info_hash)
-    # already exists under a different final_path.
-    if info_hash:
-        existing = conn.execute(
+    # Avoid violating idx_acquired_hash_unique across both direct inserts and ON CONFLICT merges
+    path_row = conn.execute(
+        "SELECT source, source_id, info_hash FROM acquired WHERE final_path = ?;",
+        (final_path,),
+    ).fetchone()
+    eff_source = _merge_source_name(str(path_row[0]), source) if path_row else source
+    eff_source_id = source_id or (str(path_row[1]) if path_row else "")
+    eff_hash = info_hash or (str(path_row[2]) if path_row else "")
+
+    if eff_hash:
+        owner = conn.execute(
             "SELECT final_path FROM acquired WHERE source = ? AND source_id = ? AND info_hash = ?;",
-            (source, source_id, info_hash),
+            (eff_source, eff_source_id, eff_hash),
         ).fetchone()
-        if existing and existing[0] != final_path:
-            final_path = str(existing[0])
+        if owner and str(owner[0]) != final_path:
+            if path_row is None:
+                final_path = str(owner[0])
+            else:
+                # Another row already owns this (source, source_id, info_hash); skip duplicating hash
+                info_hash = ""
 
     conn.execute(
         """
@@ -249,6 +273,8 @@ def parse_torrent_bytes(data: bytes) -> dict[str, Any] | None:
     info_span: list[int | None] = [None, None]
 
     def decode(pos: int, depth: int) -> tuple[Any, int]:
+        if depth > _MAX_BENCODE_DEPTH:
+            raise ValueError("Bencode nesting too deep")
         ch = data[pos : pos + 1]
         if ch == b"i":
             end = data.index(b"e", pos + 1)
@@ -276,6 +302,8 @@ def parse_torrent_bytes(data: bytes) -> dict[str, Any] | None:
         if b"0" <= ch <= b"9":
             colon = data.index(b":", pos)
             length = int(data[pos:colon])
+            if length < 0:
+                raise ValueError("Negative bencode string length")
             start = colon + 1
             end = start + length
             if end > n:

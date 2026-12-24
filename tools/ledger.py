@@ -123,20 +123,22 @@ def _load_local_db_reuse(local_db: str) -> dict[str, tuple[int, int, str, str, s
         return out
     with contextlib.suppress(sqlite3.Error):
         conn = open_master_ro(local_db)
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(items);")}
-        if {"rel_path", "mtime_ns", "size_bytes", "fingerprint", "source", "source_id"} <= cols:
-            for row in conn.execute(
-                "SELECT rel_path, mtime_ns, size_bytes, fingerprint, source, source_id FROM items;"
-            ):
-                rel = str(row[0]).replace("\\", "/")
-                out[rel] = (
-                    int(row[1] or 0),
-                    int(row[2] or 0),
-                    str(row[3] or ""),
-                    str(row[4] or ""),
-                    str(row[5] or ""),
-                )
-        conn.close()
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(items);")}
+            if {"rel_path", "mtime_ns", "size_bytes", "fingerprint", "source", "source_id"} <= cols:
+                for row in conn.execute(
+                    "SELECT rel_path, mtime_ns, size_bytes, fingerprint, source, source_id FROM items;"
+                ):
+                    rel = str(row[0]).replace("\\", "/")
+                    out[rel] = (
+                        int(row[1] or 0),
+                        int(row[2] or 0),
+                        str(row[3] or ""),
+                        str(row[4] or ""),
+                        str(row[5] or ""),
+                    )
+        finally:
+            conn.close()
     return out
 
 
@@ -146,26 +148,36 @@ def _load_torrent_lookup(paths: AppPaths) -> dict[str, list[tuple[str, int, int]
     if os.path.isfile(paths.pipeline_db):
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.pipeline_db)
-            for nm, ih, sz, fc in conn.execute(
-                "SELECT name, info_hash, payload_size, file_count FROM torrent_files WHERE valid = 1;"
-            ):
-                if nm and ih:
-                    by_name[nm].append((ih.lower(), int(sz or 0), int(fc or 0)))
-            conn.close()
+            try:
+                for nm, ih, sz, fc in conn.execute(
+                    "SELECT name, info_hash, payload_size, file_count FROM torrent_files WHERE valid = 1;"
+                ):
+                    if nm and ih:
+                        by_name[nm].append((str(ih).lower(), int(sz or 0), int(fc or 0)))
+            finally:
+                conn.close()
 
     if not by_name and paths.torrent_cache and os.path.isfile(paths.torrent_cache):
         with contextlib.suppress(Exception), open(paths.torrent_cache, encoding="utf-8") as f:
             raw = json.load(f)
-            for rec in raw.values():
-                if rec and rec.get("valid"):
-                    by_name[rec["name"]].append(
-                        (
-                            str(rec["info_hash"]).lower(),
-                            int(rec.get("size") or 0),
-                            int(rec.get("file_count") or 0),
+            if isinstance(raw, dict):
+                for rec in raw.values():
+                    if isinstance(rec, dict) and rec.get("valid") and rec.get("info_hash"):
+                        by_name[str(rec.get("name") or "")].append(
+                            (
+                                str(rec["info_hash"]).lower(),
+                                int(rec.get("size") or 0),
+                                int(rec.get("file_count") or 0),
+                            )
                         )
-                    )
     return by_name
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _load_audit_csv(paths: AppPaths) -> dict[str, tuple[int | None, str, int, int]]:
@@ -174,20 +186,21 @@ def _load_audit_csv(paths: AppPaths) -> dict[str, tuple[int | None, str, int, in
     csv_path = paths.downloads_audit_csv
     if not csv_path or not os.path.isfile(csv_path):
         return out
-    with contextlib.suppress(Exception), open(csv_path, encoding="utf-8", newline="") as f:
+    with contextlib.suppress(OSError, csv.Error), open(csv_path, encoding="utf-8", newline="") as f:
         for r in csv.DictReader(f):
-            nm = r.get("download_name") or ""
+            nm = (r.get("download_name") or "").strip()
             if not nm:
                 continue
             gid_val: int | None = None
-            if r.get("gid"):
+            raw_gid = (r.get("gid") or "").strip()
+            if raw_gid:
                 with contextlib.suppress(ValueError):
-                    gid_val = int(r["gid"])
+                    gid_val = int(raw_gid)
             out[nm] = (
                 gid_val,
-                (r.get("info_hash") or "").lower(),
-                int(r.get("disk_bytes") or 0),
-                int(r.get("disk_files") or 0),
+                (r.get("info_hash") or "").strip().lower(),
+                _safe_int(r.get("disk_bytes")),
+                _safe_int(r.get("disk_files")),
             )
     return out
 
@@ -213,10 +226,13 @@ def _seed_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...], args: An
     if os.path.isfile(paths.ledger_db) and not args.force:
         with contextlib.suppress(sqlite3.Error):
             ro = open_master_ro(paths.ledger_db)
-            existing_paths = {
-                str(r[0]).replace("\\", "/") for r in ro.execute("SELECT final_path FROM acquired;")
-            }
-            ro.close()
+            try:
+                existing_paths = {
+                    str(r[0]).replace("\\", "/")
+                    for r in ro.execute("SELECT final_path FROM acquired;")
+                }
+            finally:
+                ro.close()
 
     to_process = [it for it in items if args.force or it["rel_path"] not in existing_paths]
     if not to_process:
@@ -289,6 +305,8 @@ def _seed_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...], args: An
         if not source and prev_local and prev_local[3]:
             source = prev_local[3]
             source_id = prev_local[4]
+            if source == "ehentai" and source_id.isdigit() and gid is None:
+                gid = int(source_id)
 
         staged.append(
             {
@@ -309,80 +327,89 @@ def _seed_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...], args: An
     # Cross-reference eh_database.sqlite if available
     if paths.eh_db and os.path.isfile(paths.eh_db):
         mconn = open_master_ro(paths.eh_db)
-        mcur = mconn.cursor()
+        try:
+            mcur = mconn.cursor()
+            tables = {
+                str(r[0])
+                for r in mcur.execute("SELECT name FROM sqlite_master WHERE type = 'table';")
+            }
 
-        hash_to_gid: dict[str, int] = {}
-        if needed_hashes:
-            hlist = list(needed_hashes)
-            for i in range(0, len(hlist), 900):
-                chunk = hlist[i : i + 900]
-                qm = ",".join("?" for _ in chunk)
-                for g_v, h_v in mcur.execute(
-                    f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
-                ):
-                    hash_to_gid[h_v.lower()] = g_v
-            miss = [h.upper() for h in hlist if h not in hash_to_gid]
-            for i in range(0, len(miss), 900):
-                chunk = miss[i : i + 900]
-                qm = ",".join("?" for _ in chunk)
-                for g_v, h_v in mcur.execute(
-                    f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
-                ):
-                    hash_to_gid[h_v.lower()] = g_v
-
-        name_to_tor: dict[str, tuple[int, str]] = {}
-        if fallback_names:
-            nlist = list(fallback_names)
-            for i in range(0, len(nlist), 900):
-                chunk = nlist[i : i + 900]
-                qm = ",".join("?" for _ in chunk)
-                for g_v, nm_v, h_v in mcur.execute(
-                    f"SELECT gid, name, hash FROM torrent WHERE name IN ({qm});", chunk
-                ):
-                    name_to_tor.setdefault(nm_v, (g_v, (h_v or "").lower()))
-
-        all_gids: set[int] = set()
-        for s in staged:
-            if s["gid"] is None and s["info_hash"]:
-                s["gid"] = hash_to_gid.get(s["info_hash"])
-            if s["gid"] is None and s["name"] in name_to_tor:
-                s["gid"], found_h = name_to_tor[s["name"]]
-                if not s["info_hash"]:
-                    s["info_hash"] = found_h
-            if s["gid"] is not None:
-                s["source"] = "ehentai"
-                s["source_id"] = str(s["gid"])
-                all_gids.add(s["gid"])
-
-        # Resolve lineage roots (first_gid / root_gid)
-        if all_gids:
-            avail_cols = {r[1] for r in mcur.execute("PRAGMA table_info(gallery);")}
-            has_first = "first_gid" in avail_cols
-            has_root = "root_gid" in avail_cols
-            root_map: dict[int, int] = {}
-            if has_first or has_root:
-                sel_cols = ["gid"]
-                if has_first:
-                    sel_cols.append("first_gid")
-                if has_root:
-                    sel_cols.append("root_gid")
-                glist = list(all_gids)
-                for i in range(0, len(glist), 900):
-                    chunk = glist[i : i + 900]
+            hash_to_gid: dict[str, int] = {}
+            if "torrent" in tables and needed_hashes:
+                hlist = list(needed_hashes)
+                for i in range(0, len(hlist), 900):
+                    chunk = hlist[i : i + 900]
                     qm = ",".join("?" for _ in chunk)
-                    for row in mcur.execute(
-                        f"SELECT {', '.join(sel_cols)} FROM gallery WHERE gid IN ({qm});", chunk
+                    for g_v, h_v in mcur.execute(
+                        f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
                     ):
-                        g_v = int(row[0])
-                        r_cand = next(
-                            (int(x) for x in row[1:] if isinstance(x, int) and x > 0), g_v
-                        )
-                        root_map[g_v] = r_cand
-            for s in staged:
-                if s["gid"] is not None:
-                    s["lineage_root"] = str(root_map.get(s["gid"], s["gid"]))
+                        if h_v:
+                            hash_to_gid[str(h_v).lower()] = int(g_v)
+                miss = [h.upper() for h in hlist if h not in hash_to_gid]
+                for i in range(0, len(miss), 900):
+                    chunk = miss[i : i + 900]
+                    qm = ",".join("?" for _ in chunk)
+                    for g_v, h_v in mcur.execute(
+                        f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
+                    ):
+                        if h_v:
+                            hash_to_gid[str(h_v).lower()] = int(g_v)
 
-        mconn.close()
+            name_to_tor: dict[str, tuple[int, str]] = {}
+            if "torrent" in tables and fallback_names:
+                nlist = list(fallback_names)
+                for i in range(0, len(nlist), 900):
+                    chunk = nlist[i : i + 900]
+                    qm = ",".join("?" for _ in chunk)
+                    for g_v, nm_v, h_v in mcur.execute(
+                        f"SELECT gid, name, hash FROM torrent WHERE name IN ({qm});", chunk
+                    ):
+                        if nm_v:
+                            name_to_tor.setdefault(str(nm_v), (int(g_v), str(h_v or "").lower()))
+
+            all_gids: set[int] = set()
+            for s in staged:
+                if s["gid"] is None and s["info_hash"]:
+                    s["gid"] = hash_to_gid.get(s["info_hash"])
+                if s["gid"] is None and s["name"] in name_to_tor:
+                    s["gid"], found_h = name_to_tor[s["name"]]
+                    if not s["info_hash"]:
+                        s["info_hash"] = found_h
+                if s["gid"] is not None:
+                    s["source"] = "ehentai"
+                    s["source_id"] = str(s["gid"])
+                    all_gids.add(s["gid"])
+
+            # Resolve lineage roots (first_gid / root_gid)
+            if "gallery" in tables and all_gids:
+                avail_cols = {r[1] for r in mcur.execute("PRAGMA table_info(gallery);")}
+                has_first = "first_gid" in avail_cols
+                has_root = "root_gid" in avail_cols
+                root_map: dict[int, int] = {}
+                if has_first or has_root:
+                    sel_cols = ["gid"]
+                    if has_first:
+                        sel_cols.append("first_gid")
+                    if has_root:
+                        sel_cols.append("root_gid")
+                    glist = list(all_gids)
+                    for i in range(0, len(glist), 900):
+                        chunk = glist[i : i + 900]
+                        qm = ",".join("?" for _ in chunk)
+                        for row in mcur.execute(
+                            f"SELECT {', '.join(sel_cols)} FROM gallery WHERE gid IN ({qm});",
+                            chunk,
+                        ):
+                            g_v = int(row[0])
+                            r_cand = next(
+                                (int(x) for x in row[1:] if isinstance(x, int) and x > 0), g_v
+                            )
+                            root_map[g_v] = r_cand
+                for s in staged:
+                    if s["gid"] is not None:
+                        s["lineage_root"] = str(root_map.get(s["gid"], s["gid"]))
+        finally:
+            mconn.close()
 
     matched_id = sum(1 for s in staged if s["source_id"])
     matched_hash = sum(1 for s in staged if s["info_hash"])
@@ -400,25 +427,27 @@ def _seed_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...], args: An
         return
 
     lconn = init_ledger_db(paths.ledger_db)
-    for s in staged:
-        upsert_ledger_record(
-            lconn,
-            {
-                "source": s["source"] or "local",
-                "source_id": s["source_id"],
-                "lineage_root": s["lineage_root"],
-                "info_hash": s["info_hash"],
-                "orig_filename": s["name"],
-                "orig_size": s["size_bytes"],
-                "orig_file_count": s["file_count"],
-                "final_path": s["rel_path"],
-                "fingerprint": s["fingerprint"],
-                "packaged": 0,
-            },
-        )
-    lconn.commit()
-    total_in_db = lconn.execute("SELECT COUNT(*) FROM acquired;").fetchone()[0]
-    lconn.close()
+    try:
+        for s in staged:
+            upsert_ledger_record(
+                lconn,
+                {
+                    "source": s["source"] or "local",
+                    "source_id": s["source_id"],
+                    "lineage_root": s["lineage_root"],
+                    "info_hash": s["info_hash"],
+                    "orig_filename": s["name"],
+                    "orig_size": s["size_bytes"],
+                    "orig_file_count": s["file_count"],
+                    "final_path": s["rel_path"],
+                    "fingerprint": s["fingerprint"],
+                    "packaged": 0,
+                },
+            )
+        lconn.commit()
+        total_in_db = lconn.execute("SELECT COUNT(*) FROM acquired;").fetchone()[0]
+    finally:
+        lconn.close()
 
     print("\n=== LEDGER SEED COMPLETE ===")
     print(f"Ledger DB             : {paths.ledger_db}")
@@ -434,10 +463,12 @@ def _verify_ledger(paths: AppPaths, libraries: tuple[LibraryConfig, ...]) -> Non
         return
 
     conn = open_master_ro(paths.ledger_db)
-    rows = conn.execute(
-        "SELECT id, final_path, source, source_id, packaged FROM acquired ORDER BY final_path;"
-    ).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute(
+            "SELECT id, final_path, source, source_id, packaged FROM acquired ORDER BY final_path;"
+        ).fetchall()
+    finally:
+        conn.close()
 
     present = 0
     missing: list[str] = []
@@ -463,10 +494,12 @@ def _stats_ledger(paths: AppPaths) -> None:
         return
 
     conn = open_master_ro(paths.ledger_db)
-    rows = conn.execute(
-        "SELECT source, packaged, package_format, orig_size FROM acquired;"
-    ).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute(
+            "SELECT source, packaged, package_format, orig_size FROM acquired;"
+        ).fetchall()
+    finally:
+        conn.close()
 
     by_src: Counter[str] = Counter()
     by_pkg: Counter[str] = Counter()

@@ -18,17 +18,27 @@ plugins_dir = "plugins"
 # Portable manifest files (optional; place in base_dir or specify absolute paths)
 files_db = "files.sqlite"
 files_jsonl = "files.jsonl"
-# Optional E-Hentai reference catalog & torrent pools (leave "" / [] if unused)
+# Optional E-Hentai / RanobeDB reference catalogs & torrent pools (leave "" / [] if unused)
 eh_db = "eh_database.sqlite"
 discover_db = "eh_discover.sqlite"
+ranobedb_db = "ranobedb.sqlite"
 torrent_dirs = ["torrent_files_dl"]
 # Optional legacy migration helpers (used only when seeding ledger.sqlite if present)
 torrent_cache = ""
 downloads_audit_csv = ""
 
 [providers]
-# Priority order for plugins inside plugins_dir (epub/pdf auto-skip when no books are present)
-enabled = ["files_sqlite", "files_jsonl", "epub", "pdf", "comicinfo", "sidecar", "eh_sqlite"]
+# Priority order for plugins inside plugins_dir (epub/pdf/ranobedb_sqlite auto-skip when unused)
+enabled = [
+    "files_sqlite",
+    "files_jsonl",
+    "epub",
+    "pdf",
+    "ranobedb_sqlite",
+    "comicinfo",
+    "sidecar",
+    "eh_sqlite",
+]
 stop_on_first_match = true
 compute_fingerprints = true
 
@@ -144,6 +154,7 @@ remember_sort = true
 remember_filters = true
 remember_search_history = false
 last_sort = "Posted (Newest)"
+last_library = ""
 last_category = "All Categories"
 last_include_tags = []
 last_exclude_tags = []
@@ -184,7 +195,7 @@ quit_app = "Ctrl+Q"
 #   type               : "gallery" | "book" | "mixed"
 #   series_mode        : "auto" | "folder" | "top_folder" | "flat" | "metadata_only"
 #   providers          : Optional list overriding [providers].enabled for this library
-#   external_providers : Optional opt-in list: "anilist", "mangadex", "openlibrary", "google_books"
+#   external_providers : Optional opt-in list: "ranobedb", "anilist", "mangadex", "openlibrary", "google_books"
 #   enabled            : true | false (default: true)
 #
 # [[libraries]]

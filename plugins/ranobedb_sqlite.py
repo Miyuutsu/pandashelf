@@ -32,8 +32,12 @@ class Provider(MetadataProvider):
             return resolve_paths(cfg).ranobedb_db
         return ""
 
+    def is_available(self) -> bool:
+        db_path = self._resolve_db_path()
+        return bool(db_path) and os.path.isfile(db_path)
+
     def prepare(self, items: list[DiskItem]) -> None:
-        self._series_cache.clear()
+        self.close()
         db_path = self._resolve_db_path()
         if db_path and os.path.isfile(db_path):
             self._reader = RanobeDBReader(db_path)
@@ -53,7 +57,10 @@ class Provider(MetadataProvider):
             return None
         key = norm_title(series_name)
         if key and key in self._series_cache:
-            return self._series_cache[key]
+            cached = self._series_cache[key]
+            # Allow a later volume carrying an ISBN to retry a prior title-only miss
+            if cached is not None or not isbn:
+                return cached
         if not series_name and not isbn:
             return None
         hits = self._reader.search(
@@ -82,7 +89,8 @@ class Provider(MetadataProvider):
             return None
 
         isbn = existing.isbn if existing else ""
-        title = (existing.title if existing else "") or os.path.splitext(item.name)[0]
+        stem = os.path.splitext(item.name)[0]
+        title = (existing.title if existing else "") or stem
         series = (existing.series if existing else "") or strip_volume_suffix(title)
         authors = (
             sorted({val for ns, val in existing.tags if ns in ("author", "artist")})
@@ -90,11 +98,18 @@ class Provider(MetadataProvider):
             else []
         )
 
+        alt_queries: list[str] = []
+        if series and norm_title(series) not in norm_title(title):
+            alt_queries.append(f"{series} {title}")
+        if stem and norm_title(stem) != norm_title(title):
+            alt_queries.append(stem)
+
         rdb_sid = self._lookup_series_id(series, isbn, authors)
         hits = self._reader.search(
             title,
             isbns=[isbn] if isbn else None,
             authors=authors or None,
+            alt_queries=alt_queries or None,
             target="item",
             ranobedb_series_id=rdb_sid,
             limit=2,

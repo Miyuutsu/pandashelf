@@ -2,6 +2,7 @@
 
 import calendar
 import contextlib
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -10,7 +11,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from modules.archives import _list_cli_archive_with_fallback, _read_cli_archive_entry
-from modules.config import ARCHIVE_EXTS, ZIP_EXTS
+from modules.config import ARCHIVE_EXTS, BOOK_EXTS, ZIP_EXTS
+from modules.ebooks import _extract_isbn
 from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 EH_URL_RE = re.compile(
@@ -48,6 +50,9 @@ def _read_comicinfo_bytes(item: DiskItem) -> bytes:
         return b""
 
     ext = os.path.splitext(item.abs_path)[1].lower()
+    if ext in BOOK_EXTS:
+        return b""
+
     if ext in ZIP_EXTS or zipfile.is_zipfile(item.abs_path):
         with contextlib.suppress(Exception), zipfile.ZipFile(item.abs_path, "r") as zf:
             cands = [
@@ -93,7 +98,20 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
         return None
 
     series = fields.get("Series", "")
-    title = fields.get("Title", "") or series
+    raw_title = fields.get("Title", "")
+    volume = fields.get("Volume", "")
+    number = fields.get("Number", "")
+
+    if raw_title:
+        title = raw_title
+    elif series and volume:
+        title = f"{series} Vol. {volume}"
+    elif series and number:
+        title = f"{series} #{number}"
+    else:
+        title = series
+
+    keep_series = bool(series and (series != title or volume or number))
     alt_title = fields.get("LocalizedSeries", "")
     if alt_title == title:
         alt_title = ""
@@ -121,14 +139,14 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
         tags.add(("language", lang_iso.lower()))
 
     genres = _split_csv(fields.get("Genre"))
-    manga_flag = fields.get("Manga", "")
+    manga_flag = fields.get("Manga", "").lower()
     rtl: bool | None = None
-    if manga_flag == "YesAndRightToLeft":
+    if manga_flag == "yesandrighttoleft":
         rtl = True
-    elif manga_flag == "No":
+    elif manga_flag == "no":
         rtl = False
 
-    category = genres[0] if genres else ("Manga" if manga_flag.startswith("Yes") else "")
+    category = genres[0] if genres else ("Manga" if manga_flag.startswith("yes") else "")
 
     posted = 0
     if "Year" in fields:
@@ -142,12 +160,17 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
     rating = 0.0
     if "CommunityRating" in fields:
         with contextlib.suppress(ValueError):
-            rating = float(fields["CommunityRating"])
+            val = float(fields["CommunityRating"])
+            if math.isfinite(val):
+                rating = max(0.0, min(5.0, val))
 
     page_count = 0
     if "PageCount" in fields:
         with contextlib.suppress(ValueError):
-            page_count = int(fields["PageCount"])
+            page_count = max(0, int(fields["PageCount"]))
+
+    publisher = fields.get("Publisher", "") or fields.get("Imprint", "")
+    isbn = _extract_isbn(fields.get("GTIN", ""))
 
     urls = [u for u in fields.get("Web", "").split() if u.startswith(("http://", "https://"))]
     source_id = ""
@@ -168,9 +191,9 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
         source_id=source_id,
         title=title,
         alt_title=alt_title,
-        series=series if series != title else "",
-        volume=fields.get("Volume", ""),
-        number=fields.get("Number", ""),
+        series=series if keep_series else "",
+        volume=volume,
+        number=number,
         category=category,
         summary=fields.get("Summary", ""),
         language_iso=lang_iso,
@@ -179,6 +202,8 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
         rating=rating,
         page_count=page_count,
         age_rating=fields.get("AgeRating", ""),
+        publisher=publisher,
+        isbn=isbn,
         urls=urls,
         tags=tags,
         extra=extra,

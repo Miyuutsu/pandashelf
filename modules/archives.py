@@ -867,13 +867,17 @@ class GallerySource:
         data = self.read_raw_bytes(index)
         if not data:
             return ""
+        tmp_path = f"{out_path}.tmp.{threading.get_ident()}"
         try:
-            with open(out_path, "wb") as f:
+            with open(tmp_path, "wb") as f:
                 f.write(data)
+            os.replace(tmp_path, out_path)
             with self._lock:
                 self._extracted_map[index] = out_path
             return out_path
         except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
             return ""
 
     def load_page(self, index: int, max_size: tuple[int, int] | None = None) -> dict[str, Any]:
@@ -942,7 +946,7 @@ def inspect_media_payload(abs_path: str) -> tuple[bool, str, int, bool]:
     """
     Lightweight payload validation and format inspection.
     Returns (is_valid, reason, page_count, has_psd).
-    Never flags missing/unreadable mount paths as invalid.
+    Never flags missing/unreadable mount paths or unavailable optional tools as invalid.
     """
     if not os.path.exists(abs_path):
         return True, "", 0, False
@@ -976,7 +980,13 @@ def inspect_media_payload(abs_path: str) -> tuple[bool, str, int, bool]:
     src = GallerySource(abs_path)
     try:
         if src.error:
-            if src.error.startswith("Path does not exist:"):
+            if src.error.startswith(
+                (
+                    "Path does not exist:",
+                    "No archive tool found",
+                    "PDF viewing requires pypdfium2.",
+                )
+            ):
                 return True, "", 0, False
             return False, src.error.splitlines()[0], 0, False
         pcount = src.page_count()

@@ -116,7 +116,7 @@ def list_series(
                 SELECT 1
                 FROM items it
                 JOIN item_tags t ON t.item_id = it.id
-                WHERE it.series_id = s.id AND LOWER(t.full_tag) = ?
+                WHERE it.series_id = s.id AND t.full_tag = ?
             )
             """
         )
@@ -277,8 +277,7 @@ def _build_items_where(
             tparams = [term, int(term), like, like, like]
         elif ":" in term:
             expr = (
-                "EXISTS (SELECT 1 FROM item_tags tq "
-                "WHERE tq.item_id = i.id AND LOWER(tq.full_tag) LIKE ?)"
+                "EXISTS (SELECT 1 FROM item_tags tq WHERE tq.item_id = i.id AND tq.full_tag LIKE ?)"
             )
             tparams = [like]
         else:
@@ -287,7 +286,7 @@ def _build_items_where(
                 "OR LOWER(i.series) LIKE ? OR LOWER(i.artists_text) LIKE ? "
                 "OR LOWER(i.publisher) LIKE ? OR LOWER(i.isbn) LIKE ? "
                 "OR EXISTS (SELECT 1 FROM item_tags tq "
-                "WHERE tq.item_id = i.id AND LOWER(tq.full_tag) LIKE ?))"
+                "WHERE tq.item_id = i.id AND tq.full_tag LIKE ?))"
             )
             tparams = [like, like, like, like, like, like, like, like]
         where.append(f"NOT {expr}" if neg else expr)
@@ -298,7 +297,7 @@ def _build_items_where(
         if not t:
             continue
         where.append(
-            "EXISTS (SELECT 1 FROM item_tags ti WHERE ti.item_id = i.id AND LOWER(ti.full_tag) = ?)"
+            "EXISTS (SELECT 1 FROM item_tags ti WHERE ti.item_id = i.id AND ti.full_tag = ?)"
         )
         params.append(t)
 
@@ -307,7 +306,7 @@ def _build_items_where(
         if not t:
             continue
         where.append(
-            "NOT EXISTS (SELECT 1 FROM item_tags te WHERE te.item_id = i.id AND LOWER(te.full_tag) = ?)"
+            "NOT EXISTS (SELECT 1 FROM item_tags te WHERE te.item_id = i.id AND te.full_tag = ?)"
         )
         params.append(t)
 
@@ -331,6 +330,7 @@ def list_items(
     limit: int = 50,
     offset: int = 0,
     user_id: int = 1,
+    max_limit: int = 200,
 ) -> tuple[int, list[dict[str, Any]]]:
     where_sql, params = _build_items_where(
         library_id=library_id,
@@ -358,7 +358,7 @@ def list_items(
     )
 
     order_sql = _ITEM_SORT_SQL.get(sort, _ITEM_SORT_SQL["posted_desc"])
-    lim = max(1, min(200, int(limit)))
+    lim = max(1, min(max(1, int(max_limit)), int(limit)))
     off = max(0, int(offset))
 
     rows = conn.execute(
@@ -417,7 +417,8 @@ def get_series_detail(
         series_id=series_id,
         include_hidden=True,
         sort="order_asc",
-        limit=200,
+        limit=2000,
+        max_limit=2000,
         offset=0,
         user_id=user_id,
     )
@@ -559,7 +560,7 @@ def list_tags(
         where_parts.append("t.ns = ?")
         params.append(ns.strip().lower())
     if q.strip():
-        where_parts.append("LOWER(t.full_tag) LIKE ?")
+        where_parts.append("t.full_tag LIKE ?")
         params.append(f"%{q.strip().lower()}%")
 
     lim = max(1, min(500, int(limit)))
@@ -580,6 +581,18 @@ def list_tags(
     return [
         {"ns": str(r[0]), "tag": str(r[1]), "full_tag": str(r[2]), "count": int(r[3])} for r in rows
     ]
+
+
+def _default_admin_user_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        """
+        SELECT id FROM users
+        WHERE is_active = 1
+        ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
+        LIMIT 1;
+        """
+    ).fetchone()
+    return int(row[0]) if row else 1
 
 
 def upsert_reading_progress(
@@ -618,7 +631,7 @@ def upsert_reading_progress(
         ON CONFLICT(user_id, item_id) DO UPDATE SET
             rel_path = excluded.rel_path,
             page = excluded.page,
-            total_pages = excluded.total_pages,
+            total_pages = MAX(reading_progress.total_pages, excluded.total_pages),
             location = excluded.location,
             progress_pct = excluded.progress_pct,
             completed = excluded.completed,
@@ -627,18 +640,19 @@ def upsert_reading_progress(
         (user_id, item_id, rel_path, pg, tot, location.strip(), pct, is_done, now),
     )
 
-    # Keep user_flags.last_page synced (0-based index) for pandashelf_ui.py local mode parity
-    last_page_zero = max(0, pg - 1) if pg > 0 else 0
-    conn.execute(
-        """
-        INSERT INTO user_flags (rel_path, favorite, hidden, last_page, fingerprint)
-        VALUES (?, 0, 0, ?, ?)
-        ON CONFLICT(rel_path) DO UPDATE SET
-            last_page = excluded.last_page,
-            fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint);
-        """,
-        (rel_path, last_page_zero, fingerprint),
-    )
+    # Mirror default admin reads into user_flags.last_page (0-based) for local Qt parity
+    if user_id == _default_admin_user_id(conn):
+        last_page_zero = max(0, pg - 1) if pg > 0 else 0
+        conn.execute(
+            """
+            INSERT INTO user_flags (rel_path, favorite, hidden, last_page, fingerprint)
+            VALUES (?, 0, 0, ?, ?)
+            ON CONFLICT(rel_path) DO UPDATE SET
+                last_page = excluded.last_page,
+                fingerprint = COALESCE(NULLIF(excluded.fingerprint, ''), user_flags.fingerprint);
+            """,
+            (rel_path, last_page_zero, fingerprint),
+        )
     conn.commit()
     return {
         "user_id": user_id,
@@ -658,8 +672,10 @@ def count_continue_reading(conn: sqlite3.Connection, *, user_id: int = 1) -> int
         SELECT COUNT(*)
         FROM reading_progress rp
         JOIN items i ON i.id = rp.item_id
+        LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
         WHERE rp.user_id = ?
           AND rp.completed = 0
+          AND COALESCE(uf.hidden, 0) = 0
           AND (rp.page > 0 OR rp.progress_pct > 0 OR rp.location != '');
         """,
         (user_id,),
@@ -690,25 +706,16 @@ def list_continue_reading(
         LEFT JOIN user_flags uf ON uf.rel_path = i.rel_path
         LEFT JOIN user_favorites ufav ON ufav.item_id = i.id AND ufav.user_id = ?
         LEFT JOIN favorite_folders ff ON ff.id = ufav.folder_id AND ff.user_id = ?
-        WHERE rp.user_id = ? AND rp.completed = 0 AND (rp.page > 0 OR rp.progress_pct > 0 OR rp.location != '')
+        WHERE rp.user_id = ?
+          AND rp.completed = 0
+          AND COALESCE(uf.hidden, 0) = 0
+          AND (rp.page > 0 OR rp.progress_pct > 0 OR rp.location != '')
         ORDER BY rp.updated_at DESC
         LIMIT ? OFFSET ?;
         """,
         (user_id, user_id, user_id, lim, off),
     ).fetchall()
     return [_row_to_item_summary(r) for r in rows]
-
-
-def _default_admin_user_id(conn: sqlite3.Connection) -> int:
-    row = conn.execute(
-        """
-        SELECT id FROM users
-        WHERE is_active = 1
-        ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
-        LIMIT 1;
-        """
-    ).fetchone()
-    return int(row[0]) if row else 1
 
 
 def list_favorite_folders(conn: sqlite3.Connection, *, user_id: int = 1) -> dict[str, Any]:
@@ -895,8 +902,10 @@ def set_user_flag(
     if favorite is not None or favorite_folder_id is not None:
         want_fav = (favorite is not False) if favorite_folder_id is not None else bool(favorite)
         if want_fav:
-            target_fid: int | None = None
-            if favorite_folder_id is not None and int(favorite_folder_id) > 0:
+            target_fid: int | None
+            if favorite_folder_id is None:
+                target_fid = res_folder_id
+            elif int(favorite_folder_id) > 0:
                 frow = conn.execute(
                     "SELECT id FROM favorite_folders WHERE id = ? AND user_id = ?;",
                     (int(favorite_folder_id), user_id),
@@ -904,6 +913,8 @@ def set_user_flag(
                 if not frow:
                     raise ValueError("Favorite folder not found")
                 target_fid = int(frow[0])
+            else:
+                target_fid = None
             conn.execute(
                 """
                 INSERT INTO user_favorites (

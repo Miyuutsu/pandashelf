@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -15,7 +16,7 @@ from modules.external_metadata import (
     apply_match_to_series,
     search_external_for_library,
 )
-from modules.ranobedb import strip_volume_suffix
+from modules.ranobedb import norm_title, strip_volume_suffix
 
 
 def _series_member_hints(
@@ -79,6 +80,18 @@ def _item_author_hints(conn: sqlite3.Connection, item_id: int) -> list[str]:
     return authors
 
 
+def _build_item_alt_queries(title: str, item_name: str, series_name: str) -> list[str]:
+    alts: list[str] = []
+    t_norm = norm_title(title)
+    s_clean = series_name.strip()
+    if s_clean and norm_title(s_clean) not in t_norm:
+        alts.append(f"{s_clean} {title}")
+    stem = os.path.splitext(item_name.strip())[0].strip()
+    if stem and norm_title(stem) != t_norm:
+        alts.append(stem)
+    return alts
+
+
 def run_enrich_cli(
     paths: AppPaths,
     config: dict[str, Any],
@@ -86,6 +99,7 @@ def run_enrich_cli(
 ) -> None:
     libraries: tuple[LibraryConfig, ...] = resolve_libraries(config, paths)
     conn = init_local_db(paths.local_db)
+    uncommitted = 0
     try:
         lib_map = sync_libraries_table(conn, libraries)
         slug = args.library.strip().lower()
@@ -100,12 +114,12 @@ def run_enrich_cli(
         req_provs = [p.strip().lower() for p in (args.provider or []) if p.strip()] or None
 
         # Mode 1: Ad-hoc search test against a library's enabled providers
-        if args.search:
+        if args.search or args.isbn:
             try:
                 res = search_external_for_library(
                     conn,
                     lib_id,
-                    args.search,
+                    args.search or "",
                     isbn=args.isbn or "",
                     target="item" if args.target == "items" else "series",
                     prefer_novel=prefer_novel,
@@ -122,7 +136,8 @@ def run_enrich_cli(
                 print(f"[WARN] {prov}: {err}", file=sys.stderr)
             hits = res["results"]
             if not hits:
-                print(f"No external matches found for '{args.search}'.")
+                label = args.search or f"ISBN {args.isbn}"
+                print(f"No external matches found for '{label}'.")
                 return
             for idx, m in enumerate(hits, 1):
                 yr = f" ({m['year']})" if m.get("year") else ""
@@ -139,11 +154,14 @@ def run_enrich_cli(
 
         # Mode 2: Target series or items in the opted-in library
         min_score = float(args.min_score)
+        limit_val = int(args.limit or 0)
+        limit_sql = "LIMIT ?" if limit_val > 0 else ""
         series_rdb_map: dict[int, int] = {}
+
         if args.target == "series":
             if args.id is not None:
                 targets = conn.execute(
-                    "SELECT id, title, '', NULL FROM series WHERE library_id = ? AND id = ?;",
+                    "SELECT id, title, '', '', '', NULL FROM series WHERE library_id = ? AND id = ?;",
                     (lib_id, args.id),
                 ).fetchall()
             else:
@@ -152,15 +170,16 @@ def run_enrich_cli(
                     if args.force
                     else "AND (external_ids_json IS NULL OR external_ids_json = '' OR external_ids_json = '{}')"
                 )
+                q_params: list[Any] = [lib_id, limit_val] if limit_val > 0 else [lib_id]
                 targets = conn.execute(
                     f"""
-                    SELECT id, title, '', NULL
+                    SELECT id, title, '', '', '', NULL
                     FROM series
                     WHERE library_id = ? {where_extra}
                     ORDER BY sort_title ASC
-                    LIMIT ?;
+                    {limit_sql};
                     """,
-                    (lib_id, args.limit),
+                    q_params,
                 ).fetchall()
         else:
             for sid, ext_raw in conn.execute(
@@ -175,24 +194,29 @@ def run_enrich_cli(
 
             if args.id is not None:
                 targets = conn.execute(
-                    "SELECT id, COALESCE(NULLIF(title, ''), name), isbn, series_id FROM items WHERE library_id = ? AND id = ?;",
+                    """
+                    SELECT id, COALESCE(NULLIF(title, ''), name), name, series, isbn, series_id
+                    FROM items
+                    WHERE library_id = ? AND id = ?;
+                    """,
                     (lib_id, args.id),
                 ).fetchall()
             else:
                 where_extra = (
                     ""
                     if args.force
-                    else "AND summary = '' AND (extra_json IS NULL OR extra_json NOT LIKE '%\"external_ids\"%')"
+                    else "AND (extra_json IS NULL OR extra_json NOT LIKE '%\"external_ids\"%')"
                 )
+                q_params = [lib_id, limit_val] if limit_val > 0 else [lib_id]
                 targets = conn.execute(
                     f"""
-                    SELECT id, COALESCE(NULLIF(title, ''), name), isbn, series_id
+                    SELECT id, COALESCE(NULLIF(title, ''), name), name, series, isbn, series_id
                     FROM items
                     WHERE library_id = ? {where_extra}
                     ORDER BY id ASC
-                    LIMIT ?;
+                    {limit_sql};
                     """,
-                    (lib_id, args.limit),
+                    q_params,
                 ).fetchall()
 
         if not targets:
@@ -203,7 +227,7 @@ def run_enrich_cli(
         matched = 0
         applied = 0
         warned_errors: set[str] = set()
-        for tid, title, isbn, parent_sid in targets:
+        for tid, title, item_name, item_series, isbn, parent_sid in targets:
             if args.target == "series":
                 m_isbns, m_authors, m_alts = _series_member_hints(conn, int(tid))
                 search_target = "series"
@@ -211,7 +235,9 @@ def run_enrich_cli(
             else:
                 m_isbns = [str(isbn)] if isbn else []
                 m_authors = _item_author_hints(conn, int(tid))
-                m_alts = []
+                m_alts = _build_item_alt_queries(
+                    str(title), str(item_name or ""), str(item_series or "")
+                )
                 search_target = "item"
                 rdb_sid = series_rdb_map.get(int(parent_sid)) if parent_sid is not None else None
 
@@ -277,11 +303,14 @@ def run_enrich_cli(
                     commit=False,
                 )
             applied += 1
-            if applied % 100 == 0:
+            uncommitted += 1
+            if uncommitted >= 100:
                 conn.commit()
+                uncommitted = 0
 
-        if applied > 0:
+        if uncommitted > 0:
             conn.commit()
+            uncommitted = 0
 
         dt = time.monotonic() - t0
         print(
@@ -289,4 +318,7 @@ def run_enrich_cli(
             f"matched={matched:,}, applied={applied:,}."
         )
     finally:
+        if uncommitted > 0:
+            with contextlib.suppress(sqlite3.Error):
+                conn.commit()
         conn.close()

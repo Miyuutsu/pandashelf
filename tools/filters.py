@@ -82,17 +82,6 @@ def collect_gallery_tags(gdict: dict[str, Any], rel_tags: set[str] | None = None
 class GalleryFilter:
     """Evaluates galleries against global [filters] and [filters.categories.<Cat>] overrides."""
 
-    _RULE_KEYS = (
-        "required_any_tags",
-        "required_all_tags",
-        "exclude_any_tags",
-        "exclude_all_tags",
-        "exclude_gids",
-        "require_any_language",
-        "allow_expunged",
-        "allow_removed",
-    )
-
     def __init__(self, filter_cfg: dict[str, Any] | None = None):
         cfg = dict(filter_cfg or {})
         raw_inc = cfg.get("include_categories") or []
@@ -146,7 +135,8 @@ class GalleryFilter:
         if not rules["allow_removed"] and gdict.get("removed"):
             return False, "gallery_removed"
 
-        expanded = _expand_gallery_tags(tags)
+        norm_tags = {str(t).strip().lower() for t in tags if str(t).strip()}
+        expanded = _expand_gallery_tags(norm_tags)
 
         if rules["exclude_any_tags"] and (expanded & rules["exclude_any_tags"]):
             return False, "excluded_any_tag"
@@ -162,7 +152,7 @@ class GalleryFilter:
             return False, "missing_required_all_tags"
 
         if rules["require_any_language"]:
-            lang_tags = {t for t in tags if t.startswith("language:")}
+            lang_tags = {t for t in norm_tags if t.startswith("language:")}
             if not (lang_tags & rules["require_any_language"]):
                 return False, f"lang_fail:{cat or 'global'}"
 

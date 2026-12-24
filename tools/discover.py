@@ -1,5 +1,6 @@
 """Resumable, rate-limited E-Hentai / ExHentai search discovery into a standalone SQLite DB."""
 
+import contextlib
 import hashlib
 import html
 import json
@@ -163,7 +164,7 @@ def _init_discover_db(db_path: str) -> sqlite3.Connection:
 def _compute_f_cats(config: dict[str, Any], dcfg: dict[str, Any], args: Any) -> int:
     if args.all_categories:
         return 0
-    if isinstance(args.f_cats, int) and args.f_cats > 0:
+    if args.f_cats is not None:
         return max(0, min(ALL_CATS_MASK, int(args.f_cats)))
     cfg_fcats = dcfg.get("f_cats")
     if isinstance(cfg_fcats, int) and cfg_fcats > 0:
@@ -350,8 +351,8 @@ def _compile_filter_jobs(
     if not has_any_rule:
         return []
 
-    # Explicit --f-cats (>0) / --all-categories overrides category splitting
-    if (isinstance(args.f_cats, int) and args.f_cats > 0) or args.all_categories:
+    # Explicit --f-cats / --all-categories overrides category splitting
+    if args.f_cats is not None or args.all_categories:
         forced_fcats = _compute_f_cats(config, dcfg, args)
         return [
             ("filters", q, forced_fcats, omitted)
@@ -777,23 +778,29 @@ def _print_discover_status(db_path: str) -> None:
         print(f"Discover DB not created yet: {db_path}")
         return
     conn = open_master_ro(db_path)
-    g_cnt = int(conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0])
-    t_cnt = int(conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0])
-    pend = int(
-        conn.execute("SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;").fetchone()[0]
-    )
-    errs = int(
-        conn.execute("SELECT COUNT(*) FROM discover_candidates WHERE fetched < 0;").fetchone()[0]
-    )
-    q_rows = conn.execute(
-        """
-        SELECT site, query_text, f_cats, only_torrents, backfill_done,
-               next_cursor, high_water_gid, lowest_gid, pages_fetched, gids_found
-        FROM discover_queries
-        ORDER BY updated_at DESC;
-        """
-    ).fetchall()
-    conn.close()
+    try:
+        g_cnt = int(conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0])
+        t_cnt = int(conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0])
+        pend = int(
+            conn.execute("SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;").fetchone()[
+                0
+            ]
+        )
+        errs = int(
+            conn.execute("SELECT COUNT(*) FROM discover_candidates WHERE fetched < 0;").fetchone()[
+                0
+            ]
+        )
+        q_rows = conn.execute(
+            """
+            SELECT site, query_text, f_cats, only_torrents, backfill_done,
+                   next_cursor, high_water_gid, lowest_gid, pages_fetched, gids_found
+            FROM discover_queries
+            ORDER BY updated_at DESC;
+            """
+        ).fetchall()
+    finally:
+        conn.close()
 
     print("=" * 72)
     print(f"Discover DB: {db_path}")
@@ -815,6 +822,32 @@ def _print_discover_status(db_path: str) -> None:
         tag = f" ({', '.join(extra)})" if extra else ""
         print(f"  [{site}] {qtxt or '(all)'}{tag}")
         print(f"      state={state} | pages={pages:,} | gids={gfound:,} | high={hw} | low={low}")
+
+
+def _read_query_state(
+    conn: sqlite3.Connection | None, qkey: str
+) -> tuple[str, int, int, bool, int, int]:
+    if conn is None:
+        return "", 0, 0, False, 0, 0
+    with contextlib.suppress(sqlite3.Error):
+        qrow = conn.execute(
+            """
+            SELECT next_cursor, high_water_gid, lowest_gid, backfill_done, pages_fetched, gids_found
+            FROM discover_queries
+            WHERE query_key = ?;
+            """,
+            (qkey,),
+        ).fetchone()
+        if qrow:
+            return (
+                str(qrow[0]),
+                int(qrow[1]),
+                int(qrow[2]),
+                bool(qrow[3]),
+                int(qrow[4]),
+                int(qrow[5]),
+            )
+    return "", 0, 0, False, 0, 0
 
 
 def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
@@ -876,7 +909,42 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         if args.stop_after_known is not None
         else int(dcfg.get("stop_after_known", 25))
     )
-    until_gid = int(args.until_gid or dcfg.get("until_gid", 0))
+    until_gid = int(args.until_gid) if args.until_gid is not None else int(dcfg.get("until_gid", 0))
+
+    # Dry-run never creates or writes eh_discover.sqlite
+    if args.dry_run:
+        ro_disc = open_master_ro(out_db) if os.path.isfile(out_db) else None
+        try:
+            for q_label, q_text, q_fcats, omitted_exc in query_jobs:
+                qkey = _make_query_key(site, q_text, q_fcats, only_torrents)
+                saved_cursor, _hw, _low, backfill_done, _pf, _gf = (
+                    ("", 0, 0, False, 0, 0)
+                    if args.reset_cursor
+                    else _read_query_state(ro_disc, qkey)
+                )
+                if args.from_top:
+                    mode, cursor = "top_refresh", ""
+                elif backfill_done:
+                    mode, cursor = "incremental", ""
+                else:
+                    mode, cursor = "backfill", saved_cursor
+                first_url = _build_search_url(
+                    site, q_text, f_cats=q_fcats, only_torrents=only_torrents, next_cursor=cursor
+                )
+                omit_note = (
+                    f" | {omitted_exc} exclude(s) deferred to local [filters]"
+                    if omitted_exc
+                    else ""
+                )
+                print(
+                    f"\n[*] Query [{site}] ({mode}, {q_label}): {q_text!r} "
+                    f"| f_cats={q_fcats} | only_torrents={only_torrents}{omit_note}"
+                )
+                print(f"    [DRY-RUN] Would fetch: {first_url}")
+        finally:
+            if ro_disc is not None:
+                ro_disc.close()
+        return
 
     dconn = _init_discover_db(out_db)
     eh_conn = open_master_ro(paths.eh_db) if (paths.eh_db and os.path.isfile(paths.eh_db)) else None
@@ -911,7 +979,7 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             return
 
         # Finish any leftover candidates from an interrupted earlier run before paging new HTML
-        if not args.no_gdata and not args.dry_run:
+        if not args.no_gdata:
             leftover = int(
                 dconn.execute(
                     "SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;"
@@ -932,25 +1000,13 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 break
 
             qkey = _make_query_key(site, q_text, q_fcats, only_torrents)
-            if args.reset_cursor and not args.dry_run:
+            if args.reset_cursor:
                 dconn.execute("DELETE FROM discover_queries WHERE query_key = ?;", (qkey,))
                 dconn.commit()
 
-            qrow = dconn.execute(
-                """
-                SELECT next_cursor, high_water_gid, lowest_gid, backfill_done, pages_fetched, gids_found
-                FROM discover_queries
-                WHERE query_key = ?;
-                """,
-                (qkey,),
-            ).fetchone()
-
-            saved_cursor = str(qrow[0]) if qrow else ""
-            high_water = int(qrow[1]) if qrow else 0
-            lowest_gid = int(qrow[2]) if qrow else 0
-            backfill_done = bool(qrow[3]) if qrow else False
-            pages_fetched = int(qrow[4]) if qrow else 0
-            gids_found = int(qrow[5]) if qrow else 0
+            saved_cursor, high_water, lowest_gid, backfill_done, pages_fetched, gids_found = (
+                _read_query_state(dconn, qkey)
+            )
 
             # Decide starting cursor & mode
             if args.from_top:
@@ -963,13 +1019,6 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 mode = "backfill"
                 cursor = saved_cursor
 
-            first_url = _build_search_url(
-                site,
-                q_text,
-                f_cats=q_fcats,
-                only_torrents=only_torrents,
-                next_cursor=cursor,
-            )
             omit_note = (
                 f" | {omitted_exc} exclude(s) deferred to local [filters]" if omitted_exc else ""
             )
@@ -977,9 +1026,6 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 f"\n[*] Query [{site}] ({mode}, {q_label}): {q_text!r} "
                 f"| f_cats={q_fcats} | only_torrents={only_torrents}{omit_note}"
             )
-            if args.dry_run:
-                print(f"    [DRY-RUN] Would fetch: {first_url}")
-                continue
 
             consec_known = 0
             pages_this_q = 0
@@ -1087,6 +1133,11 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         backfill_done = True
                         saved_cursor = ""
 
+                # In incremental/top_refresh, only advance high_water_gid once we connect to
+                # the previous boundary (or reach the final page) so partial runs never skip gaps.
+                can_advance_hw = mode == "backfill" or hit_boundary or not next_cursor
+                persisted_hw = session_top_gid if can_advance_hw else high_water
+
                 dconn.execute(
                     """
                     INSERT INTO discover_queries (
@@ -1114,7 +1165,7 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         q_fcats,
                         1 if only_torrents else 0,
                         saved_cursor,
-                        session_top_gid,
+                        persisted_hw,
                         lowest_gid,
                         1 if backfill_done else 0,
                         pages_fetched,
@@ -1162,7 +1213,7 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                     time.sleep(sleep_s)
 
         # Flush any remaining <25 pending candidates at end of session
-        if not args.no_gdata and not args.dry_run and not stop_requested:
+        if not args.no_gdata and not stop_requested:
             ok_c, tor_c, _ = _enrich_pending_candidates(
                 dconn,
                 api_delay=api_delay,
@@ -1180,11 +1231,10 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             eh_conn.close()
         dconn.close()
 
-    if not args.dry_run:
-        print(
-            f"\n[✓] Discover session ended -> {out_db}\n"
-            f"    pages={total_pages:,} | new_candidates={total_new_cands:,} | "
-            f"enriched={total_enriched:,} | torrents={total_tors:,}\n"
-            f"    Merge into eh_database.sqlite when ready:\n"
-            f'      uv run pandashelf_cli.py db-merge --sqlite "{out_db}"'
-        )
+    print(
+        f"\n[✓] Discover session ended -> {out_db}\n"
+        f"    pages={total_pages:,} | new_candidates={total_new_cands:,} | "
+        f"enriched={total_enriched:,} | torrents={total_tors:,}\n"
+        f"    Merge into eh_database.sqlite when ready:\n"
+        f'      uv run pandashelf_cli.py db-merge --sqlite "{out_db}"'
+    )

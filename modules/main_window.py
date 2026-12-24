@@ -21,7 +21,7 @@ from modules.config import (
     resolve_paths,
     save_config,
 )
-from modules.database import init_local_db
+from modules.database import init_local_db, sync_libraries_table
 from modules.indexer import IndexerThread
 from modules.metadata_dialogs import (
     EditMetadataDialog,
@@ -109,6 +109,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if local_parent:
             os.makedirs(local_parent, exist_ok=True)
         self.conn = init_local_db(self.paths.local_db)
+        sync_libraries_table(self.conn, self.libraries)
 
         self.thumb_mgr = ThumbnailManager(self.paths.thumb_cache_dir)
         self.thumb_mgr.thumb_ready.connect(self._on_thumb_ready)
@@ -1656,23 +1657,32 @@ class MainWindow(QtWidgets.QMainWindow):
         for tok in self._parse_search_tokens(self.search_input.text()):
             neg = tok.startswith("-") and len(tok) > 1
             term = tok[1:] if neg else tok
-            like = f"%{term.lower()}%"
-            if term.lower().startswith("source:"):
+            low = term.lower()
+            like = f"%{low}%"
+            if low.startswith("source:"):
                 expr = "lower(i.source) LIKE ?"
-                tparams: list[Any] = [f"%{term[7:].lower()}%"]
+                tparams: list[Any] = [f"%{low[7:]}%"]
+            elif low.startswith("isbn:"):
+                expr = "lower(i.isbn) LIKE ?"
+                tparams = [f"%{low[5:]}%"]
             elif term.isdigit() and len(term) <= 18:
-                expr = "(i.source_id = ? OR i.gid = ? OR lower(i.title) LIKE ? OR lower(i.name) LIKE ?)"
-                tparams = [term, int(term), like, like]
+                expr = (
+                    "(i.source_id = ? OR i.gid = ? OR lower(i.title) LIKE ? "
+                    "OR lower(i.name) LIKE ? OR lower(i.isbn) LIKE ?)"
+                )
+                tparams = [term, int(term), like, like, like]
             elif ":" in term:
                 expr = "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.full_tag LIKE ?)"
                 tparams = [like]
             else:
                 expr = (
                     "(lower(i.title) LIKE ? OR lower(i.alt_title) LIKE ? "
-                    "OR lower(i.series) LIKE ? OR lower(i.name) LIKE ? OR EXISTS ("
+                    "OR lower(i.series) LIKE ? OR lower(i.name) LIKE ? "
+                    "OR lower(i.artists_text) LIKE ? OR lower(i.publisher) LIKE ? "
+                    "OR lower(i.isbn) LIKE ? OR EXISTS ("
                     "SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.full_tag LIKE ?))"
                 )
-                tparams = [like, like, like, like, like]
+                tparams = [like, like, like, like, like, like, like, like]
             clauses.append(f"NOT {expr}" if neg else expr)
             params.extend(tparams)
 
@@ -1879,6 +1889,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     include_tags=sorted(self.include_tags),
                     exclude_tags=sorted(self.exclude_tags),
                     fav_only=self.chk_fav_only.isChecked(),
+                    fav_folder_id=self._active_fav_folder_id(),
                     include_hidden=self.chk_show_hidden.isChecked(),
                     sort=sort_key,
                     limit=limit,
@@ -1973,7 +1984,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sort_map = {
             "Posted (Newest)": "i.posted DESC, i.id DESC",
             "Posted (Oldest)": "i.posted ASC, i.id ASC",
-            "Recently Added": "i.id DESC",
+            "Recently Added": "i.mtime_ns DESC, i.id DESC",
             "Rating (High)": "i.rating DESC, i.posted DESC",
             "Size (Largest)": "i.size_bytes DESC",
             "Size (Smallest)": "i.size_bytes ASC",
@@ -1998,10 +2009,14 @@ class MainWindow(QtWidgets.QMainWindow):
             SELECT i.id, i.library_id, i.rel_path, i.name, i.is_dir, i.size_bytes, i.fingerprint,
                    i.source, i.source_id, i.gid, i.token,
                    i.title, i.alt_title, i.series, i.volume, i.number,
-                   i.category, i.summary, i.language_iso, i.rtl, i.age_rating,
+                   i.category, i.summary, i.publisher, i.isbn, i.language_iso, i.rtl, i.age_rating,
                    i.posted, i.rating, i.filecount, i.artists_text, i.urls_json,
                    CASE WHEN ufav.item_id IS NOT NULL THEN 1 ELSE 0 END,
-                   COALESCE(uf.hidden, 0), COALESCE(uf.last_page, 0),
+                   COALESCE(uf.hidden, 0),
+                   CASE
+                       WHEN rp.page IS NOT NULL AND rp.page > 0 THEN rp.page - 1
+                       ELSE COALESCE(uf.last_page, 0)
+                   END,
                    COALESCE(i.media_type, 'comic'),
                    COALESCE(rp.progress_pct, 0.0), COALESCE(rp.completed, 0),
                    ufav.folder_id, COALESCE(ff.name, '')
@@ -2034,6 +2049,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "number",
             "category",
             "summary",
+            "publisher",
+            "isbn",
             "language_iso",
             "rtl",
             "age_rating",
@@ -2453,6 +2470,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if frow:
                 item_copy["hidden"], item_copy["last_page"] = frow
             uid = self._local_user_id()
+            rp_row = self.conn.execute(
+                "SELECT page FROM reading_progress WHERE user_id = ? AND item_id = ?;",
+                (uid, int(item_copy["id"])),
+            ).fetchone()
+            if rp_row and int(rp_row[0] or 0) > 0:
+                item_copy["last_page"] = int(rp_row[0]) - 1
             fav_row = self.conn.execute(
                 """
                 SELECT ufav.folder_id, COALESCE(ff.name, '')
@@ -2725,20 +2748,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if (hid_int == 1 and not self.chk_show_hidden.isChecked()) or left_fav_filter:
             self.refresh_results()
 
-    def _on_viewer_flags_changed(self, rel_path: str, fav: int, hid: int) -> None:
-        row_idx = self.model.find_row_by_rel(rel_path)
-        row = self.model.get_row(row_idx) if row_idx >= 0 else None
-        if row is not None:
-            upd_fav = int(fav) != int(row.get("favorite") or 0)
-            upd_hid = int(hid) != int(row.get("hidden") or 0)
-        else:
-            upd_fav = True
-            upd_hid = True
+    def _on_viewer_flags_changed(self, rel_path: str, fav: int, hid: int, changed: str) -> None:
+        upd_fav = changed == "favorite"
+        upd_hid = changed == "hidden"
         self._persist_flags(
             rel_path,
             fav,
             hid,
-            folder_id=0 if (upd_fav and fav) else None,
+            folder_id=None,
             update_fav=upd_fav,
             update_hidden=upd_hid,
         )
@@ -2796,15 +2813,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         # Mirror Local Qt reads into reading_progress (1-based) so Web/OPDS Continue Reading stays in sync
-        urow = self.conn.execute(
-            """
-            SELECT id FROM users
-            WHERE is_active = 1
-            ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, id ASC
-            LIMIT 1;
-            """
-        ).fetchone()
-        uid = int(urow[0]) if urow else 1
+        uid = self._local_user_id()
         now = int(time.time())
         rp_rows: list[tuple[Any, ...]] = []
         for rel, page_idx in batch:
@@ -2847,7 +2856,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._info_item["rel_path"],
                 next_fav,
                 int(self._info_item["hidden"]),
-                folder_id=0 if next_fav else None,
+                folder_id=None,
                 update_fav=True,
                 update_hidden=False,
             )
@@ -2871,7 +2880,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 row["rel_path"],
                 next_fav,
                 int(row["hidden"]),
-                folder_id=0 if next_fav else None,
+                folder_id=None,
                 update_fav=True,
                 update_hidden=False,
             )
@@ -2928,6 +2937,7 @@ class MainWindow(QtWidgets.QMainWindow):
             provs,
             conn=None if self._is_remote() else self.conn,
             remote_client=self.remote_client if self._is_remote() else None,
+            ranobedb_path=self.paths.ranobedb_db,
             parent=self,
         )
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
@@ -3060,7 +3070,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 row["rel_path"],
                 next_fav,
                 int(row["hidden"]),
-                folder_id=0 if next_fav else None,
+                folder_id=None,
                 update_fav=True,
                 update_hidden=False,
             )
@@ -3083,14 +3093,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.pregen_thread and self.pregen_thread.isRunning():
             self.pregen_thread.cancel()
             self.pregen_thread.wait(2000)
-        for w in list(self._viewer_windows.values()):
-            w.close()
-        for v in list(self._viewer_tabs.values()):
-            v.cleanup()
-        if self.indexer and self.indexer.isRunning():
-            self.indexer.cancel()
-            self.indexer.wait(2000)
-        self.thumb_mgr.shutdown()
         for timer in (
             self._search_timer,
             self._facet_timer,
@@ -3099,10 +3101,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self._last_page_timer,
         ):
             timer.stop()
+        self._flush_last_pages()
+        for w in list(self._viewer_windows.values()):
+            w.close()
+        for v in list(self._viewer_tabs.values()):
+            v.cleanup()
+        if self.indexer and self.indexer.isRunning():
+            self.indexer.cancel()
+            self.indexer.wait(2000)
+        self.thumb_mgr.shutdown()
         if self._config_save_timer.isActive():
             self._config_save_timer.stop()
             self._save_current_config()
-        self._flush_last_pages()
         if self._remote_tmp_dir and os.path.isdir(self._remote_tmp_dir):
             shutil.rmtree(self._remote_tmp_dir, ignore_errors=True)
         self.conn.close()

@@ -545,8 +545,8 @@ def sync_library_series(
             sid = int(existing[0])
             locks = series_locks.get(sid, set())
             member_ids = {m[0] for m in members}
-            new_title = existing[1] if "title" in locks else s_title
-            new_sort = existing[2] if "sort_title" in locks else sort_title
+            new_title = str(existing[1]) if "title" in locks else s_title
+            new_sort = str(existing[2]) if "sort_title" in locks else _make_sort_title(new_title)
             new_alt = existing[3] if ("alt_title" in locks or not alt_title) else alt_title
             new_sum = existing[4] if ("summary" in locks or not summary) else summary
             new_pub = existing[5] if ("publisher" in locks or not publisher) else publisher
@@ -611,6 +611,10 @@ def sync_library_series(
         for i in range(0, len(orphan_sids), 900):
             chunk = orphan_sids[i : i + 900]
             qm = ",".join("?" for _ in chunk)
+            cur.execute(
+                f"DELETE FROM metadata_locks WHERE entity_type = 'series' AND entity_id IN ({qm});",
+                chunk,
+            )
             cur.execute(f"DELETE FROM series WHERE id IN ({qm});", chunk)
 
 
@@ -741,6 +745,7 @@ def index_libraries(
         total_quarantined = 0
         total_ignored = 0
         used_providers: list[str] = []
+        cross_lib_removed_by_fp: dict[str, dict[str, Any]] = {}
 
         for lib in target_libs:
             if cancelled():
@@ -771,6 +776,18 @@ def index_libraries(
 
             emit(f"[{lib.name}] Scanning {lib.root_dir}...")
             raw_entries = _discover_library_entries(lib, paths)
+
+            prev_count = int(
+                lcur.execute(
+                    "SELECT COUNT(*) FROM items WHERE library_id = ?;", (lib_id,)
+                ).fetchone()[0]
+            )
+            if not raw_entries and prev_count > 0 and not force_full:
+                emit(
+                    f"[{lib.name}] Warning: directory is empty (possible unmounted drive) while "
+                    f"{prev_count:,} items are indexed; skipping deletion. Pass --force to clear."
+                )
+                continue
 
             existing: dict[str, tuple[int, int, str, str]] = {}
             if not force_full:
@@ -804,6 +821,7 @@ def index_libraries(
                 for rrel, info in removed_state_by_rel.items():
                     if info["fingerprint"]:
                         removed_by_fp[info["fingerprint"]] = rrel
+                        cross_lib_removed_by_fp[info["fingerprint"]] = info
 
                 removed_ids = [r[0] for r in removed_rows]
                 for i in range(0, len(removed_ids), 900):
@@ -925,23 +943,31 @@ def index_libraries(
                 local_conn.commit()
                 continue
 
-            # Match newly added items to removed items (same fingerprint or same-dir stem after repack)
+            # Match newly added items to removed items (same fingerprint, cross-library move, or repack stem)
             migrated_from: dict[str, dict[str, Any]] = {}
-            if removed_state_by_rel:
+            if removed_state_by_rel or cross_lib_removed_by_fp:
                 new_stem_counts: dict[tuple[str, str], int] = defaultdict(int)
                 for it in disk_items:
                     new_stem_counts[_rel_dir_stem(it.rel_path, it.is_dir)] += 1
 
                 for it in disk_items:
-                    matched_old_rel = ""
                     if it.fingerprint and it.fingerprint in removed_by_fp:
                         matched_old_rel = removed_by_fp.pop(it.fingerprint)
-                    else:
-                        dstem = _rel_dir_stem(it.rel_path, it.is_dir)
-                        if new_stem_counts[dstem] == 1 and dstem in removed_unique_stems:
-                            matched_old_rel = removed_unique_stems.pop(dstem)
-                    if matched_old_rel and matched_old_rel in removed_state_by_rel:
-                        migrated_from[it.rel_path] = removed_state_by_rel.pop(matched_old_rel)
+                        cross_lib_removed_by_fp.pop(it.fingerprint, None)
+                        if matched_old_rel in removed_state_by_rel:
+                            migrated_from[it.rel_path] = removed_state_by_rel.pop(matched_old_rel)
+                        continue
+                    if it.fingerprint and it.fingerprint in cross_lib_removed_by_fp:
+                        migrated_from[it.rel_path] = cross_lib_removed_by_fp.pop(it.fingerprint)
+                        continue
+                    dstem = _rel_dir_stem(it.rel_path, it.is_dir)
+                    if new_stem_counts[dstem] == 1 and dstem in removed_unique_stems:
+                        matched_old_rel = removed_unique_stems.pop(dstem)
+                        if matched_old_rel in removed_state_by_rel:
+                            old_info = removed_state_by_rel.pop(matched_old_rel)
+                            if old_info["fingerprint"]:
+                                cross_lib_removed_by_fp.pop(old_info["fingerprint"], None)
+                            migrated_from[it.rel_path] = old_info
 
             # Carry over user_flags across renamed/moved files via fingerprint
             if want_fp:
@@ -1129,13 +1155,17 @@ def index_libraries(
 
                     with contextlib.suppress(ValueError, TypeError):
                         prev_extra = json.loads(prev_extra_json)
-                        if (
-                            isinstance(prev_extra, dict)
-                            and isinstance(prev_extra.get("external_ids"), dict)
-                            and "external_ids" not in merged_extra
+                        if isinstance(prev_extra, dict) and isinstance(
+                            prev_extra.get("external_ids"), dict
                         ):
-                            merged_extra["external_ids"] = prev_extra["external_ids"]
-                            for info in prev_extra["external_ids"].values():
+                            cur_ext = merged_extra.get("external_ids")
+                            merged_ext = (
+                                {**prev_extra["external_ids"], **cur_ext}
+                                if isinstance(cur_ext, dict)
+                                else dict(prev_extra["external_ids"])
+                            )
+                            merged_extra["external_ids"] = merged_ext
+                            for info in merged_ext.values():
                                 u = (
                                     str(info.get("url") or "").strip()
                                     if isinstance(info, dict)

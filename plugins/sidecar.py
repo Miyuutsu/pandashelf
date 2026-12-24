@@ -8,10 +8,14 @@ import zipfile
 from datetime import UTC, datetime
 from typing import Any
 
-from modules.config import ZIP_EXTS
+from modules.config import BOOK_EXTS, ZIP_EXTS
 from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 EH_UPLOAD_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?")
+EH_URL_RE = re.compile(
+    r"https?://(?:e-hentai|exhentai)\.org/g/(\d+)/([0-9a-fA-F]+)/?",
+    re.IGNORECASE,
+)
 
 
 def _parse_galleryinfo_txt(text: str) -> MetadataRecord | None:
@@ -53,13 +57,28 @@ def _parse_galleryinfo_txt(text: str) -> MetadataRecord | None:
                     datetime.strptime(dt_str, "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp()
                 )
 
-    extra = {"uploader": fields["uploaded by"]} if fields.get("uploaded by") else {}
+    extra: dict[str, Any] = {"uploader": fields["uploaded by"]} if fields.get("uploaded by") else {}
+    urls: list[str] = []
+    source = "galleryinfo"
+    source_id = ""
+    raw_src = fields.get("source", "")
+    if raw_src.startswith(("http://", "https://")):
+        urls.append(raw_src)
+        eh_m = EH_URL_RE.search(raw_src)
+        if eh_m:
+            source = "ehentai"
+            source_id = eh_m.group(1)
+            extra["gid"] = int(eh_m.group(1))
+            extra["token"] = eh_m.group(2).lower()
+
     rec = MetadataRecord(
-        source="galleryinfo",
+        source=source,
+        source_id=source_id,
         title=fields.get("title", ""),
         category=fields.get("category", ""),
         summary="\n".join(summary_lines).strip(),
         posted=posted,
+        urls=urls,
         tags=tags,
         extra=extra,
     )
@@ -67,7 +86,10 @@ def _parse_galleryinfo_txt(text: str) -> MetadataRecord | None:
 
 
 def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
-    source = str(data.get("category") or data.get("extractor") or "sidecar").lower()
+    raw_source = str(data.get("category") or data.get("extractor") or "sidecar").lower()
+    is_eh = raw_source in ("exhentai", "ehentai", "e-hentai")
+    source = "ehentai" if is_eh else raw_source
+
     title = str(data.get("title") or data.get("title_en") or data.get("filename") or "")
     alt_title = str(data.get("title_jpn") or data.get("title_ja") or "")
     if alt_title == title:
@@ -77,17 +99,22 @@ def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
         data.get("gallery_id") or data.get("gid") or data.get("id") or data.get("post_id") or ""
     )
 
+    extra: dict[str, Any] = {}
     urls: list[str] = []
     for k in ("url", "gallery_url", "post_url", "source"):
         val = data.get(k)
         if isinstance(val, str) and val.startswith(("http://", "https://")) and val not in urls:
             urls.append(val)
-    if source in ("exhentai", "ehentai", "e-hentai") and source_id and data.get("gallery_token"):
-        tok = data["gallery_token"]
-        urls = [
-            f"https://e-hentai.org/g/{source_id}/{tok}/",
-            f"https://exhentai.org/g/{source_id}/{tok}/",
-        ]
+    if is_eh and source_id:
+        if source_id.isdigit():
+            extra["gid"] = int(source_id)
+        tok = str(data.get("gallery_token") or data.get("token") or "").strip().lower()
+        if tok:
+            extra["token"] = tok
+            urls = [
+                f"https://e-hentai.org/g/{source_id}/{tok}/",
+                f"https://exhentai.org/g/{source_id}/{tok}/",
+            ]
 
     tags: set[tuple[str, str]] = set()
     raw_tags = data.get("tags")
@@ -117,12 +144,15 @@ def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
             break
         if isinstance(val, str) and val:
             with contextlib.suppress(ValueError):
-                posted = int(datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp())
+                dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                posted = int(dt.timestamp())
                 break
 
     cat = str(data.get("gallery_category") or data.get("subcategory") or "")
-    if not cat and source not in ("sidecar",):
-        cat = source.capitalize()
+    if not cat and raw_source not in ("sidecar",):
+        cat = raw_source.capitalize()
 
     raw_rating = data.get("rating")
     rating = 0.0
@@ -142,7 +172,7 @@ def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
         pv = data.get(pk)
         if pv is not None:
             with contextlib.suppress(TypeError, ValueError):
-                page_count = int(pv)
+                page_count = max(0, int(pv))
                 break
 
     rec = MetadataRecord(
@@ -159,6 +189,7 @@ def _parse_gallery_dl_json(data: dict[str, Any]) -> MetadataRecord | None:
         age_rating=age_rating,
         urls=urls,
         tags=tags,
+        extra=extra,
     )
     return rec if rec.has_data() else None
 
@@ -200,8 +231,10 @@ class Provider(MetadataProvider):
                             return rec
             return None
 
-        # 3. Check inside .zip/.cbz
+        # 3. Check inside .zip/.cbz (skip books so EPUBs aren't opened unnecessarily)
         ext = os.path.splitext(item.abs_path)[1].lower()
+        if ext in BOOK_EXTS:
+            return None
         if ext in ZIP_EXTS or zipfile.is_zipfile(item.abs_path):
             with contextlib.suppress(Exception), zipfile.ZipFile(item.abs_path, "r") as zf:
                 names = zf.namelist()

@@ -202,7 +202,7 @@ class LibraryThumbView(QtWidgets.QListView):
 
 
 class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
-    """Draws cover thumbnails with aspect-ratio preservation, badges, and 2-line captions."""
+    """Draws cover thumbnails with HiDPI aspect-ratio scaling, badges, and 2-line captions."""
 
     def __init__(
         self,
@@ -216,7 +216,7 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
         self.paths = paths
         self.libraries = libraries
         self.card_w = 180
-        self._scaled_cache: OrderedDict[tuple[str, int], QtGui.QPixmap] = OrderedDict()
+        self._scaled_cache: OrderedDict[tuple[str, int, float], QtGui.QPixmap] = OrderedDict()
 
     def set_card_width(self, w: int) -> None:
         new_w = max(110, min(340, w))
@@ -257,7 +257,9 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
         img_h = int(self.card_w * 1.33)
         img_rect = QtCore.QRect(rect.left() + 4, rect.top() + 4, rect.width() - 8, img_h)
 
-        cache_key = (row["rel_path"], self.card_w)
+        dev = painter.device()
+        dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
+        cache_key = (row["rel_path"], self.card_w, round(dpr, 2))
         scaled = self._scaled_cache.get(cache_key)
         if scaled is not None:
             self._scaled_cache.move_to_end(cache_key)
@@ -265,18 +267,25 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
             abs_p = resolve_library_path(self.paths, row["rel_path"], self.libraries)
             pix = self.thumb_mgr.get_pixmap(row["id"], row["rel_path"], abs_p)
             if pix and not pix.isNull():
+                phys_size = QtCore.QSize(
+                    max(1, int(round(img_rect.width() * dpr))),
+                    max(1, int(round(img_rect.height() * dpr))),
+                )
                 scaled = pix.scaled(
-                    img_rect.size(),
+                    phys_size,
                     QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                     QtCore.Qt.TransformationMode.SmoothTransformation,
                 )
+                scaled.setDevicePixelRatio(dpr)
                 self._scaled_cache[cache_key] = scaled
                 while len(self._scaled_cache) > 400:
                     self._scaled_cache.popitem(last=False)
 
         if scaled is not None and not scaled.isNull():
-            px = img_rect.left() + (img_rect.width() - scaled.width()) // 2
-            py = img_rect.top() + (img_rect.height() - scaled.height()) // 2
+            log_w = int(round(scaled.width() / dpr))
+            log_h = int(round(scaled.height() / dpr))
+            px = img_rect.left() + (img_rect.width() - log_w) // 2
+            py = img_rect.top() + (img_rect.height() - log_h) // 2
             painter.drawPixmap(px, py, scaled)
         else:
             painter.setPen(QtGui.QColor(145, 145, 155))
@@ -299,9 +308,9 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
             p_rect = QtCore.QRect(img_rect.right() - 46, badge_y, 42, 18)
             painter.fillRect(p_rect, QtGui.QColor(0, 0, 0, 165))
             painter.setPen(QtGui.QColor(235, 235, 240))
-            f = painter.font()
-            f.setPointSize(8)
-            painter.setFont(f)
+            bf = QtGui.QFont(option.font)
+            bf.setPointSize(8)
+            painter.setFont(bf)
             painter.drawText(p_rect, QtCore.Qt.AlignmentFlag.AlignCenter, p_text)
 
         pct = float(row.get("progress_pct") or 0.0)
@@ -331,9 +340,9 @@ class ThumbItemDelegate(QtWidgets.QStyledItemDelegate):
             rect.width() - 10,
             rect.bottom() - img_rect.bottom() - 6,
         )
-        f = option.font
-        f.setPointSize(9)
-        painter.setFont(f)
+        tf = QtGui.QFont(option.font)
+        tf.setPointSize(9)
+        painter.setFont(tf)
         painter.setPen(
             QtGui.QColor(140, 140, 150) if row["hidden"] else option.palette.text().color()
         )

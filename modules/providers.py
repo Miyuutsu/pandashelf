@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import inspect
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -178,6 +179,7 @@ class MetadataProvider:
     """Base interface implemented by plugins under ./plugins/."""
 
     name: str = ""
+    is_enricher: bool = False
 
     def __init__(self, paths: AppPaths, config: dict[str, Any]):
         self.paths = paths
@@ -192,6 +194,10 @@ class MetadataProvider:
     def resolve(self, item: DiskItem) -> MetadataRecord | None:
         return None
 
+    def enrich(self, item: DiskItem, existing: MetadataRecord | None) -> MetadataRecord | None:
+        """Optional post-resolve enrichment hook for plugins with is_enricher = True."""
+        return None
+
     def close(self) -> None:
         """Optional cleanup hook executed after the batch finishes."""
 
@@ -201,7 +207,12 @@ def _load_plugin_class(plugin_file: str, module_key: str) -> type[MetadataProvid
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[module_key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(module_key, None)
+        raise
 
     explicit = getattr(mod, "Provider", None)
     if inspect.isclass(explicit) and issubclass(explicit, MetadataProvider):

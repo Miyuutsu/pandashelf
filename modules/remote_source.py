@@ -4,6 +4,7 @@ import contextlib
 import os
 import shutil
 import tempfile
+import threading
 from typing import Any
 
 from modules.archives import _decode_image_bytes
@@ -11,7 +12,7 @@ from modules.remote_client import RemoteClient, RemoteClientError
 
 
 class RemoteGallerySource:
-    """Streams pages from a remote pandashelf.py server for ViewerWidget."""
+    """Thread-safe adapter streaming pages from a remote pandashelf.py server for ViewerWidget."""
 
     def __init__(
         self,
@@ -26,6 +27,8 @@ class RemoteGallerySource:
         self.media_type = (media_type or "comic").lower()
         self.entries: list[dict[str, Any]] = []
         self.error: str | None = None
+        self._lock = threading.Lock()
+        self._closed = False
         self._tmp_dir: str | None = None
         self._downloaded_item: str | None = None
         self._materialized_pages: dict[int, str] = {}
@@ -43,10 +46,11 @@ class RemoteGallerySource:
         for idx, p in enumerate(raw_pages):
             name = str(p.get("name") or f"Page {idx + 1}")
             is_vid = bool(p.get("is_video"))
-            if self.media_type == "pdf":
-                ext = ".jpg"
-            else:
-                ext = os.path.splitext(name)[1].lower() or ".png"
+            ext = (
+                ".jpg"
+                if self.media_type == "pdf"
+                else (os.path.splitext(name)[1].lower() or ".png")
+            )
             self.entries.append(
                 {
                     "index": int(p.get("index", idx)),
@@ -57,7 +61,7 @@ class RemoteGallerySource:
                 }
             )
 
-    def _ensure_tmp_dir(self) -> str:
+    def _ensure_tmp_dir_locked(self) -> str:
         if not self._tmp_dir or not os.path.isdir(self._tmp_dir):
             self._tmp_dir = tempfile.mkdtemp(prefix=f"ps_remote_{self.item_id}_")
         return self._tmp_dir
@@ -66,19 +70,22 @@ class RemoteGallerySource:
         return len(self.entries)
 
     def read_raw_bytes(self, index: int) -> bytes:
-        if not (0 <= index < len(self.entries)):
-            return b""
+        with self._lock:
+            if self._closed or not (0 <= index < len(self.entries)):
+                return b""
+            remote_idx = int(self.entries[index]["index"])
         try:
-            return self.client.fetch_page_bytes(self.item_id, self.entries[index]["index"])
+            return self.client.fetch_page_bytes(self.item_id, remote_idx)
         except RemoteClientError:
             return b""
 
     def load_page(self, index: int, max_size: tuple[int, int] | None = None) -> dict[str, Any]:
         from modules.qt_compat import QtGui
 
-        if not (0 <= index < len(self.entries)):
-            return {"image": QtGui.QImage(), "kind": "image", "display": "", "index": index}
-        ent = self.entries[index]
+        with self._lock:
+            if self._closed or not (0 <= index < len(self.entries)):
+                return {"image": QtGui.QImage(), "kind": "image", "display": "", "index": index}
+            ent = self.entries[index]
         if ent["is_video"]:
             return {
                 "image": QtGui.QImage(),
@@ -96,38 +103,67 @@ class RemoteGallerySource:
         }
 
     def materialize_for_external(self, index: int) -> str:
-        if not (0 <= index < len(self.entries)):
-            return ""
-        cached = self._materialized_pages.get(index)
-        if cached and os.path.isfile(cached):
-            return cached
+        with self._lock:
+            if self._closed or not (0 <= index < len(self.entries)):
+                return ""
+            cached = self._materialized_pages.get(index)
+            if cached and os.path.isfile(cached):
+                return cached
+            ent = self.entries[index]
+            tmp_dir = self._ensure_tmp_dir_locked()
+
         raw = self.read_raw_bytes(index)
         if not raw:
             return ""
-        ent = self.entries[index]
         ext = ent["ext"] or ".bin"
-        dest = os.path.join(self._ensure_tmp_dir(), f"page_{index:05d}{ext}")
-        with contextlib.suppress(OSError):
-            with open(dest, "wb") as f:
+        dest = os.path.join(tmp_dir, f"page_{index:05d}{ext}")
+        tmp_file = f"{dest}.tmp.{threading.get_ident()}"
+        try:
+            with open(tmp_file, "wb") as f:
                 f.write(raw)
+            os.replace(tmp_file, dest)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_file)
+            return ""
+
+        with self._lock:
+            if self._closed:
+                with contextlib.suppress(OSError):
+                    os.remove(dest)
+                return ""
             self._materialized_pages[index] = dest
             return dest
-        return ""
 
     def download_item(self) -> str:
-        if self._downloaded_item and os.path.isfile(self._downloaded_item):
-            return self._downloaded_item
+        with self._lock:
+            if self._closed:
+                return ""
+            if self._downloaded_item and os.path.isfile(self._downloaded_item):
+                return self._downloaded_item
+            tmp_dir = self._ensure_tmp_dir_locked()
+
         path = self.client.download_item_to_file(
             self.item_id,
-            self._ensure_tmp_dir(),
+            tmp_dir,
             fallback_name=self.item_name,
         )
-        self._downloaded_item = path
-        return path
+        with self._lock:
+            if self._closed:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+                return ""
+            self._downloaded_item = path
+            return path
 
     def close(self) -> None:
-        self._materialized_pages.clear()
-        self._downloaded_item = None
-        if self._tmp_dir and os.path.isdir(self._tmp_dir):
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
-        self._tmp_dir = None
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._materialized_pages.clear()
+            self._downloaded_item = None
+            tmp_dir = self._tmp_dir
+            self._tmp_dir = None
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -8,7 +8,7 @@
 </head>
 <body>
   <!-- Auth Overlay -->
-  <div id="auth-overlay" class="overlay hidden">
+  <div id="auth-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Sign In">
     <div class="auth-card">
       <h1>PandaShelf</h1>
       <p id="auth-subtitle" class="muted">Sign in to access your library.</p>
@@ -94,73 +94,73 @@
       <main id="main-content" class="main-content">
         <div class="main-header">
           <div id="toolbar" class="toolbar">
-          <div class="toolbar-left">
-            <button id="btn-back" class="btn hidden">&larr; Back</button>
-            <h2 id="view-title">Recently Added</h2>
-            <span id="view-count" class="muted"></span>
-            <button id="btn-toolbar-filters" class="btn mobile-only" type="button" aria-expanded="false">Filters</button>
+            <div class="toolbar-left">
+              <button id="btn-back" class="btn hidden">&larr; Back</button>
+              <h2 id="view-title">Recently Added</h2>
+              <span id="view-count" class="muted"></span>
+              <button id="btn-toolbar-filters" class="btn mobile-only" type="button" aria-expanded="false">Filters</button>
+            </div>
+
+            <div id="toolbar-right" class="toolbar-right">
+              <div id="view-switch" class="segmented hidden">
+                <button data-mode="series" class="seg-btn active">Series</button>
+                <button data-mode="items" class="seg-btn">Items</button>
+              </div>
+
+              <select id="category-filter" class="select-input" title="Filter by category">
+                <option value="">All Categories</option>
+              </select>
+
+              <select id="media-filter" class="select-input" title="Filter by format">
+                <option value="">All Formats</option>
+                <option value="comic">Comics / CBZ</option>
+                <option value="epub">EPUB</option>
+                <option value="pdf">PDF</option>
+              </select>
+
+              <select id="sort-select" class="select-input" title="Sort order"></select>
+
+              <label class="toolbar-check" title="Show hidden items">
+                <input type="checkbox" id="chk-show-hidden">
+                <span>Hidden</span>
+              </label>
+
+              <div id="layout-switch" class="segmented" title="Switch between Grid and List view">
+                <button data-layout="grid" class="seg-btn active">Grid</button>
+                <button data-layout="list" class="seg-btn">List</button>
+              </div>
+
+              <div id="paging-switch" class="segmented" title="Switch between Paginated and Infinite Scroll browsing">
+                <button data-paging="paged" class="seg-btn active">Pages</button>
+                <button data-paging="infinite" class="seg-btn">Infinite</button>
+              </div>
+
+              <select id="page-size-select" class="select-input" title="Items per page">
+                <option value="24">24 / page</option>
+                <option value="48" selected>48 / page</option>
+                <option value="72">72 / page</option>
+                <option value="96">96 / page</option>
+              </select>
+
+              <input
+                type="range"
+                id="thumb-size-slider"
+                class="thumb-size-slider desktop-only-control"
+                min="120"
+                max="280"
+                step="10"
+                value="175"
+                title="Thumbnail size"
+              >
+
+              <label class="toolbar-check desktop-only-control" title="Toggle right-hand Info Pane">
+                <input type="checkbox" id="chk-info-pane">
+                <span>Info Pane</span>
+              </label>
+            </div>
           </div>
 
-          <div id="toolbar-right" class="toolbar-right">
-            <div id="view-switch" class="segmented hidden">
-              <button data-mode="series" class="seg-btn active">Series</button>
-              <button data-mode="items" class="seg-btn">Items</button>
-            </div>
-
-            <select id="category-filter" class="select-input" title="Filter by category">
-              <option value="">All Categories</option>
-            </select>
-
-            <select id="media-filter" class="select-input" title="Filter by format">
-              <option value="">All Formats</option>
-              <option value="comic">Comics / CBZ</option>
-              <option value="epub">EPUB</option>
-              <option value="pdf">PDF</option>
-            </select>
-
-            <select id="sort-select" class="select-input" title="Sort order"></select>
-
-            <label class="toolbar-check" title="Show hidden items">
-              <input type="checkbox" id="chk-show-hidden">
-              <span>Hidden</span>
-            </label>
-
-            <div id="layout-switch" class="segmented" title="Switch between Grid and List view">
-              <button data-layout="grid" class="seg-btn active">Grid</button>
-              <button data-layout="list" class="seg-btn">List</button>
-            </div>
-
-            <div id="paging-switch" class="segmented" title="Switch between Paginated and Infinite Scroll browsing">
-              <button data-paging="paged" class="seg-btn active">Pages</button>
-              <button data-paging="infinite" class="seg-btn">Infinite</button>
-            </div>
-
-            <select id="page-size-select" class="select-input" title="Items per page">
-              <option value="24">24 / page</option>
-              <option value="48" selected>48 / page</option>
-              <option value="72">72 / page</option>
-              <option value="96">96 / page</option>
-            </select>
-
-            <input
-              type="range"
-              id="thumb-size-slider"
-              class="thumb-size-slider desktop-only-control"
-              min="120"
-              max="280"
-              step="10"
-              value="175"
-              title="Thumbnail size"
-            >
-
-            <label class="toolbar-check desktop-only-control" title="Toggle right-hand Info Pane">
-              <input type="checkbox" id="chk-info-pane">
-              <span>Info Pane</span>
-            </label>
-          </div>
-        </div>
-
-        <div id="active-filters" class="active-filters hidden"></div>
+          <div id="active-filters" class="active-filters hidden"></div>
         </div>
 
         <div id="main-scroll" class="main-scroll">
@@ -176,6 +176,7 @@
             <span class="page-jump">
               <input
                 type="number"
+                inputmode="numeric"
                 id="page-jump-input"
                 class="page-jump-input"
                 min="1"
@@ -203,7 +204,7 @@
   </div>
 
   <!-- Item Detail Modal -->
-  <div id="detail-modal" class="overlay hidden">
+  <div id="detail-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Item Details">
     <div class="modal-card detail-card">
       <button class="modal-close" data-close="detail-modal" aria-label="Close">&times;</button>
       <div id="detail-body"></div>
@@ -211,7 +212,7 @@
   </div>
 
   <!-- OPDS & Kindle Links Modal -->
-  <div id="devices-modal" class="overlay hidden">
+  <div id="devices-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-label="OPDS and Kindle Access">
     <div class="modal-card devices-card">
       <button class="modal-close" data-close="devices-modal" aria-label="Close">&times;</button>
       <h2>OPDS &amp; Kindle Access</h2>
@@ -244,7 +245,7 @@
   </div>
 
   <!-- External Metadata Search & Match Modal (Opt-In Libraries Only) -->
-  <div id="match-modal" class="overlay hidden">
+  <div id="match-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="match-modal-title">
     <div class="modal-card match-card">
       <button class="modal-close" data-close="match-modal" aria-label="Close">&times;</button>
       <h2 id="match-modal-title">Match External Metadata</h2>
@@ -252,7 +253,7 @@
 
       <form id="match-search-form" class="match-search-form">
         <div class="match-inputs">
-          <input type="text" id="match-query-input" placeholder="Search title..." required>
+          <input type="text" id="match-query-input" placeholder="Search title...">
           <input type="text" id="match-isbn-input" placeholder="Optional ISBN" class="hidden">
           <button type="submit" id="match-search-btn" class="btn primary">Search</button>
         </div>
@@ -279,7 +280,7 @@
   </div>
 
   <!-- Manual Metadata Edit & Field Lock Modal -->
-  <div id="edit-meta-modal" class="overlay hidden">
+  <div id="edit-meta-modal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="edit-meta-title">
     <div class="modal-card edit-meta-card">
       <button class="modal-close" data-close="edit-meta-modal" aria-label="Close">&times;</button>
       <h2 id="edit-meta-title">Edit Metadata</h2>
@@ -298,7 +299,7 @@
   <div id="reader-overlay" class="reader-overlay hidden">
     <header id="reader-topbar" class="reader-topbar">
       <div class="reader-top-left">
-        <button id="reader-btn-close" class="btn" title="Close reader (Esc)">&larr;<span class="btn-text"> Close</span></button>
+        <button id="reader-btn-close" class="btn" title="Close reader (Esc)" aria-label="Close reader">&larr;<span class="btn-text"> Close</span></button>
         <div class="reader-titles">
           <div id="reader-title" class="reader-title"></div>
           <div id="reader-subtitle" class="reader-subtitle muted"></div>
@@ -316,7 +317,7 @@
         </div>
         <button id="reader-btn-hide" class="btn" title="Toggle Hide (H)">&#8856;</button>
         <button id="reader-btn-toc" class="btn hidden" title="Table of Contents"><span class="btn-text-full">Chapters</span><span class="btn-text-short">TOC</span></button>
-        <button id="reader-btn-settings" class="btn" title="Reader settings"><span class="btn-text-full">Settings</span><span class="btn-text-short">&#9881;</span></button>
+        <button id="reader-btn-settings" class="btn" title="Reader settings" aria-label="Reader settings"><span class="btn-text-full">Settings</span><span class="btn-text-short">&#9881;</span></button>
         <button id="reader-btn-fullscreen" class="btn" title="Toggle fullscreen (F11 or double-click)">Fullscreen</button>
       </div>
     </header>
@@ -425,12 +426,12 @@
 
     <!-- Bottom Navigation Bar -->
     <footer id="reader-bottombar" class="reader-bottombar">
-      <button id="reader-btn-prev-vol" class="btn reader-vol-btn hidden" title="Previous volume">&laquo;<span class="btn-text"> Prev</span> Vol</button>
-      <button id="reader-btn-prev" class="btn reader-nav-btn" title="Previous">&lsaquo;<span class="btn-text"> Prev</span></button>
-      <input type="range" id="reader-slider" class="reader-slider" min="0" max="0" value="0">
+      <button id="reader-btn-prev-vol" class="btn reader-vol-btn hidden" title="Previous volume" aria-label="Previous volume">&laquo;<span class="btn-text"> Prev Vol</span></button>
+      <button id="reader-btn-prev" class="btn reader-nav-btn" title="Previous" aria-label="Previous">&lsaquo;<span class="btn-text"> Prev</span></button>
+      <input type="range" id="reader-slider" class="reader-slider" min="0" max="0" value="0" aria-label="Page or chapter slider">
       <span id="reader-page-label" class="reader-page-label">0 / 0</span>
-      <button id="reader-btn-next" class="btn reader-nav-btn" title="Next"><span class="btn-text">Next </span>&rsaquo;</button>
-      <button id="reader-btn-next-vol" class="btn reader-vol-btn hidden" title="Next volume"><span class="btn-text">Next </span>Vol &raquo;</button>
+      <button id="reader-btn-next" class="btn reader-nav-btn" title="Next" aria-label="Next"><span class="btn-text">Next </span>&rsaquo;</button>
+      <button id="reader-btn-next-vol" class="btn reader-vol-btn hidden" title="Next volume" aria-label="Next volume"><span class="btn-text">Next Vol </span>&raquo;</button>
     </footer>
   </div>
 

@@ -6,9 +6,19 @@ thumb_cache_dir = ".thumb_cache"
 state_dir = "state"
 logs_dir = "logs"
 plugins_dir = "/app/plugins"
+ranobedb_db = "ranobedb.sqlite"
 
 [providers]
-enabled = ["comicinfo", "epub", "pdf", "sidecar", "eh_sqlite"]
+enabled = [
+    "files_sqlite",
+    "files_jsonl",
+    "epub",
+    "pdf",
+    "ranobedb_sqlite",
+    "comicinfo",
+    "sidecar",
+    "eh_sqlite",
+]
 stop_on_first_match = true
 compute_fingerprints = true
 
@@ -33,3 +43,4 @@ series_mode = "auto"
 # path = "/media/books/Officially Translated Light Novels"
 # type = "book"
 # series_mode = "auto"
+# external_providers = ["ranobedb", "anilist", "openlibrary", "google_books"]

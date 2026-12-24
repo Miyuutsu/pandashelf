@@ -10,12 +10,15 @@ import sys
 from datetime import UTC, datetime
 
 COLLISION_GID_RE = re.compile(r"^gid_(\d+)(?:_[0-9a-fA-F]+)?$")
-NAT_SPLIT_RE = re.compile(r"(\d+)")
+NAT_SPLIT_RE = re.compile(r"([0-9]+)")
 
 
 def natural_path_key(path: str) -> list[list[int | str]]:
     parts = path.replace("\\", "/").split("/")
-    return [[int(c) if c.isdigit() else c.lower() for c in NAT_SPLIT_RE.split(p)] for p in parts]
+    return [
+        [int(c) if (c.isascii() and c.isdigit()) else c.lower() for c in NAT_SPLIT_RE.split(p)]
+        for p in parts
+    ]
 
 
 def fmt_bytes(num: int | float | None) -> str:

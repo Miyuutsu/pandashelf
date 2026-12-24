@@ -59,21 +59,45 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
     if os.path.isfile(paths.local_db):
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.local_db)
-            total = conn.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
-            with_fp = conn.execute(
-                "SELECT COUNT(*) FROM items WHERE fingerprint != '';"
-            ).fetchone()[0]
-            favs = conn.execute("SELECT COUNT(*) FROM user_flags WHERE favorite = 1;").fetchone()[0]
-            hid = conn.execute("SELECT COUNT(*) FROM user_flags WHERE hidden = 1;").fetchone()[0]
-            sources = conn.execute(
-                "SELECT COALESCE(NULLIF(source, ''), 'local'), COUNT(*) FROM items GROUP BY 1 ORDER BY 2 DESC;"
-            ).fetchall()
-            lib_cnt = 0
-            ser_cnt = 0
-            with contextlib.suppress(sqlite3.Error):
-                lib_cnt = int(conn.execute("SELECT COUNT(*) FROM libraries;").fetchone()[0])
-                ser_cnt = int(conn.execute("SELECT COUNT(*) FROM series;").fetchone()[0])
-            conn.close()
+            try:
+                tables = {
+                    str(r[0])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table';")
+                }
+                total = conn.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
+                with_fp = conn.execute(
+                    "SELECT COUNT(*) FROM items WHERE fingerprint != '';"
+                ).fetchone()[0]
+                if "user_favorites" in tables:
+                    favs = conn.execute(
+                        """
+                        SELECT COUNT(DISTINCT uf.item_id)
+                        FROM user_favorites uf
+                        JOIN items i ON i.id = uf.item_id;
+                        """
+                    ).fetchone()[0]
+                else:
+                    favs = conn.execute(
+                        "SELECT COUNT(*) FROM user_flags WHERE favorite = 1;"
+                    ).fetchone()[0]
+                hid = conn.execute("SELECT COUNT(*) FROM user_flags WHERE hidden = 1;").fetchone()[
+                    0
+                ]
+                sources = conn.execute(
+                    "SELECT COALESCE(NULLIF(source, ''), 'local'), COUNT(*) FROM items GROUP BY 1 ORDER BY 2 DESC;"
+                ).fetchall()
+                lib_cnt = 0
+                ser_cnt = 0
+                if "libraries" in tables:
+                    lib_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM libraries WHERE enabled = 1;"
+                        ).fetchone()[0]
+                    )
+                if "series" in tables:
+                    ser_cnt = int(conn.execute("SELECT COUNT(*) FROM series;").fetchone()[0])
+            finally:
+                conn.close()
             src_str = ", ".join(f"{s}={c:,}" for s, c in sources)
             extra_str = f", {lib_cnt:,} libs, {ser_cnt:,} series" if lib_cnt else ""
             print(
@@ -89,16 +113,22 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
     if os.path.isfile(paths.ledger_db):
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.ledger_db)
-            tot = conn.execute("SELECT COUNT(*) FROM acquired;").fetchone()[0]
-            pkg = conn.execute("SELECT COUNT(*) FROM acquired WHERE packaged = 1;").fetchone()[0]
-            with_gid = conn.execute(
-                "SELECT COUNT(*) FROM acquired WHERE source_id != '';"
-            ).fetchone()[0]
-            with_hash = conn.execute(
-                "SELECT COUNT(*) FROM acquired WHERE info_hash != '';"
-            ).fetchone()[0]
-            tot_b = conn.execute("SELECT COALESCE(SUM(orig_size), 0) FROM acquired;").fetchone()[0]
-            conn.close()
+            try:
+                tot = conn.execute("SELECT COUNT(*) FROM acquired;").fetchone()[0]
+                pkg = conn.execute("SELECT COUNT(*) FROM acquired WHERE packaged = 1;").fetchone()[
+                    0
+                ]
+                with_gid = conn.execute(
+                    "SELECT COUNT(*) FROM acquired WHERE source_id != '';"
+                ).fetchone()[0]
+                with_hash = conn.execute(
+                    "SELECT COUNT(*) FROM acquired WHERE info_hash != '';"
+                ).fetchone()[0]
+                tot_b = conn.execute(
+                    "SELECT COALESCE(SUM(orig_size), 0) FROM acquired;"
+                ).fetchone()[0]
+            finally:
+                conn.close()
             print(
                 f"[Ledger DB]  {_safe_file_size(paths.ledger_db)} | {tot:,} acquired "
                 f"({pkg:,} packaged, {with_gid:,} with ID, {with_hash:,} with hash, {fmt_bytes(tot_b)})"
@@ -110,15 +140,19 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
     if os.path.isfile(paths.pipeline_db):
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.pipeline_db)
-            tors = conn.execute("SELECT COUNT(*) FROM torrent_files WHERE valid = 1;").fetchone()[0]
-            q_rows = conn.execute(
-                "SELECT status, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queue_items GROUP BY status ORDER BY 2 DESC;"
-            ).fetchall()
-            api_cnt = conn.execute("SELECT COUNT(*) FROM api_checks;").fetchone()[0]
-            pkg_fail = conn.execute(
-                "SELECT COUNT(*) FROM package_jobs WHERE stage = 'failed';"
-            ).fetchone()[0]
-            conn.close()
+            try:
+                tors = conn.execute(
+                    "SELECT COUNT(*) FROM torrent_files WHERE valid = 1;"
+                ).fetchone()[0]
+                q_rows = conn.execute(
+                    "SELECT status, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM queue_items GROUP BY status ORDER BY 2 DESC;"
+                ).fetchall()
+                api_cnt = conn.execute("SELECT COUNT(*) FROM api_checks;").fetchone()[0]
+                pkg_fail = conn.execute(
+                    "SELECT COUNT(*) FROM package_jobs WHERE stage = 'failed';"
+                ).fetchone()[0]
+            finally:
+                conn.close()
             fail_str = f" | {pkg_fail:,} failed package jobs" if pkg_fail else ""
             print(
                 f"[Pipeline]   {_safe_file_size(paths.pipeline_db)} | {tors:,} indexed torrents | "
@@ -135,17 +169,21 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
     if paths.eh_db and os.path.isfile(paths.eh_db):
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.eh_db)
-            g_cnt = conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0]
-            t_cnt = conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0]
-            conn.close()
+            try:
+                g_cnt = conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0]
+                t_cnt = conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0]
+            finally:
+                conn.close()
             eh_info = f"{eh_info} ({g_cnt:,} galleries, {t_cnt:,} torrents)"
 
     files_info = _safe_file_size(paths.files_db) if paths.files_db else "disabled"
     if paths.files_db and os.path.isfile(paths.files_db):
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.files_db)
-            e_cnt = conn.execute("SELECT COUNT(*) FROM entries;").fetchone()[0]
-            conn.close()
+            try:
+                e_cnt = conn.execute("SELECT COUNT(*) FROM entries;").fetchone()[0]
+            finally:
+                conn.close()
             files_info = f"{files_info} ({e_cnt:,} entries)"
 
     print(f"[EH Ref DB]  {eh_info}")
@@ -153,22 +191,26 @@ def run_status(paths: AppPaths, _config: dict[str, Any], _args: Any) -> None:
         disc_info = _safe_file_size(paths.discover_db)
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.discover_db)
-            dg = conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0]
-            dt = conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0]
-            dp = conn.execute(
-                "SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;"
-            ).fetchone()[0]
-            conn.close()
+            try:
+                dg = conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0]
+                dt = conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0]
+                dp = conn.execute(
+                    "SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;"
+                ).fetchone()[0]
+            finally:
+                conn.close()
             disc_info = f"{disc_info} ({dg:,} galleries, {dt:,} torrents, {dp:,} pending gdata)"
         print(f"[Discover]   {disc_info}")
     if paths.ranobedb_db and os.path.isfile(paths.ranobedb_db):
         rdb_info = _safe_file_size(paths.ranobedb_db)
         with contextlib.suppress(sqlite3.Error):
             conn = open_master_ro(paths.ranobedb_db)
-            rs = conn.execute("SELECT COUNT(*) FROM series;").fetchone()[0]
-            rb = conn.execute("SELECT COUNT(*) FROM book;").fetchone()[0]
-            rr = conn.execute("SELECT COUNT(*) FROM release;").fetchone()[0]
-            conn.close()
+            try:
+                rs = conn.execute("SELECT COUNT(*) FROM series;").fetchone()[0]
+                rb = conn.execute("SELECT COUNT(*) FROM book;").fetchone()[0]
+                rr = conn.execute("SELECT COUNT(*) FROM release;").fetchone()[0]
+            finally:
+                conn.close()
             rdb_info = f"{rdb_info} ({rs:,} series, {rb:,} books, {rr:,} releases)"
         print(f"[RanobeDB]   {rdb_info}")
     print(f"[Files DB]   {files_info}")

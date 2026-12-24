@@ -1,6 +1,7 @@
 """Local RanobeDB SQLite importer (streaming pg_dump COPY parser) and offline query engine."""
 
 import argparse
+import atexit
 import contextlib
 import difflib
 import gzip
@@ -324,19 +325,63 @@ def _parse_year(val: Any) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _parse_pg_array_elements(inner: str) -> list[str]:
+    """Parses the body of a PostgreSQL TEXT[] literal (e.g. a,"b, c","d\\"e")."""
+    items: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    was_quoted = False
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            else:
+                buf.append(ch)
+        elif ch == '"':
+            in_quote = True
+            was_quoted = True
+        elif ch == ",":
+            val = "".join(buf)
+            if was_quoted or val.upper() != "NULL":
+                items.append(val)
+            buf = []
+            was_quoted = False
+        else:
+            buf.append(ch)
+        i += 1
+    if buf or was_quoted:
+        val = "".join(buf)
+        if was_quoted or val.upper() != "NULL":
+            items.append(val)
+    return items
+
+
 def _split_aliases(raw: str | None) -> list[str]:
     if not raw:
         return []
     text = raw.strip()
-    if text.startswith("{") and text.endswith("}"):
-        text = text[1:-1]
+    if not text:
+        return []
+    raw_items = (
+        _parse_pg_array_elements(text[1:-1])
+        if (text.startswith("{") and text.endswith("}"))
+        else [text]
+    )
     out: list[str] = []
     seen: set[str] = set()
-    for line in re.split(r"[\r\n]+", text):
-        cleaned = line.strip().strip('"').strip()
-        if cleaned and cleaned.lower() not in seen:
-            seen.add(cleaned.lower())
-            out.append(cleaned)
+    for chunk in raw_items:
+        for line in re.split(r"[\r\n]+", chunk):
+            cleaned = line.strip()
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                out.append(cleaned)
     return out
 
 
@@ -494,6 +539,7 @@ def _create_ranobedb_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_series_tag_sid ON series_tag(series_id);
         CREATE INDEX idx_book_title_bid ON book_title(book_id);
         CREATE INDEX idx_book_title_tnorm ON book_title(title_norm);
+        CREATE INDEX idx_book_title_rnorm ON book_title(romaji_norm);
         CREATE INDEX idx_book_staff_bid ON book_staff_alias(book_id);
         CREATE INDEX idx_book_staff_said ON book_staff_alias(staff_alias_id);
         CREATE INDEX idx_staff_alias_rnorm ON staff_alias(romaji_norm);
@@ -524,7 +570,12 @@ def _create_ranobedb_indexes(conn: sqlite3.Connection) -> None:
             INSERT INTO book_title_fts(book_id, text)
             SELECT book_id, title_norm FROM book_title WHERE title_norm != ''
             UNION ALL
-            SELECT book_id, romaji_norm FROM book_title WHERE romaji_norm != '';
+            SELECT book_id, romaji_norm FROM book_title WHERE romaji_norm != ''
+            UNION ALL
+            SELECT rb.book_id, r.title_norm
+            FROM release r
+            JOIN release_book rb ON rb.release_id = r.id
+            WHERE r.hidden = 0 AND r.title_norm != '';
 
             CREATE VIRTUAL TABLE staff_alias_fts USING fts5(
                 staff_alias_id UNINDEXED, text, tokenize = 'unicode61'
@@ -606,7 +657,7 @@ def import_ranobedb_dump(dump_path: str, db_path: str) -> dict[str, int]:
     parent = os.path.dirname(os.path.abspath(db_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_db = f"{db_path}.tmp.{os.getpid()}"
+    tmp_db = f"{db_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     with contextlib.suppress(OSError):
         os.remove(tmp_db)
 
@@ -875,10 +926,12 @@ def import_ranobedb_dump(dump_path: str, db_path: str) -> dict[str, int]:
 
 
 def download_ranobedb_dump(dest_path: str, url: str = RANOBEDB_DUMP_URL) -> str:
+    if not url.startswith("https://"):
+        raise ValueError("Refusing non-HTTPS RanobeDB dump URL")
     parent = os.path.dirname(os.path.abspath(dest_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{dest_path}.tmp.{os.getpid()}"
+    tmp = f"{dest_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=60.0) as resp, open(tmp, "wb") as out:  # noqa: S310
@@ -1000,9 +1053,8 @@ def _hydrate_series(
         if "artist" in rt or "illust" in rt or "art" in rt:
             if clean_nm not in artists:
                 artists.append(clean_nm)
-        else:
-            if clean_nm not in authors:
-                authors.append(clean_nm)
+        elif clean_nm not in authors:
+            authors.append(clean_nm)
 
     # Prefer English publisher via releases, fallback to any publisher
     pub_row = conn.execute(
@@ -1287,12 +1339,18 @@ def _hydrate_book_release(
     }
 
 
+_READERS_LOCK = threading.Lock()
+_OPEN_READERS: set["RanobeDBReader"] = set()
+
+
 class RanobeDBReader:
     """Reusable, mmap-backed read-only handle for fast offline RanobeDB lookups."""
 
     def __init__(self, db_path: str):
         self.db_path = os.path.abspath(db_path)
         self.conn = _open_ro(self.db_path)
+        with _READERS_LOCK:
+            _OPEN_READERS.add(self)
         m_row = self.conn.execute("SELECT value FROM meta WHERE key = 'max_c_average';").fetchone()
         self.max_scale = float(m_row[0]) if m_row and m_row[0] else 10.0
         tables = {
@@ -1306,6 +1364,8 @@ class RanobeDBReader:
         self._has_staff_fts = "staff_alias_fts" in tables
 
     def close(self) -> None:
+        with _READERS_LOCK:
+            _OPEN_READERS.discard(self)
         with contextlib.suppress(sqlite3.Error):
             self.conn.close()
 
@@ -1399,9 +1459,14 @@ class RanobeDBReader:
                     SELECT book_id FROM book_title WHERE title_norm = ?
                     UNION
                     SELECT book_id FROM book_title WHERE romaji_norm = ?
+                    UNION
+                    SELECT rb.book_id
+                    FROM release r
+                    JOIN release_book rb ON rb.release_id = r.id
+                    WHERE r.hidden = 0 AND r.title_norm = ?
                     LIMIT 20;
                     """,
-                    (nq, nq),
+                    (nq, nq, nq),
                 ):
                     _add_bid(int(bid))
                 if len(nq) >= 5 and len(cand_books) < 25:
@@ -1411,9 +1476,14 @@ class RanobeDBReader:
                         SELECT book_id FROM book_title WHERE title_norm >= ? AND title_norm < ?
                         UNION
                         SELECT book_id FROM book_title WHERE romaji_norm >= ? AND romaji_norm < ?
+                        UNION
+                        SELECT rb.book_id
+                        FROM release r
+                        JOIN release_book rb ON rb.release_id = r.id
+                        WHERE r.hidden = 0 AND r.title_norm >= ? AND r.title_norm < ?
                         LIMIT 25;
                         """,
-                        (lo, hi, lo, hi),
+                        (lo, hi, lo, hi, lo, hi),
                     ):
                         _add_bid(int(bid))
                 if len(cand_books) < 25:
@@ -1623,6 +1693,17 @@ class RanobeDBReader:
         return results[:limit]
 
 
+def _close_all_readers() -> None:
+    with _READERS_LOCK:
+        readers = list(_OPEN_READERS)
+        _OPEN_READERS.clear()
+    for reader in readers:
+        with contextlib.suppress(sqlite3.Error):
+            reader.conn.close()
+
+
+atexit.register(_close_all_readers)
+
 _THREAD_READERS = threading.local()
 
 
@@ -1631,21 +1712,24 @@ def _get_cached_reader(db_path: str) -> RanobeDBReader | None:
         return None
     abs_p = os.path.abspath(db_path)
     try:
-        mtime_ns = os.stat(abs_p).st_mtime_ns
+        st = os.stat(abs_p)
+        sig = (st.st_mtime_ns, st.st_ino)
     except OSError:
         return None
-    cache: dict[str, tuple[int, RanobeDBReader]] = getattr(_THREAD_READERS, "cache", None)
+    cache: dict[str, tuple[tuple[int, int], RanobeDBReader]] | None = getattr(
+        _THREAD_READERS, "cache", None
+    )
     if cache is None:
         cache = {}
         _THREAD_READERS.cache = cache
     cached = cache.get(abs_p)
     if cached is not None:
-        old_mtime, reader = cached
-        if old_mtime == mtime_ns:
+        old_sig, reader = cached
+        if old_sig == sig:
             return reader
         reader.close()
     reader = RanobeDBReader(abs_p)
-    cache[abs_p] = (mtime_ns, reader)
+    cache[abs_p] = (sig, reader)
     return reader
 
 

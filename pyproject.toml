@@ -9,6 +9,7 @@ dependencies = [
 [project.optional-dependencies]
 gui = [
     "PyQt6>=6.5",
+    "pypdfium2>=4.30",
 ]
 server = [
     "fastapi>=0.115",

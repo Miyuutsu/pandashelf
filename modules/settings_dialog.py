@@ -1,11 +1,32 @@
 """Settings dialog for paths, metadata providers, viewer defaults, and configurable keybindings."""
 
+import contextlib
 import json
 from typing import Any
 
 from modules.config import DEFAULT_CONFIG
-from modules.qt_compat import QtGui, QtWidgets
+from modules.qt_compat import QtCore, QtGui, QtWidgets, Signal
 from modules.remote_client import RemoteClient, RemoteClientError
+
+
+class _ConnTestThread(QtCore.QThread):
+    finished_ok = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(self, seq: int, url: str, key: str, verify_tls: bool, parent=None):
+        super().__init__(parent)
+        self.seq = seq
+        self.url = url
+        self.key = key
+        self.verify_tls = verify_tls
+
+    def run(self) -> None:
+        try:
+            client = RemoteClient(self.url, self.key, verify_tls=self.verify_tls, timeout=8.0)
+            info = client.test_connection()
+            self.finished_ok.emit(self.seq, info)
+        except (ValueError, RemoteClientError) as exc:
+            self.failed.emit(self.seq, str(exc))
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -18,6 +39,7 @@ class SettingsDialog(QtWidgets.QDialog):
         ("files_db", "Portable Manifest (files.sqlite)", False),
         ("files_jsonl", "JSONL Manifest (files.jsonl / .gz)", False),
         ("eh_db", "EH Reference DB (eh_database.sqlite)", False),
+        ("ranobedb_db", "RanobeDB SQLite DB (ranobedb.sqlite)", False),
         ("torrent_cache", "Torrent Index Cache (optional)", False),
         ("downloads_audit_csv", "Downloads Audit CSV (optional)", False),
     ]
@@ -49,6 +71,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.setWindowTitle("Settings")
         self.resize(600, 560)
         self._orig: dict[str, Any] = json.loads(json.dumps(config))
+        self._conn_test_seq = 0
+        self._conn_workers: list[_ConnTestThread] = []
 
         ui_cfg = config["ui"]
         view_cfg = config["viewer"]
@@ -156,7 +180,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.ed_providers = QtWidgets.QLineEdit(", ".join(prov_cfg.get("enabled", [])))
         self.ed_providers.setPlaceholderText(
-            "files_sqlite, files_jsonl, epub, pdf, comicinfo, sidecar, eh_sqlite"
+            "files_sqlite, files_jsonl, epub, pdf, ranobedb_sqlite, comicinfo, sidecar, eh_sqlite"
         )
         form_pr.addRow("Provider priority order:", self.ed_providers)
 
@@ -216,6 +240,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.key_edits: dict[str, QtWidgets.QKeySequenceEdit] = {}
         for k, label in self.KEY_FIELDS:
             ed = QtWidgets.QKeySequenceEdit(QtGui.QKeySequence(key_cfg.get(k, "")))
+            with contextlib.suppress(AttributeError):
+                ed.setMaximumSequenceLength(1)
             self.key_edits[k] = ed
             form_k.addRow(label + ":", ed)
         tabs.addTab(tab_keys, "Keybindings")
@@ -339,27 +365,51 @@ class SettingsDialog(QtWidgets.QDialog):
         url = self.ed_server_url.text().strip()
         key = self.ed_api_key.text().strip()
         verify = self.chk_verify_tls.isChecked()
+        self._conn_test_seq += 1
+        seq = self._conn_test_seq
         self.btn_test_conn.setEnabled(False)
         self.lbl_conn_status.setStyleSheet("color: gray;")
         self.lbl_conn_status.setText("Testing connection...")
-        QtWidgets.QApplication.processEvents()
-        try:
-            client = RemoteClient(url, key, verify_tls=verify, timeout=8.0)
-            info = client.test_connection()
-            self.lbl_conn_status.setStyleSheet("color: #4cc38a;")
-            self.lbl_conn_status.setText(
-                f"Connected as {info['username']} ({info['role']}) — "
-                f"{info['library_count']} library(s), v{info['version'] or '?'}"
-            )
-        except (ValueError, RemoteClientError) as exc:
-            self.lbl_conn_status.setStyleSheet("color: #e05d6f;")
-            self.lbl_conn_status.setText(str(exc))
-        finally:
-            self.btn_test_conn.setEnabled(True)
+
+        worker = _ConnTestThread(seq, url, key, verify, parent=self)
+        worker.finished_ok.connect(self._on_conn_test_ok)
+        worker.failed.connect(self._on_conn_test_failed)
+        worker.finished.connect(lambda w=worker: self._cleanup_conn_worker(w))
+        self._conn_workers.append(worker)
+        worker.start()
+
+    def _cleanup_conn_worker(self, worker: _ConnTestThread) -> None:
+        if worker in self._conn_workers:
+            self._conn_workers.remove(worker)
+        worker.deleteLater()
+
+    def _on_conn_test_ok(self, seq: int, info: dict[str, Any]) -> None:
+        if seq != self._conn_test_seq:
+            return
+        self.lbl_conn_status.setStyleSheet("color: #4cc38a;")
+        self.lbl_conn_status.setText(
+            f"Connected as {info['username']} ({info['role']}) — "
+            f"{info['library_count']} library(s), v{info['version'] or '?'}"
+        )
+        self.btn_test_conn.setEnabled(self.cmb_client_mode.currentIndex() == 1)
+
+    def _on_conn_test_failed(self, seq: int, err: str) -> None:
+        if seq != self._conn_test_seq:
+            return
+        self.lbl_conn_status.setStyleSheet("color: #e05d6f;")
+        self.lbl_conn_status.setText(err)
+        self.btn_test_conn.setEnabled(self.cmb_client_mode.currentIndex() == 1)
 
     def _reset_key_defaults(self) -> None:
         for k, _ in self.KEY_FIELDS:
             self.key_edits[k].setKeySequence(QtGui.QKeySequence(DEFAULT_CONFIG["keys"][k]))
+
+    def done(self, result: int) -> None:
+        self._conn_test_seq += 1
+        for w in list(self._conn_workers):
+            if w.isRunning():
+                w.wait(500)
+        super().done(result)
 
     def get_config(self) -> dict[str, Any]:
         out: dict[str, Any] = json.loads(json.dumps(self._orig))

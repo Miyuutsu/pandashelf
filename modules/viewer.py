@@ -1,5 +1,6 @@
 """In-app image/archive viewer (Single, Double+RTL, Vertical Scroll, async decode/scale, Zoom/Pan)."""
 
+import contextlib
 import os
 import threading
 import time
@@ -80,9 +81,10 @@ class _PageRenderTask(QtCore.QRunnable):
             return
 
         if img.isNull():
-            self.signals.ready.emit(
-                self.gen, indices, QtGui.QImage(), 1.0, primary["kind"], primary["display"]
-            )
+            with contextlib.suppress(RuntimeError):
+                self.signals.ready.emit(
+                    self.gen, indices, QtGui.QImage(), 1.0, primary["kind"], primary["display"]
+                )
             return
 
         scale = _calc_target_scale(
@@ -103,9 +105,10 @@ class _PageRenderTask(QtCore.QRunnable):
 
         if self.is_stale(self.gen):
             return
-        self.signals.ready.emit(
-            self.gen, indices, scaled, scale, primary["kind"], primary["display"]
-        )
+        with contextlib.suppress(RuntimeError):
+            self.signals.ready.emit(
+                self.gen, indices, scaled, scale, primary["kind"], primary["display"]
+            )
 
 
 class _PrefetchTask(QtCore.QRunnable):
@@ -167,9 +170,10 @@ class _VertPageTask(QtCore.QRunnable):
             return
         img: QtGui.QImage = page["image"]
         if img.isNull():
-            self.signals.ready.emit(
-                self.gen, self.idx, QtGui.QImage(), 0, 0, page["kind"], page["display"]
-            )
+            with contextlib.suppress(RuntimeError):
+                self.signals.ready.emit(
+                    self.gen, self.idx, QtGui.QImage(), 0, 0, page["kind"], page["display"]
+                )
             return
 
         iw, ih = img.width(), img.height()
@@ -187,7 +191,10 @@ class _VertPageTask(QtCore.QRunnable):
             )
         if self.is_stale(self.gen):
             return
-        self.signals.ready.emit(self.gen, self.idx, scaled, iw, ih, page["kind"], page["display"])
+        with contextlib.suppress(RuntimeError):
+            self.signals.ready.emit(
+                self.gen, self.idx, scaled, iw, ih, page["kind"], page["display"]
+            )
 
 
 class PageScrollArea(QtWidgets.QScrollArea):
@@ -323,6 +330,7 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
     """Async lazy-loaded vertical canvas with drag-to-pan, Ctrl+Wheel zoom, and double-click fullscreen."""
 
     current_page_changed = Signal(int)
+    scale_changed = Signal(float)
     wheel_zoom = Signal(float)
     open_external_page = Signal(int)
     double_clicked = Signal()
@@ -347,6 +355,8 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
 
         self._slots: list[tuple[QtWidgets.QFrame, QtWidgets.QLabel, QtWidgets.QPushButton]] = []
         self._natural_sizes: dict[int, tuple[int, int]] = {}
+        self._page_scales: dict[int, float] = {}
+        self._active_idx: int = 0
         self._loaded_idxs: set[int] = set()
         self._pending_idxs: set[int] = set()
         self._loader_cb: Callable[[int], dict[str, Any]] | None = None
@@ -382,6 +392,8 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
         self._gen += 1
         self._loader_cb = loader_cb
         self._natural_sizes.clear()
+        self._page_scales.clear()
+        self._active_idx = 0
         self._loaded_idxs.clear()
         self._pending_idxs.clear()
         while self.vbox.count():
@@ -424,6 +436,7 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
         self._gen += 1
         self._fit_mode = fit_mode
         self._zoom = zoom
+        self._page_scales.clear()
         self._loaded_idxs.clear()
         self._pending_idxs.clear()
         if refresh:
@@ -433,6 +446,7 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
         if not (0 <= idx < len(self._slots)):
             return
         self._gen += 1
+        self._active_idx = idx
         self._pending_idxs.clear()
         self._suppress_sync = True
         frame = self._slots[idx][0]
@@ -448,6 +462,7 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
         if not self._slots:
             return
         self._gen += 1
+        self._page_scales.clear()
         self._loaded_idxs.clear()
         self._pending_idxs.clear()
         self._refresh_visible()
@@ -504,6 +519,9 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
             )
             self._pool.start(task)
 
+        self._active_idx = best_idx
+        if best_idx in self._page_scales:
+            self.scale_changed.emit(self._page_scales[best_idx])
         if not self._suppress_sync:
             self.current_page_changed.emit(best_idx)
 
@@ -534,6 +552,11 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
 
         if not scaled.isNull():
             self._natural_sizes[idx] = (orig_w, orig_h)
+            if orig_w > 0:
+                eff_scale = scaled.width() / orig_w
+                self._page_scales[idx] = eff_scale
+                if idx == self._active_idx:
+                    self.scale_changed.emit(eff_scale)
             extra_h = 34 if kind in ("video", "animated") else 0
             new_w, new_h = scaled.width(), scaled.height() + extra_h
             if frame.width() != new_w or old_h != new_h:
@@ -617,7 +640,7 @@ class VerticalScrollCanvas(QtWidgets.QScrollArea):
 class ViewerWidget(QtWidgets.QWidget):
     """Self-contained gallery reader widget usable inside a Tab or a Separate Window."""
 
-    flags_changed = Signal(str, int, int)
+    flags_changed = Signal(str, int, int, str)
     fav_folder_menu_requested = Signal(str, object)
     last_page_changed = Signal(str, int)
     pop_out_requested = Signal(object)
@@ -830,6 +853,7 @@ class ViewerWidget(QtWidgets.QWidget):
         self.vert_canvas.wheel_zoom.connect(self.adjust_zoom)
         self.vert_canvas.double_clicked.connect(self.fullscreen_requested.emit)
         self.vert_canvas.current_page_changed.connect(self._on_vert_page_changed)
+        self.vert_canvas.scale_changed.connect(self._on_vert_scale_changed)
         self.vert_canvas.open_external_page.connect(self._open_entry_externally)
         self.vert_canvas.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.vert_canvas.customContextMenuRequested.connect(self._show_context_menu)
@@ -1216,6 +1240,11 @@ class ViewerWidget(QtWidgets.QWidget):
             if self.settings.get("viewer", {}).get("remember_last_page", True):
                 self.last_page_changed.emit(self.item["rel_path"], idx)
 
+    def _on_vert_scale_changed(self, scale: float) -> None:
+        if self.layout_mode == "vertical" and scale > 0:
+            self.effective_scale = scale
+            self._update_zoom_label()
+
     def _on_layout_changed(self, idx: int) -> None:
         self.layout_mode = ("single", "double", "vertical")[idx]
         self._apply_layout_mode()
@@ -1273,13 +1302,13 @@ class ViewerWidget(QtWidgets.QWidget):
         new_fav = 0 if self.item.get("favorite") else 1
         cur_hid = int(self.item.get("hidden") or 0)
         self.sync_flags_ui(new_fav, cur_hid)
-        self.flags_changed.emit(self.item["rel_path"], new_fav, cur_hid)
+        self.flags_changed.emit(self.item["rel_path"], new_fav, cur_hid, "favorite")
 
     def toggle_hidden(self) -> None:
         cur_fav = int(self.item.get("favorite") or 0)
         new_hid = 0 if self.item.get("hidden") else 1
         self.sync_flags_ui(cur_fav, new_hid)
-        self.flags_changed.emit(self.item["rel_path"], cur_fav, new_hid)
+        self.flags_changed.emit(self.item["rel_path"], cur_fav, new_hid, "hidden")
 
     def _open_current_media_externally(self) -> None:
         self._open_entry_externally(self.current_index)
@@ -1356,6 +1385,29 @@ class ViewerWidget(QtWidgets.QWidget):
         if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox)):
             super().keyPressEvent(event)
             return
+
+        if self.layout_mode == "vertical":
+            vb = self.vert_canvas.verticalScrollBar()
+            k = event.key()
+            if k == QtCore.Qt.Key.Key_Down:
+                vb.setValue(vb.value() + 80)
+                return
+            if k == QtCore.Qt.Key.Key_Up:
+                vb.setValue(vb.value() - 80)
+                return
+            if k == QtCore.Qt.Key.Key_PageDown:
+                vb.setValue(vb.value() + max(120, vb.pageStep() - 40))
+                return
+            if k == QtCore.Qt.Key.Key_PageUp:
+                vb.setValue(vb.value() - max(120, vb.pageStep() - 40))
+                return
+            if k == QtCore.Qt.Key.Key_Space:
+                step = max(120, vb.pageStep() - 40)
+                if event.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier:
+                    vb.setValue(vb.value() - step)
+                else:
+                    vb.setValue(vb.value() + step)
+                return
 
         keys = self.settings.get("keys", DEFAULT_CONFIG["keys"])
         if key_event_matches(event, keys.get("prev_page")) or key_event_matches(

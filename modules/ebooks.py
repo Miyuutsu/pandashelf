@@ -19,8 +19,25 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _ISBN_CLEAN_RE = re.compile(r"[^0-9Xx]")
 _ISBN_MATCH_RE = re.compile(r"(?:97[89]\d{10}|\d{9}[\dXx])")
+_UUID_RE = re.compile(
+    r"^(?:urn:uuid:|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$)",
+    re.IGNORECASE,
+)
 _BRACKET_RE = re.compile(r"\s*\[([^\]]+)\]\s*")
 _LEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*[-–—._:]\s*(.+)$")
+_PART_VOL_RE = re.compile(
+    r"^(.*?)\s*(?:[-–—:,]\s*)?"
+    r"(?:part|pt\.?)\s*#?\s*(\d+(?:\.\d+)?)\s*(?:[-–—:,]\s*)?"
+    r"(?:(?:volume|vol\.?|book|bk\.?)\s*#?\s*|(?<=[\s_-])v|#)"
+    r"(\d+(?:\.\d+)?)\b(.*)$",
+    re.IGNORECASE,
+)
+_VOL_EXPLICIT_RE = re.compile(
+    r"^(.*?)\s*(?:[-–—:,]\s*)?"
+    r"(?:volume|vol\.?|book|bk\.?)\s*#?\s*"
+    r"(\d+(?:\.\d+)?)\b(.*)$",
+    re.IGNORECASE,
+)
 _VOL_SUFFIX_RE = re.compile(
     r"^(.*?)\s*(?:[-–—:,]\s*)?"
     r"(?:(?:volume|vol\.?|book|bk\.?|part|pt\.?)\s*#?\s*|(?<=[\s_-])v|#)"
@@ -147,10 +164,36 @@ def _parse_pdf_date(raw: str) -> int:
         return 0
 
 
+def _is_valid_isbn13(code: str) -> bool:
+    if len(code) != 13 or not code.isdigit() or not code.startswith(("978", "979")):
+        return False
+    total = sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(code[:12]))
+    return (10 - (total % 10)) % 10 == int(code[12])
+
+
+def _is_valid_isbn10(code: str) -> bool:
+    if len(code) != 10 or not code[:9].isdigit():
+        return False
+    last = code[9].upper()
+    if not (last.isdigit() or last == "X"):
+        return False
+    total = sum(int(ch) * (10 - i) for i, ch in enumerate(code[:9]))
+    total += 10 if last == "X" else int(last)
+    return total % 11 == 0
+
+
 def _extract_isbn(raw: str) -> str:
-    cleaned = _ISBN_CLEAN_RE.sub("", raw)
-    m = _ISBN_MATCH_RE.search(cleaned)
-    return m.group(0).upper() if m else ""
+    s = (raw or "").strip()
+    if not s or _UUID_RE.match(s):
+        return ""
+    cleaned = _ISBN_CLEAN_RE.sub("", s).upper()
+    for m in _ISBN_MATCH_RE.finditer(cleaned):
+        cand = m.group(0)
+        if (len(cand) == 13 and _is_valid_isbn13(cand)) or (
+            len(cand) == 10 and _is_valid_isbn10(cand)
+        ):
+            return cand
+    return ""
 
 
 def _parse_float(val: str) -> float:
@@ -310,7 +353,7 @@ def _parse_opf_document(opf_bytes: bytes, opf_dir: str) -> dict[str, Any]:
                     (v for k, v in child.attrib.items() if _strip_ns(k) == "scheme"),
                     "",
                 ).lower()
-                if (
+                if not _UUID_RE.match(text) and (
                     "isbn" in scheme
                     or "isbn" in text.lower()
                     or len(_ISBN_CLEAN_RE.sub("", text)) in (10, 13)
@@ -798,10 +841,32 @@ def infer_book_hierarchy(abs_path: str, rel_path: str, series_mode: str = "auto"
     number = ""
     sort_order = 0.0
 
+    m_pv = _PART_VOL_RE.match(clean_stem)
     m_lead = _LEADING_NUM_RE.match(clean_stem)
-    m_vol = _VOL_SUFFIX_RE.match(clean_stem)
+    m_vol = (
+        None if m_pv else (_VOL_EXPLICIT_RE.match(clean_stem) or _VOL_SUFFIX_RE.match(clean_stem))
+    )
 
-    if m_vol:
+    if m_pv:
+        prefix = m_pv.group(1).strip(" -–—:_")
+        part_num = _format_num_str(m_pv.group(2))
+        vol_num = _format_num_str(m_pv.group(3))
+        suffix = m_pv.group(4).strip(" -–—:_")
+        file_series = prefix
+        volume = f"{part_num}.{vol_num}"
+        number = vol_num
+        sort_order = _parse_float(part_num) * 100.0 + _parse_float(vol_num)
+        if suffix:
+            title = (
+                f"{prefix} Part {part_num} Vol. {vol_num}: {suffix}"
+                if prefix
+                else f"Part {part_num} Vol. {vol_num}: {suffix}"
+            )
+        elif prefix:
+            title = f"{prefix} Part {part_num} Vol. {vol_num}"
+        else:
+            title = f"Part {part_num} Vol. {vol_num}"
+    elif m_vol:
         prefix = m_vol.group(1).strip(" -–—:_")
         vol_num = _format_num_str(m_vol.group(2))
         suffix = m_vol.group(3).strip(" -–—:_")

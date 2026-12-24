@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 
 from PIL import Image, ImageOps
 
@@ -27,6 +28,28 @@ from modules.ebooks import extract_epub_cover_bytes, render_pdf_page_bytes
 
 THUMB_MAX_SIZE = (360, 480)
 
+_INFLIGHT_GUARD = threading.Lock()
+_INFLIGHT_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+
+
+@contextlib.contextmanager
+def _thumb_path_lock(cache_path: str) -> Iterator[None]:
+    with _INFLIGHT_GUARD:
+        lock, refs = _INFLIGHT_LOCKS.get(cache_path, (threading.Lock(), 0))
+        _INFLIGHT_LOCKS[cache_path] = (lock, refs + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _INFLIGHT_GUARD:
+            cur = _INFLIGHT_LOCKS.get(cache_path)
+            if cur is not None:
+                lk, rc = cur
+                if rc <= 1:
+                    _INFLIGHT_LOCKS.pop(cache_path, None)
+                else:
+                    _INFLIGHT_LOCKS[cache_path] = (lk, rc - 1)
+
 
 def get_thumb_cache_path(thumb_cache_dir: str, rel_path: str) -> str:
     h = hashlib.sha1(rel_path.encode("utf-8", errors="replace")).hexdigest()
@@ -39,7 +62,9 @@ def _open_pil_bytes(data: bytes) -> Image.Image | None:
     with contextlib.suppress(Exception), Image.open(io.BytesIO(data)) as im:
         transposed = ImageOps.exif_transpose(im)
         transposed.load()
-        return transposed.copy()
+        if transposed is im:
+            return im.copy()
+        return transposed
     return None
 
 
@@ -95,12 +120,13 @@ def _decode_pil_with_fallbacks(data: bytes) -> Image.Image | None:
 
 
 def _save_jpeg_thumb(img: Image.Image, cache_path: str) -> bool:
+    rgba: Image.Image | None = None
+    rgb: Image.Image | None = None
     try:
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
             rgba = img.convert("RGBA")
-            bg = Image.new("RGB", rgba.size, (255, 255, 255))
-            bg.paste(rgba, mask=rgba.getchannel("A"))
-            rgb = bg
+            rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+            rgb.paste(rgba, mask=rgba.getchannel("A"))
         elif img.mode != "RGB":
             rgb = img.convert("RGB")
         else:
@@ -120,6 +146,12 @@ def _save_jpeg_thumb(img: Image.Image, cache_path: str) -> bool:
                 os.remove(tmp)
             return False
     finally:
+        if rgb is not None and rgb is not img:
+            with contextlib.suppress(Exception):
+                rgb.close()
+        if rgba is not None and rgba is not img:
+            with contextlib.suppress(Exception):
+                rgba.close()
         with contextlib.suppress(Exception):
             img.close()
 
@@ -170,10 +202,13 @@ def _extract_and_decode_cover(abs_path: str) -> Image.Image | None:
 def generate_cover_thumbnail(abs_path: str, cache_path: str, force: bool = False) -> bool:
     if not force and os.path.isfile(cache_path):
         return True
-    img = _extract_and_decode_cover(abs_path)
-    if img is None:
-        return False
-    return _save_jpeg_thumb(img, cache_path)
+    with _thumb_path_lock(cache_path):
+        if not force and os.path.isfile(cache_path):
+            return True
+        img = _extract_and_decode_cover(abs_path)
+        if img is None:
+            return False
+        return _save_jpeg_thumb(img, cache_path)
 
 
 def _pregen_process_worker(task: tuple[str, str, bool]) -> str:
@@ -195,6 +230,7 @@ def run_cli_pregen(
         )
         sys.exit(1)
 
+    workers = max(1, int(workers))
     conn = init_local_db(paths.local_db)
     rows = conn.execute("SELECT rel_path FROM items ORDER BY id;").fetchall()
     conn.close()

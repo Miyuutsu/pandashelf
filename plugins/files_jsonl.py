@@ -3,6 +3,7 @@
 import contextlib
 import gzip
 import json
+import math
 import os
 from datetime import UTC, datetime
 from typing import Any
@@ -10,12 +11,40 @@ from typing import Any
 from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    with contextlib.suppress(TypeError, ValueError):
+        return int(val)
+    with contextlib.suppress(TypeError, ValueError):
+        f = float(val)
+        return int(f) if math.isfinite(f) else default
+    return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    with contextlib.suppress(TypeError, ValueError):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    return default
+
+
 def _parse_release_date(raw: str) -> int:
-    if not raw:
+    s = raw.strip()
+    if not s:
         return 0
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return int(dt.timestamp())
     for fmt in ("%Y-%m-%d", "%Y-%m", "%Y"):
         with contextlib.suppress(ValueError):
-            dt = datetime.strptime(raw.strip(), fmt).replace(tzinfo=UTC)
+            dt = datetime.strptime(s[:10], fmt).replace(tzinfo=UTC)
             return int(dt.timestamp())
     return 0
 
@@ -24,7 +53,9 @@ def _dict_to_record(d: dict[str, Any]) -> MetadataRecord:
     title = str(d.get("title") or "")
     alt_title = str(d.get("alt_title") or d.get("localized_series") or d.get("title_jpn") or "")
     series = str(d.get("series") or "")
-    if series == title:
+    volume = str(d.get("volume") or "")
+    number = str(d.get("number") or "")
+    if series == title and not volume and not number:
         series = ""
 
     urls_raw = d.get("urls") or d.get("url") or []
@@ -43,14 +74,14 @@ def _dict_to_record(d: dict[str, Any]) -> MetadataRecord:
     tags.update(normalize_tag_list(d.get("characters"), default_ns="character"))
     tags.update(normalize_tag_list(d.get("parodies"), default_ns="parody"))
 
-    posted = int(d.get("posted") or 0)
+    raw_posted = d.get("posted")
+    posted = _safe_int(raw_posted)
+    if not posted and isinstance(raw_posted, str):
+        posted = _parse_release_date(raw_posted)
     if not posted and d.get("release_date"):
         posted = _parse_release_date(str(d["release_date"]))
 
-    sort_order = 0.0
-    with contextlib.suppress(TypeError, ValueError):
-        sort_order = float(d.get("sort_order") or 0.0)
-
+    sort_order = _safe_float(d.get("sort_order"))
     rtl_raw = d.get("rtl")
     rtl = None if rtl_raw is None else bool(rtl_raw)
     extra = dict(d.get("extra")) if isinstance(d.get("extra"), dict) else {}
@@ -63,15 +94,15 @@ def _dict_to_record(d: dict[str, Any]) -> MetadataRecord:
         title=title,
         alt_title=alt_title,
         series=series,
-        volume=str(d.get("volume") or ""),
-        number=str(d.get("number") or ""),
+        volume=volume,
+        number=number,
         category=str(d.get("category") or ""),
         summary=str(d.get("summary") or ""),
         language_iso=str(d.get("language_iso") or ""),
         rtl=rtl,
         posted=posted,
-        rating=float(d.get("rating") or 0.0),
-        page_count=int(d.get("page_count") or d.get("filecount") or 0),
+        rating=_safe_float(d.get("rating")),
+        page_count=max(0, _safe_int(d.get("page_count") or d.get("filecount"))),
         age_rating=str(d.get("age_rating") or ""),
         publisher=str(d.get("publisher") or ""),
         isbn=str(d.get("isbn") or ""),

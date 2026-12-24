@@ -13,7 +13,10 @@ import urllib.request
 from typing import Any
 
 _USER_AGENT = "PandaShelf-Client/0.1"
-_CD_FILENAME_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
+_CD_FILENAME_STAR_RE = re.compile(
+    r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", re.IGNORECASE
+)
+_CD_FILENAME_RE = re.compile(r'filename\s*=\s*"?([^";\r\n]+)"?', re.IGNORECASE)
 
 
 class RemoteClientError(RuntimeError):
@@ -33,6 +36,19 @@ def _extract_error_detail(raw_body: bytes, fallback: str) -> str:
             return str(parsed["detail"])
     text = raw_body.decode("utf-8", errors="replace").strip()
     return text[:240] if text else fallback
+
+
+def _parse_cd_filename(header_val: str) -> str:
+    if not header_val:
+        return ""
+    m_star = _CD_FILENAME_STAR_RE.search(header_val)
+    if m_star:
+        raw = m_star.group(1).strip().strip('"')
+        return urllib.parse.unquote(raw).strip()
+    m_plain = _CD_FILENAME_RE.search(header_val)
+    if m_plain:
+        return urllib.parse.unquote(m_plain.group(1).strip()).strip()
+    return ""
 
 
 class RemoteClient:
@@ -383,10 +399,7 @@ class RemoteClient:
                 req, timeout=timeout, context=self._ssl_ctx
             ) as resp:
                 cd = str(resp.headers.get("Content-Disposition") or "")
-                fname = ""
-                m = _CD_FILENAME_RE.search(cd)
-                if m:
-                    fname = urllib.parse.unquote(m.group(1)).strip()
+                fname = _parse_cd_filename(cd)
                 fname = os.path.basename(fname or fallback_name or f"item_{item_id}.bin")
                 if not fname or fname in (".", ".."):
                     fname = f"item_{item_id}.bin"
@@ -413,6 +426,8 @@ class RemoteClient:
             raise RemoteClientError(detail, status_code=exc.code) from exc
         except urllib.error.URLError as exc:
             raise RemoteClientError(f"Download failed: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise RemoteClientError("Download timed out") from exc
 
     def list_favorite_folders(self) -> dict[str, Any]:
         return dict(self._request_json("GET", "/api/favorites/folders"))
@@ -486,6 +501,7 @@ class RemoteClient:
         query: str,
         *,
         isbn: str = "",
+        target: str = "series",
         providers: list[str] | None = None,
         limit_per_provider: int = 6,
         refresh: bool = False,
@@ -498,6 +514,7 @@ class RemoteClient:
                     "library_id": int(library_id),
                     "query": query,
                     "isbn": isbn,
+                    "target": target,
                     "providers": list(providers or []),
                     "limit_per_provider": int(limit_per_provider),
                     "refresh": bool(refresh),

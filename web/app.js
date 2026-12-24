@@ -48,7 +48,8 @@ function saveUiPrefs() {
         viewLayout: state.viewLayout,
         thumbSize: state.thumbSize,
         showInfoPane: state.showInfoPane,
-        sort: state.sort,
+        itemSort: state.itemSort,
+        seriesSort: state.seriesSort,
         pagingMode: state.pagingMode,
         pageSize: state.pageSize,
         nav: state.nav,
@@ -63,6 +64,16 @@ function saveUiPrefs() {
 }
 
 const _savedPrefs = loadUiPrefs();
+const _initItemSort = ITEM_SORTS.some(([v]) => v === _savedPrefs.itemSort)
+  ? _savedPrefs.itemSort
+  : ITEM_SORTS.some(([v]) => v === _savedPrefs.sort)
+    ? _savedPrefs.sort
+    : "posted_desc";
+const _initSeriesSort = SERIES_SORTS.some(([v]) => v === _savedPrefs.seriesSort)
+  ? _savedPrefs.seriesSort
+  : SERIES_SORTS.some(([v]) => v === _savedPrefs.sort)
+    ? _savedPrefs.sort
+    : "title_asc";
 
 const state = {
   authEnabled: true,
@@ -78,7 +89,8 @@ const state = {
   categories: [],
   mediaType: "",
   includeHidden: false,
-  sort: _savedPrefs.sort || "posted_desc",
+  itemSort: _initItemSort,
+  seriesSort: _initSeriesSort,
   viewLayout: _savedPrefs.viewLayout === "list" ? "list" : "grid",
   thumbSize: Number(_savedPrefs.thumbSize) || 175,
   showInfoPane: Boolean(_savedPrefs.showInfoPane),
@@ -103,6 +115,11 @@ const state = {
   isLoadingMore: false,
   hasMore: false,
   viewRequestSeq: 0,
+  tagsRequestSeq: 0,
+  categoriesRequestSeq: 0,
+  detailRequestSeq: 0,
+  infoRequestSeq: 0,
+  matchRequestSeq: 0,
   lastScrollTop: 0,
   suppressAutoPrevUntil: 0,
   autoPrevCooldownUntil: 0,
@@ -121,6 +138,22 @@ const $ = (id) => document.getElementById(id);
 
 function getActiveLimit() {
   return state.pagingMode === "infinite" ? INFINITE_BATCH_SIZE : state.pageSize;
+}
+
+function getActiveSort() {
+  return isSeriesModeActive() ? state.seriesSort : state.itemSort;
+}
+
+function setActiveSort(val) {
+  if (isSeriesModeActive()) {
+    state.seriesSort = SERIES_SORTS.some(([v]) => v === val) ? val : SERIES_SORTS[0][0];
+  } else {
+    state.itemSort = ITEM_SORTS.some(([v]) => v === val) ? val : ITEM_SORTS[0][0];
+  }
+}
+
+function isInfoPaneVisible() {
+  return Boolean(state.showInfoPane && !window.matchMedia?.("(max-width: 1080px)")?.matches);
 }
 
 function scrollMainToTop() {
@@ -179,6 +212,29 @@ function showToast(msg, ms = 2600) {
   toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
 }
 
+async function copyInputValue(inp) {
+  const text = inp?.value || "";
+  if (!text) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      showToast("Copied to clipboard.");
+      return;
+    }
+  } catch {
+    // Fall back to execCommand for plain-HTTP LAN origins
+  }
+  try {
+    inp.focus();
+    inp.select();
+    inp.setSelectionRange?.(0, text.length);
+    const ok = document.execCommand("copy");
+    showToast(ok ? "Copied to clipboard." : "Select and copy manually.", 2600);
+  } catch {
+    showToast("Copy unavailable; please copy manually.", 3000);
+  }
+}
+
 async function apiFetch(path, opts = {}) {
   const res = await fetch(`${BASE}${path}`, {
     credentials: "same-origin",
@@ -217,19 +273,19 @@ function getLibraryExternalProviders(libraryId) {
 function invalidateDetailCache(itemId = null) {
   if (itemId === null) {
     state.detailCache.clear();
-    if (state.showInfoPane && state.infoItemId) {
+    if (isInfoPaneVisible() && state.infoItemId) {
       populateInfoPane(state.infoItemId, true);
     }
     return;
   }
   state.detailCache.delete(itemId);
-  if (state.showInfoPane && state.infoItemId === itemId) {
+  if (isInfoPaneVisible() && state.infoItemId === itemId) {
     populateInfoPane(itemId, true);
   }
 }
 
 function syncInfoPaneSelection(items) {
-  if (!state.showInfoPane) return;
+  if (!isInfoPaneVisible()) return;
   if (items.length && !items.some((x) => x.id === state.infoItemId)) {
     populateInfoPane(items[0].id);
   } else if (!items.length) {
@@ -242,6 +298,12 @@ function syncInfoPaneSelection(items) {
 // Auth & Boot
 // ------------------------------------------------------------------
 function showAuthOverlay(needsSetup) {
+  if (state.ws) {
+    const oldWs = state.ws;
+    state.ws = null;
+    oldWs.close();
+  }
+  closeFavFolderPopover();
   $("app-shell").classList.add("hidden");
   $("auth-overlay").classList.remove("hidden");
   $("setup-hint").classList.toggle("hidden", !needsSetup);
@@ -328,7 +390,6 @@ async function boot() {
     }
     updateNavActiveClasses();
     await loadCategories();
-    await loadTags();
     await loadView();
     connectWebSocket();
   } catch (err) {
@@ -368,11 +429,6 @@ $("btn-logout").addEventListener("click", async () => {
   } catch {
     // ignore
   }
-  if (state.ws) {
-    state.ws.close();
-    state.ws = null;
-  }
-  closeFavFolderPopover();
   state.detailCache.clear();
   state.favFolders = [];
   state.favTotal = 0;
@@ -398,7 +454,11 @@ function updateScanBadge(scan) {
 }
 
 function connectWebSocket() {
-  if (state.ws) state.ws.close();
+  if (state.ws) {
+    const prev = state.ws;
+    state.ws = null;
+    prev.close();
+  }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${window.location.host}${BASE}/ws`);
   state.ws = ws;
@@ -425,7 +485,6 @@ function connectWebSocket() {
       loadLibraries();
       loadFavoriteFolders();
       loadCategories();
-      loadTags();
       loadView();
     } else if (msg.type === "scan_error") {
       updateScanBadge({ running: false });
@@ -549,12 +608,14 @@ function updateNavActiveClasses() {
 }
 
 async function loadCategories() {
+  const reqSeq = ++state.categoriesRequestSeq;
   const params = new URLSearchParams();
   if (state.nav === "library" && state.libraryId) {
     params.set("library_id", String(state.libraryId));
   }
   const qs = params.toString();
   const data = await apiFetch(`/api/categories${qs ? `?${qs}` : ""}`);
+  if (reqSeq !== state.categoriesRequestSeq) return;
   state.categories = data.categories || [];
   if (state.category && !state.categories.includes(state.category)) {
     state.category = "";
@@ -569,6 +630,7 @@ async function loadCategories() {
 }
 
 async function loadTags() {
+  const reqSeq = ++state.tagsRequestSeq;
   const params = new URLSearchParams({ limit: "200" });
   if (state.nav === "library" && state.libraryId) {
     params.set("library_id", String(state.libraryId));
@@ -595,6 +657,7 @@ async function loadTags() {
     params.set("q", state.tagFilterText.trim());
   }
   const data = await apiFetch(`/api/tags?${params}`);
+  if (reqSeq !== state.tagsRequestSeq) return;
   state.tags = data.tags || [];
   renderTags();
 }
@@ -645,7 +708,7 @@ function toggleIncludeTag(tag) {
   state.offset = 0;
   renderTags();
   loadView();
-  if (state.showInfoPane && state.infoItemId) {
+  if (isInfoPaneVisible() && state.infoItemId) {
     populateInfoPane(state.infoItemId);
   }
 }
@@ -663,7 +726,7 @@ function toggleExcludeTag(tag) {
   state.offset = 0;
   renderTags();
   loadView();
-  if (state.showInfoPane && state.infoItemId) {
+  if (isInfoPaneVisible() && state.infoItemId) {
     populateInfoPane(state.infoItemId);
   }
 }
@@ -695,12 +758,10 @@ function syncToolbarControls() {
 
   const seriesMode = isSeriesModeActive();
   const options = seriesMode ? SERIES_SORTS : ITEM_SORTS;
+  const activeSort = getActiveSort();
   const sortSel = $("sort-select");
-  if (!options.some(([v]) => v === state.sort)) {
-    state.sort = options[0][0];
-  }
   sortSel.innerHTML = options
-    .map(([v, label]) => `<option value="${v}" ${v === state.sort ? "selected" : ""}>${label}</option>`)
+    .map(([v, label]) => `<option value="${v}" ${v === activeSort ? "selected" : ""}>${label}</option>`)
     .join("");
 
   const hideItemFilters = seriesMode || state.nav === "continue" || state.seriesId !== null;
@@ -1048,7 +1109,7 @@ async function fetchViewBatch(limit, offset) {
     const lib = state.libraries.find((l) => l.id === state.libraryId);
     const params = new URLSearchParams({
       library_id: String(state.libraryId),
-      sort: state.sort,
+      sort: state.seriesSort,
       limit: String(limit),
       offset: String(offset),
     });
@@ -1066,7 +1127,7 @@ async function fetchViewBatch(limit, offset) {
   }
 
   const params = new URLSearchParams({
-    sort: state.sort,
+    sort: state.itemSort,
     limit: String(limit),
     offset: String(offset),
   });
@@ -1544,12 +1605,13 @@ async function fetchItemDetailCached(itemId, force = false) {
 }
 
 async function populateInfoPane(itemId, force = false) {
-  if (!state.showInfoPane) return;
+  if (!isInfoPaneVisible()) return;
+  const reqSeq = ++state.infoRequestSeq;
   state.infoItemId = itemId;
   const body = $("info-pane-body");
   try {
     const it = await fetchItemDetailCached(itemId, force);
-    if (state.infoItemId !== itemId) return;
+    if (reqSeq !== state.infoRequestSeq || state.infoItemId !== itemId) return;
     const metaBits = [
       it.category ? `<strong>Category:</strong> ${esc(it.category)}` : "",
       `<strong>Format:</strong> ${esc((it.media_type || "comic").toUpperCase())}`,
@@ -1655,6 +1717,7 @@ function handlePageJumpSubmit() {
 // Item Detail Modal
 // ------------------------------------------------------------------
 async function openItemDetail(itemId) {
+  const reqSeq = ++state.detailRequestSeq;
   const modal = $("detail-modal");
   const body = $("detail-body");
   body.innerHTML = `<div class="muted">Loading details...</div>`;
@@ -1662,6 +1725,7 @@ async function openItemDetail(itemId) {
 
   try {
     const it = await fetchItemDetailCached(itemId, true);
+    if (reqSeq !== state.detailRequestSeq || modal.classList.contains("hidden")) return;
     const metaRows = [
       ["Format", (it.media_type || "comic").toUpperCase()],
       ["Series", it.series ? `${it.series}${it.volume ? ` (Vol. ${it.volume})` : ""}` : ""],
@@ -1755,6 +1819,7 @@ async function openItemDetail(itemId) {
       </div>
     `;
   } catch (err) {
+    if (reqSeq !== state.detailRequestSeq) return;
     body.innerHTML = `<div class="error-msg">${esc(err.message)}</div>`;
   }
 }
@@ -1769,6 +1834,7 @@ $("detail-body").addEventListener("click", async (e) => {
 
   const favFolderBtn = e.target.closest("[data-fav-folder-btn]");
   if (favFolderBtn) {
+    e.stopPropagation();
     const mainFavBtn = $("detail-fav-btn");
     const id = Number(favFolderBtn.dataset.favFolderBtn);
     const curFid = mainFavBtn?.dataset.folderId ? Number(mainFavBtn.dataset.folderId) : null;
@@ -1777,6 +1843,7 @@ $("detail-body").addEventListener("click", async (e) => {
       favorite: mainFavBtn?.dataset.favVal === "1",
       favoriteFolderId: curFid,
       anchorEl: favFolderBtn,
+      toggle: true,
       onUpdated: (res) => syncDetailFavButton(mainFavBtn, res),
     });
     return;
@@ -1946,12 +2013,16 @@ async function runMatchSearch() {
     document.querySelectorAll('#match-providers-list input[name="match_prov"]:checked'),
   ).map((el) => el.value);
 
-  if (!query && !isbn) return;
+  if (!query && !isbn) {
+    showToast("Enter a title or ISBN to search.");
+    return;
+  }
   if (!checkedProvs.length) {
     showToast("Select at least one provider.");
     return;
   }
 
+  const reqSeq = ++state.matchRequestSeq;
   const btn = $("match-search-btn");
   const errBox = $("match-errors");
   const resBox = $("match-results");
@@ -1966,11 +2037,13 @@ async function runMatchSearch() {
         library_id: matchState.libraryId,
         query,
         isbn,
+        target: matchState.targetType,
         providers: checkedProvs,
         limit_per_provider: 6,
         refresh: $("match-refresh-cb").checked,
       }),
     });
+    if (reqSeq !== state.matchRequestSeq) return;
 
     const errEntries = Object.entries(data.errors || {});
     if (errEntries.length) {
@@ -2019,11 +2092,14 @@ async function runMatchSearch() {
       })
       .join("");
   } catch (err) {
+    if (reqSeq !== state.matchRequestSeq) return;
     resBox.innerHTML = "";
     errBox.textContent = err.message;
     errBox.classList.remove("hidden");
   } finally {
-    btn.disabled = false;
+    if (reqSeq === state.matchRequestSeq) {
+      btn.disabled = false;
+    }
   }
 }
 
@@ -2058,7 +2134,6 @@ $("match-results").addEventListener("click", async (e) => {
     const count = (res.updated_fields || []).length;
     showToast(count ? `Updated ${count} field(s) from ${match.provider}.` : "No unlocked fields changed.", 3200);
     invalidateDetailCache(matchState.targetType === "item" ? matchState.targetId : null);
-    await loadTags();
     await loadView();
     if (matchState.targetType === "item" && !$("detail-modal").classList.contains("hidden")) {
       await openItemDetail(matchState.targetId);
@@ -2159,7 +2234,6 @@ $("edit-meta-form").addEventListener("submit", async (e) => {
     showToast("Metadata saved.");
     invalidateDetailCache(editState.targetType === "item" ? editState.targetId : null);
     await loadCategories();
-    await loadTags();
     await loadView();
     if (editState.targetType === "item" && !$("detail-modal").classList.contains("hidden")) {
       await openItemDetail(editState.targetId);
@@ -2182,8 +2256,10 @@ $("series-banner").addEventListener("click", (e) => {
 });
 
 // ------------------------------------------------------------------
-// Favorite Folders & Outward Right-Click Popover
+// Favorite Folders & Outward Right-Click / Touch Popover
 // ------------------------------------------------------------------
+let favPopoverAnchor = null;
+
 function syncDetailFavButton(btn, res) {
   if (!btn) return;
   const fav = Boolean(res.favorite);
@@ -2199,6 +2275,7 @@ function syncDetailFavButton(btn, res) {
 }
 
 function closeFavFolderPopover() {
+  favPopoverAnchor = null;
   const pop = $("fav-folder-popover");
   if (pop) {
     pop.classList.add("hidden");
@@ -2278,9 +2355,22 @@ async function applyItemFavorite(itemId, favorite, favoriteFolderId = null, onUp
   }
 }
 
-function openFavFolderPopover({ itemId, favorite, favoriteFolderId, anchorEl, onUpdated = null }) {
+function openFavFolderPopover({
+  itemId,
+  favorite,
+  favoriteFolderId,
+  anchorEl,
+  toggle = false,
+  onUpdated = null,
+}) {
   const pop = $("fav-folder-popover");
   if (!pop || !anchorEl) return;
+
+  if (toggle && !pop.classList.contains("hidden") && favPopoverAnchor === anchorEl) {
+    closeFavFolderPopover();
+    return;
+  }
+  favPopoverAnchor = anchorEl;
 
   const isUnsorted = Boolean(favorite) && (favoriteFolderId === null || favoriteFolderId === 0);
   const itemsHtml = [
@@ -2412,10 +2502,6 @@ $("sidebar").addEventListener("click", (e) => {
   }
 });
 
-$("brand-home").addEventListener("click", () => {
-  closeMobileSidebar();
-});
-
 $("btn-toolbar-filters")?.addEventListener("click", () => {
   const tb = $("toolbar");
   if (!tb) return;
@@ -2423,7 +2509,12 @@ $("btn-toolbar-filters")?.addEventListener("click", () => {
   $("btn-toolbar-filters").setAttribute("aria-expanded", isOpen ? "true" : "false");
 });
 
-window.addEventListener("resize", syncSidebarBackdrop);
+window.addEventListener("resize", () => {
+  syncSidebarBackdrop();
+  if (isInfoPaneVisible() && state.loadedKind === "items" && state.loadedItems.length) {
+    syncInfoPaneSelection(state.loadedItems);
+  }
+});
 
 $("btn-new-fav-folder").addEventListener("click", async () => {
   const name = window.prompt("New favorite folder name:");
@@ -2498,12 +2589,12 @@ $("fav-folder-nav").addEventListener("click", async (e) => {
   saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
-  loadTags();
   loadView();
 });
 
 $("brand-home").addEventListener("click", (e) => {
   e.preventDefault();
+  closeMobileSidebar();
   state.nav = "recent";
   state.favFolderId = null;
   state.libraryId = null;
@@ -2517,7 +2608,6 @@ $("brand-home").addEventListener("click", (e) => {
   saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
-  loadTags();
   loadView();
 });
 
@@ -2532,7 +2622,6 @@ $("quick-nav").addEventListener("click", (e) => {
   saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
-  loadTags();
   loadView();
 });
 
@@ -2550,7 +2639,6 @@ $("library-nav").addEventListener("click", (e) => {
   saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
-  loadTags();
   loadView();
 });
 
@@ -2590,7 +2678,7 @@ $("media-filter").addEventListener("change", (e) => {
 });
 
 $("sort-select").addEventListener("change", (e) => {
-  state.sort = e.target.value;
+  setActiveSort(e.target.value);
   state.offset = 0;
   saveUiPrefs();
   loadView();
@@ -2712,8 +2800,12 @@ $("chk-info-pane").addEventListener("change", (e) => {
   state.showInfoPane = e.target.checked;
   $("info-pane").classList.toggle("hidden", !state.showInfoPane);
   saveUiPrefs();
-  if (state.showInfoPane && state.infoItemId) {
-    populateInfoPane(state.infoItemId);
+  if (isInfoPaneVisible()) {
+    if (state.infoItemId) {
+      populateInfoPane(state.infoItemId);
+    } else if (state.loadedKind === "items" && state.loadedItems.length) {
+      syncInfoPaneSelection(state.loadedItems);
+    }
   }
 });
 
@@ -2762,7 +2854,7 @@ $("active-filters").addEventListener("click", (e) => {
 
 let hoverInfoTimer = null;
 $("grid-container").addEventListener("mouseover", (e) => {
-  if (!state.showInfoPane) return;
+  if (!isInfoPaneVisible()) return;
   const el = e.target.closest("[data-item-id]");
   if (!el) return;
   const id = Number(el.dataset.itemId);
@@ -2793,7 +2885,7 @@ $("grid-container").addEventListener("click", (e) => {
     loadView();
   } else if (el.dataset.itemId) {
     const id = Number(el.dataset.itemId);
-    if (state.showInfoPane) {
+    if (isInfoPaneVisible()) {
       populateInfoPane(id);
     }
     openItemDetail(id);
@@ -2933,7 +3025,7 @@ document.addEventListener("click", (e) => {
   if (copyBtn) {
     const inp = $(copyBtn.dataset.copy);
     if (inp) {
-      navigator.clipboard.writeText(inp.value).then(() => showToast("Copied to clipboard."));
+      copyInputValue(inp);
     }
     return;
   }
@@ -2977,11 +3069,21 @@ document.addEventListener("keydown", (e) => {
   if (!$("auth-overlay").classList.contains("hidden")) return;
 
   if (e.key === "Escape") {
-    closeFavFolderPopover();
-    $("match-modal").classList.add("hidden");
-    $("edit-meta-modal").classList.add("hidden");
-    $("detail-modal").classList.add("hidden");
-    $("devices-modal").classList.add("hidden");
+    const pop = $("fav-folder-popover");
+    if (pop && !pop.classList.contains("hidden")) {
+      closeFavFolderPopover();
+      return;
+    }
+    for (const modalId of ["match-modal", "edit-meta-modal", "devices-modal", "detail-modal"]) {
+      const m = $(modalId);
+      if (m && !m.classList.contains("hidden")) {
+        m.classList.add("hidden");
+        return;
+      }
+    }
+    if (isMobileViewport() && !$("sidebar").classList.contains("collapsed")) {
+      closeMobileSidebar();
+    }
     return;
   }
 

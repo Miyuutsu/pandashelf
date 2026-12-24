@@ -52,14 +52,20 @@ def verify_password(password: str, stored_hash: str) -> bool:
     except (ValueError, TypeError):
         return False
 
-    actual = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=n,
-        r=r,
-        p=p,
-        dklen=len(expected),
-    )
+    if n <= 0 or r <= 0 or p <= 0 or not expected:
+        return False
+
+    try:
+        actual = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n,
+            r=r,
+            p=p,
+            dklen=len(expected),
+        )
+    except (ValueError, MemoryError):
+        return False
     return hmac.compare_digest(actual, expected)
 
 
@@ -152,6 +158,8 @@ def create_user(
         raise ValueError("Password must be at least 6 characters.")
     if role not in ("admin", "user"):
         raise ValueError("Role must be 'admin' or 'user'.")
+    if get_user_by_username(conn, clean_name) is not None:
+        raise ValueError(f"User '{clean_name}' already exists.")
 
     pw_hash = hash_password(password)
     opds_token = generate_token(24)
@@ -226,9 +234,9 @@ def authenticate_credentials(
     ).fetchone()
     if not row or not row[4]:
         return None
-    pw_ok = verify_password(secret, str(row[5]))
-    tok_ok = allow_opds_token and bool(row[3]) and hmac.compare_digest(secret, str(row[3]))
-    if not (pw_ok or tok_ok):
+    if allow_opds_token and row[3] and hmac.compare_digest(secret, str(row[3])):
+        return _row_to_user(row[:5])
+    if not verify_password(secret, str(row[5])):
         return None
     return _row_to_user(row[:5])
 

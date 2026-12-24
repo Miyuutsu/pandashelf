@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import threading
 import tomllib
 from dataclasses import dataclass
 from typing import Any
@@ -399,13 +400,13 @@ def _format_toml_value(val: Any) -> str:
     if isinstance(val, (int, float)):
         return str(val)
     if isinstance(val, (list, tuple)):
-        inner = ", ".join(_format_toml_value(v) for v in val)
+        inner = ", ".join(_format_toml_value(v) for v in val if v is not None)
         return f"[{inner}]"
     return json.dumps(str(val), ensure_ascii=False)
 
 
 def _emit_toml_table(header_parts: list[str], data: dict[str, Any], lines: list[str]) -> None:
-    scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
+    scalars = [(k, v) for k, v in data.items() if v is not None and not isinstance(v, dict)]
     subtables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
 
     if scalars or not subtables:
@@ -427,7 +428,7 @@ def _emit_toml_array_of_tables(name: str, items: list[dict[str, Any]], lines: li
             continue
         lines.append(f"[[{header}]]")
         for k, v in entry.items():
-            if not isinstance(v, dict):
+            if v is not None and not isinstance(v, dict):
                 lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
         lines.append("")
 
@@ -449,15 +450,20 @@ def save_config(config_path: str, cfg: dict[str, Any]) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    tmp_path = f"{config_path}.tmp.{os.getpid()}"
+    tmp_path = f"{config_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     if config_path.lower().endswith(".json"):
         payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
     else:
         payload = _dump_toml(cfg)
 
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(payload)
-    os.replace(tmp_path, config_path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_path, config_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
 
 
 def resolve_paths(cfg: dict[str, Any], base_override: str | None = None) -> AppPaths:
@@ -667,6 +673,14 @@ def key_event_matches(event: Any, seq_str: str | None) -> bool:
         comb = QtCore.QKeyCombination(clean_mods, QtCore.Qt.Key(key))
         if seq[0] == comb:
             return True
-        if seq_str == "=" and key == QtCore.Qt.Key.Key_Plus:
+        if (
+            seq_str == "="
+            and key == QtCore.Qt.Key.Key_Plus
+            and clean_mods
+            in (
+                QtCore.Qt.KeyboardModifier.NoModifier,
+                QtCore.Qt.KeyboardModifier.ShiftModifier,
+            )
+        ):
             return True
     return False

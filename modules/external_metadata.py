@@ -1,11 +1,12 @@
 """
-Free, unpaywalled external metadata lookup engine (AniList, MangaDex, OpenLibrary, Google Books).
+Free, unpaywalled metadata lookup engine (RanobeDB, AniList, MangaDex, OpenLibrary, Google Books).
 
 Strictly opt-in per library: no outbound requests are issued for libraries whose
 `external_providers` list is empty.
 """
 
 import contextlib
+import hashlib
 import html
 import json
 import os
@@ -29,7 +30,6 @@ _USER_AGENT = "PandaShelf/0.1 (self-hosted library manager)"
 _CACHE_TTL_SECONDS = 7 * 86400
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
-_NORM_TITLE_RE = re.compile(r"[^a-z0-9]+")
 _ISBN_CLEAN_RE = re.compile(r"[^0-9Xx]")
 _YEAR_RE = re.compile(r"\b(1[89]\d{2}|20\d{2})\b")
 
@@ -124,6 +124,24 @@ def _clean_text(raw: str | None) -> str:
     return "\n".join(ln for ln in lines if ln).strip()
 
 
+def _safe_float(raw: Any, default: float = 0.0) -> float:
+    if raw is None or raw == "":
+        return default
+    with contextlib.suppress(TypeError, ValueError):
+        return float(raw)
+    return default
+
+
+def _safe_int(raw: Any, default: int = 0) -> int:
+    if raw is None or raw == "":
+        return default
+    with contextlib.suppress(TypeError, ValueError):
+        return int(raw)
+    with contextlib.suppress(TypeError, ValueError):
+        return int(float(raw))
+    return default
+
+
 def _title_similarity(
     query: str,
     title: str,
@@ -151,10 +169,11 @@ def _throttle(provider: str) -> None:
     with _RATE_LOCK:
         now = time.monotonic()
         last = _LAST_REQ_AT.get(provider, 0.0)
-        wait = interval - (now - last)
-        if wait > 0:
-            time.sleep(wait)
-        _LAST_REQ_AT[provider] = time.monotonic()
+        target = max(now, last + interval)
+        _LAST_REQ_AT[provider] = target
+        wait = target - now
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _http_json(
@@ -391,14 +410,14 @@ def _search_anilist(
             if str(t.get("name") or "").strip()
             and not t.get("isMediaSpoiler")
             and not t.get("isGeneralSpoiler")
-            and int(t.get("rank") or 0) >= 60
+            and _safe_int(t.get("rank")) >= 60
         ]
 
         avg = m.get("averageScore")
         rating = round(float(avg) / 20.0, 2) if isinstance(avg, (int, float)) and avg > 0 else 0.0
         fmt_map = {"NOVEL": "Light Novel", "MANGA": "Manga", "ONE_SHOT": "One-Shot"}
         raw_fmt = str(m.get("format") or "").upper()
-        year = int(((m.get("startDate") or {}).get("year")) or 0)
+        year = _safe_int((m.get("startDate") or {}).get("year"))
 
         sim = _title_similarity(
             query,
@@ -455,7 +474,14 @@ def _pick_lang_text(mapping: dict[str, Any] | None) -> str:
     return ""
 
 
-def _search_mangadex(query: str, limit: int = 8) -> list[ExternalMatch]:
+def _search_mangadex(
+    query: str,
+    limit: int = 8,
+    *,
+    alt_queries: list[str] | None = None,
+    local_authors: list[str] | None = None,
+    target: str = "series",
+) -> list[ExternalMatch]:
     params = urllib.parse.urlencode(
         [
             ("title", query),
@@ -474,12 +500,16 @@ def _search_mangadex(query: str, limit: int = 8) -> list[ExternalMatch]:
         attrs = item.get("attributes") or {}
         title = _pick_lang_text(attrs.get("title"))
         alt = ""
+        extra_titles: list[str] = []
         for alt_map in attrs.get("altTitles") or []:
             if isinstance(alt_map, dict):
-                cand = alt_map.get("ja") or alt_map.get("en") or ""
-                if isinstance(cand, str) and cand.strip() and cand.strip() != title:
-                    alt = cand.strip()
-                    break
+                for val in alt_map.values():
+                    if isinstance(val, str) and val.strip() and val.strip() != title:
+                        extra_titles.append(val.strip())
+                if not alt:
+                    cand = alt_map.get("ja") or alt_map.get("en") or ""
+                    if isinstance(cand, str) and cand.strip() and cand.strip() != title:
+                        alt = cand.strip()
 
         authors: list[str] = []
         artists: list[str] = []
@@ -524,7 +554,7 @@ def _search_mangadex(query: str, limit: int = 8) -> list[ExternalMatch]:
                 alt_title=alt,
                 summary=_clean_text(_pick_lang_text(attrs.get("description"))),
                 status=str(attrs.get("status") or "").title(),
-                year=int(attrs.get("year") or 0),
+                year=_safe_int(attrs.get("year")),
                 language_iso=str(attrs.get("originalLanguage") or "").lower(),
                 media_format="Manga",
                 authors=authors,
@@ -533,13 +563,30 @@ def _search_mangadex(query: str, limit: int = 8) -> list[ExternalMatch]:
                 tags=tags[:12],
                 cover_url=cover_url,
                 url=f"https://mangadex.org/title/{mid}" if mid else "",
-                score=_title_similarity(query, title, alt),
+                score=_title_similarity(
+                    query,
+                    title,
+                    alt,
+                    extra_titles=extra_titles,
+                    alt_queries=alt_queries,
+                    local_authors=local_authors,
+                    cand_authors=[*authors, *artists],
+                    target=target,
+                ),
             )
         )
     return out
 
 
-def _search_openlibrary(query: str, isbn: str = "", limit: int = 8) -> list[ExternalMatch]:
+def _search_openlibrary(
+    query: str,
+    isbn: str = "",
+    limit: int = 8,
+    *,
+    alt_queries: list[str] | None = None,
+    local_authors: list[str] | None = None,
+    target: str = "series",
+) -> list[ExternalMatch]:
     clean_isbn = _ISBN_CLEAN_RE.sub("", isbn)
     params_dict: dict[str, str] = {
         "limit": str(limit),
@@ -571,7 +618,20 @@ def _search_openlibrary(query: str, isbn: str = "", limit: int = 8) -> list[Exte
         cover_i = doc.get("cover_i")
         cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if cover_i else ""
 
-        score = 0.99 if clean_isbn else _title_similarity(query, title, alt)
+        score = (
+            0.99
+            if clean_isbn
+            else _title_similarity(
+                query,
+                title,
+                alt,
+                extra_titles=[f"{title}: {alt}"] if (title and alt) else None,
+                alt_queries=alt_queries,
+                local_authors=local_authors,
+                cand_authors=authors,
+                target=target,
+            )
+        )
         out.append(
             ExternalMatch(
                 provider="openlibrary",
@@ -579,7 +639,7 @@ def _search_openlibrary(query: str, isbn: str = "", limit: int = 8) -> list[Exte
                 title=title,
                 alt_title=alt,
                 publisher=pubs[0] if pubs else "",
-                year=int(doc.get("first_publish_year") or 0),
+                year=_safe_int(doc.get("first_publish_year")),
                 language_iso=lang_iso,
                 isbn=chosen_isbn,
                 media_format="Book",
@@ -593,7 +653,15 @@ def _search_openlibrary(query: str, isbn: str = "", limit: int = 8) -> list[Exte
     return out
 
 
-def _search_google_books(query: str, isbn: str = "", limit: int = 8) -> list[ExternalMatch]:
+def _search_google_books(
+    query: str,
+    isbn: str = "",
+    limit: int = 8,
+    *,
+    alt_queries: list[str] | None = None,
+    local_authors: list[str] | None = None,
+    target: str = "series",
+) -> list[ExternalMatch]:
     clean_isbn = _ISBN_CLEAN_RE.sub("", isbn)
     q_expr = f"isbn:{clean_isbn}" if clean_isbn else query
     params = urllib.parse.urlencode({"q": q_expr, "maxResults": str(min(20, limit))})
@@ -625,13 +693,26 @@ def _search_google_books(query: str, isbn: str = "", limit: int = 8) -> list[Ext
         if m_yr:
             year = int(m_yr.group(1))
 
-        rating = float(info.get("averageRating") or 0.0)
+        rating = _safe_float(info.get("averageRating"))
         img_links = info.get("imageLinks") or {}
         cover_url = str(img_links.get("thumbnail") or img_links.get("smallThumbnail") or "")
         if cover_url.startswith("http://"):
             cover_url = "https://" + cover_url[7:]
 
-        score = 0.99 if clean_isbn else _title_similarity(query, title, alt)
+        score = (
+            0.99
+            if clean_isbn
+            else _title_similarity(
+                query,
+                title,
+                alt,
+                extra_titles=[f"{title}: {alt}"] if (title and alt) else None,
+                alt_queries=alt_queries,
+                local_authors=local_authors,
+                cand_authors=authors,
+                target=target,
+            )
+        )
         out.append(
             ExternalMatch(
                 provider="google_books",
@@ -653,6 +734,15 @@ def _search_google_books(query: str, isbn: str = "", limit: int = 8) -> list[Ext
             )
         )
     return out
+
+
+def _context_cache_digest(authors: list[str] | None, alt_queries: list[str] | None) -> str:
+    norm_a = sorted({a.strip().lower() for a in (authors or []) if a and a.strip()})
+    norm_q = [q.strip().lower() for q in (alt_queries or []) if q and q.strip()]
+    if not norm_a and not norm_q:
+        return ""
+    raw = json.dumps({"a": norm_a, "q": norm_q}, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def search_provider(
@@ -699,8 +789,10 @@ def search_provider(
             )
             return [ExternalMatch(**row) for row in rows]
 
+    ctx_sig = _context_cache_digest(authors, alt_queries)
     cache_key = (
-        f"q={clean_q.lower()}|isbn={clean_isbn}|lim={limit}|tgt={target}|nov={int(prefer_novel)}"
+        f"q={clean_q.lower()}|isbn={clean_isbn}|lim={limit}|"
+        f"tgt={target}|nov={int(prefer_novel)}|ctx={ctx_sig}"
     )
     if not refresh:
         cached = _cache_get(cache_conn, provider, cache_key)
@@ -725,11 +817,31 @@ def search_provider(
             prefer_novel=prefer_novel,
         )
     elif provider == "mangadex":
-        matches = _search_mangadex(clean_q, limit=limit)
+        matches = _search_mangadex(
+            clean_q,
+            limit=limit,
+            alt_queries=alt_queries,
+            local_authors=authors,
+            target=target,
+        )
     elif provider == "openlibrary":
-        matches = _search_openlibrary(clean_q, isbn=clean_isbn, limit=limit)
+        matches = _search_openlibrary(
+            clean_q,
+            isbn=clean_isbn,
+            limit=limit,
+            alt_queries=alt_queries,
+            local_authors=authors,
+            target=target,
+        )
     elif provider == "google_books":
-        matches = _search_google_books(clean_q, isbn=clean_isbn, limit=limit)
+        matches = _search_google_books(
+            clean_q,
+            isbn=clean_isbn,
+            limit=limit,
+            alt_queries=alt_queries,
+            local_authors=authors,
+            target=target,
+        )
     else:
         raise ValueError(f"Unknown external metadata provider: {provider}")
 
@@ -785,9 +897,9 @@ def search_external_for_library(
 
     results.sort(
         key=lambda r: (
-            float(r.get("score") or 0.0),
+            _safe_float(r.get("score")),
             1 if r.get("provider") == "ranobedb" else 0,
-            float(r.get("rating") or 0.0),
+            _safe_float(r.get("rating")),
         ),
         reverse=True,
     )
@@ -914,7 +1026,11 @@ def apply_match_to_series(
         ext_ids[prov] = {"id": ext_id, "url": str(match.get("url") or "")}
 
     now = int(time.time())
-    new_sort_title = _make_sort_title(new_title) if "title" in updated_fields else None
+    new_sort_title = (
+        _make_sort_title(new_title)
+        if ("title" in updated_fields and "sort_title" not in locks)
+        else None
+    )
     if new_sort_title is not None:
         conn.execute(
             """
@@ -1029,14 +1145,14 @@ def apply_match_to_item(
     new_isbn = _pick_str("isbn", str(row[5] or ""), str(match.get("isbn") or ""))
     new_lang = _pick_str("language_iso", str(row[6] or ""), str(match.get("language_iso") or ""))
 
-    new_rating = float(row[7] or 0.0)
-    cand_rating = float(match.get("rating") or 0.0)
+    new_rating = _safe_float(row[7])
+    cand_rating = _safe_float(match.get("rating"))
     if cand_rating > 0 and "rating" not in locks:
-        new_rating = cand_rating
+        new_rating = max(0.0, min(5.0, cand_rating))
         updated_fields.append("rating")
 
-    new_posted = int(row[8] or 0)
-    cand_year = int(match.get("year") or 0)
+    new_posted = _safe_int(row[8])
+    cand_year = _safe_int(match.get("year"))
     if cand_year and not new_posted and "posted" not in locks:
         ep = _year_to_epoch(cand_year)
         if ep:

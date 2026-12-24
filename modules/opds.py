@@ -1,6 +1,7 @@
 """Pure-stdlib OPDS 1.2 (Atom XML + OpenSearch) feed generator."""
 
 import os
+import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
@@ -15,10 +16,16 @@ NAV_MIME = "application/atom+xml;profile=opds-catalog;kind=navigation"
 ACQ_MIME = "application/atom+xml;profile=opds-catalog;kind=acquisition"
 OPENSEARCH_MIME = "application/opensearchdescription+xml"
 
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
 ET.register_namespace("", ATOM_NS)
 ET.register_namespace("dc", DC_NS)
 ET.register_namespace("opds", OPDS_NS)
 ET.register_namespace("opensearch", OS_NS)
+
+
+def _xml_text(val: Any) -> str:
+    return _XML_ILLEGAL_RE.sub("", str(val or ""))
 
 
 def _atom(tag: str) -> str:
@@ -35,7 +42,10 @@ def _os(tag: str) -> str:
 
 def _iso_utc(ts: int | float | None = None) -> str:
     if ts and ts > 0:
-        return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, OverflowError, ValueError):
+            pass
     return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -68,8 +78,8 @@ def _new_feed(
     updated_ts: int | None = None,
 ) -> ET.Element:
     feed = ET.Element(_atom("feed"))
-    ET.SubElement(feed, _atom("id")).text = feed_id
-    ET.SubElement(feed, _atom("title")).text = title
+    ET.SubElement(feed, _atom("id")).text = _xml_text(feed_id)
+    ET.SubElement(feed, _atom("title")).text = _xml_text(title)
     ET.SubElement(feed, _atom("updated")).text = _iso_utc(updated_ts)
     author = ET.SubElement(feed, _atom("author"))
     ET.SubElement(author, _atom("name")).text = "PandaShelf"
@@ -157,11 +167,12 @@ def _add_nav_entry(
     cover_href: str = "",
 ) -> None:
     entry = ET.SubElement(feed, _atom("entry"))
-    ET.SubElement(entry, _atom("id")).text = entry_id
-    ET.SubElement(entry, _atom("title")).text = title
+    ET.SubElement(entry, _atom("id")).text = _xml_text(entry_id)
+    ET.SubElement(entry, _atom("title")).text = _xml_text(title)
     ET.SubElement(entry, _atom("updated")).text = _iso_utc(updated_ts)
-    if summary:
-        ET.SubElement(entry, _atom("content"), {"type": "text"}).text = summary
+    clean_sum = _xml_text(summary)
+    if clean_sum:
+        ET.SubElement(entry, _atom("content"), {"type": "text"}).text = clean_sum
     ET.SubElement(
         entry,
         _atom("link"),
@@ -360,20 +371,22 @@ def build_acquisition_feed(
         iid = it["id"]
         entry = ET.SubElement(feed, _atom("entry"))
         ET.SubElement(entry, _atom("id")).text = f"urn:pandashelf:item:{iid}"
-        ET.SubElement(entry, _atom("title")).text = it["title"] or it["name"]
+        ET.SubElement(entry, _atom("title")).text = _xml_text(it["title"] or it["name"])
         ET.SubElement(entry, _atom("updated")).text = _iso_utc(it.get("posted") or None)
 
         if it.get("artists_text"):
-            for creator in [c.strip() for c in it["artists_text"].split(",") if c.strip()]:
-                a_el = ET.SubElement(entry, _atom("author"))
-                ET.SubElement(a_el, _atom("name")).text = creator
+            for raw_creator in it["artists_text"].split(","):
+                creator = _xml_text(raw_creator.strip().removesuffix("...").strip())
+                if creator:
+                    a_el = ET.SubElement(entry, _atom("author"))
+                    ET.SubElement(a_el, _atom("name")).text = creator
 
         if it.get("publisher"):
-            ET.SubElement(entry, _dc("publisher")).text = it["publisher"]
+            ET.SubElement(entry, _dc("publisher")).text = _xml_text(it["publisher"])
         if it.get("language_iso"):
-            ET.SubElement(entry, _dc("language")).text = it["language_iso"]
+            ET.SubElement(entry, _dc("language")).text = _xml_text(it["language_iso"])
         if it.get("isbn"):
-            ET.SubElement(entry, _dc("identifier")).text = f"urn:isbn:{it['isbn']}"
+            ET.SubElement(entry, _dc("identifier")).text = f"urn:isbn:{_xml_text(it['isbn'])}"
 
         meta_bits: list[str] = []
         if it.get("series"):
@@ -390,7 +403,9 @@ def build_acquisition_feed(
         if it.get("size_bytes"):
             meta_bits.append(f"{it['size_bytes'] / (1024 * 1024):.1f} MB")
         if meta_bits:
-            ET.SubElement(entry, _atom("summary"), {"type": "text"}).text = " • ".join(meta_bits)
+            ET.SubElement(entry, _atom("summary"), {"type": "text"}).text = _xml_text(
+                " • ".join(meta_bits)
+            )
 
         cover_href = f"{asset_prefix}/{iid}/cover"
         ET.SubElement(

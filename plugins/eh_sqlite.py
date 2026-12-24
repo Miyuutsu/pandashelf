@@ -63,12 +63,15 @@ class Provider(MetadataProvider):
         if os.path.isfile(self.paths.pipeline_db):
             with contextlib.suppress(Exception):
                 pconn = open_master_ro(self.paths.pipeline_db)
-                for nm, ih, sz in pconn.execute(
-                    "SELECT name, info_hash, payload_size FROM torrent_files WHERE valid = 1;"
-                ):
-                    if nm and ih:
-                        cache_by_name[nm].append((ih.lower(), int(sz or 0)))
-                pconn.close()
+                try:
+                    for nm, ih, sz in pconn.execute(
+                        "SELECT name, info_hash, payload_size FROM torrent_files WHERE valid = 1;"
+                    ):
+                        if nm and ih:
+                            cache_by_name[nm].append((ih.lower(), int(sz or 0)))
+                finally:
+                    pconn.close()
+
         cache_path = self.paths.torrent_cache
         if not cache_by_name and cache_path and os.path.isfile(cache_path):
             with contextlib.suppress(Exception), open(cache_path, encoding="utf-8") as f:
@@ -101,96 +104,118 @@ class Provider(MetadataProvider):
             item_gid[it.rel_path] = gid
             item_hash[it.rel_path] = ih
 
-        mconn = open_master_ro(self.paths.eh_db)
-        mcur = mconn.cursor()
-
-        hash_to_gid: dict[str, int] = {}
-        if needed_hashes:
-            hlist = list(needed_hashes)
-            for i in range(0, len(hlist), 900):
-                chunk = hlist[i : i + 900]
-                qm = ",".join("?" for _ in chunk)
-                for gid_v, h_v in mcur.execute(
-                    f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
-                ):
-                    hash_to_gid[h_v.lower()] = gid_v
-            miss_h = [h.upper() for h in hlist if h not in hash_to_gid]
-            for i in range(0, len(miss_h), 900):
-                chunk = miss_h[i : i + 900]
-                qm = ",".join("?" for _ in chunk)
-                for gid_v, h_v in mcur.execute(
-                    f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
-                ):
-                    hash_to_gid[h_v.lower()] = gid_v
-
-        name_to_gid: dict[str, int] = {}
-        if fallback_names:
-            nlist = list(fallback_names)
-            for i in range(0, len(nlist), 900):
-                chunk = nlist[i : i + 900]
-                qm = ",".join("?" for _ in chunk)
-                for gid_v, nm_v in mcur.execute(
-                    f"SELECT gid, name FROM torrent WHERE name IN ({qm});", chunk
-                ):
-                    name_to_gid.setdefault(nm_v, gid_v)
-
-        all_gids: set[int] = set()
-        for it in items:
-            gid = item_gid[it.rel_path]
-            if gid is None and item_hash[it.rel_path]:
-                gid = hash_to_gid.get(item_hash[it.rel_path])
-            if gid is None:
-                gid = name_to_gid.get(it.name)
-            item_gid[it.rel_path] = gid
-            if gid is not None:
-                all_gids.add(gid)
-
-        if not all_gids:
-            mconn.close()
-            return
-
-        avail_cols = {r[1] for r in mcur.execute("PRAGMA table_info(gallery);")}
-        wanted = [
-            "gid",
-            "token",
-            "title",
-            "title_jpn",
-            "category",
-            "uploader",
-            "posted",
-            "rating",
-            "filecount",
-            *TAG_COLS,
-        ]
-        cols = [c for c in wanted if c in avail_cols]
-        col_sql = ", ".join(f"`{c}`" for c in cols)
-
         gal_map: dict[int, dict[str, Any]] = {}
-        glist = list(all_gids)
-        for i in range(0, len(glist), 900):
-            chunk = glist[i : i + 900]
-            qm = ",".join("?" for _ in chunk)
-            for row in mcur.execute(f"SELECT {col_sql} FROM gallery WHERE gid IN ({qm});", chunk):
-                d = dict(zip(cols, row, strict=True))
-                gal_map[d["gid"]] = d
-
         rel_tags: dict[int, set[tuple[str, str]]] = defaultdict(set)
-        for i in range(0, len(glist), 900):
-            chunk = glist[i : i + 900]
-            qm = ",".join("?" for _ in chunk)
-            for gid_v, tname in mcur.execute(
-                f"SELECT gt.gid, t.name FROM gid_tid gt JOIN tag t ON t.id = gt.tid WHERE gt.gid IN ({qm});",
-                chunk,
-            ):
-                if tname:
-                    s = tname.strip().lower()
-                    if ":" in s:
-                        ns, val = s.split(":", 1)
-                        rel_tags[gid_v].add((ns.strip(), val.strip()))
-                    else:
-                        rel_tags[gid_v].add(("other", s))
 
-        mconn.close()
+        mconn = open_master_ro(self.paths.eh_db)
+        try:
+            mcur = mconn.cursor()
+            tables = {
+                str(r[0])
+                for r in mcur.execute("SELECT name FROM sqlite_master WHERE type = 'table';")
+            }
+            if "gallery" not in tables:
+                return
+
+            has_torrent = "torrent" in tables
+            hash_to_gid: dict[str, int] = {}
+            if has_torrent and needed_hashes:
+                hlist = list(needed_hashes)
+                for i in range(0, len(hlist), 900):
+                    chunk = hlist[i : i + 900]
+                    qm = ",".join("?" for _ in chunk)
+                    for gid_v, h_v in mcur.execute(
+                        f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
+                    ):
+                        if h_v:
+                            hash_to_gid[str(h_v).lower()] = int(gid_v)
+                miss_h = [h.upper() for h in hlist if h not in hash_to_gid]
+                for i in range(0, len(miss_h), 900):
+                    chunk = miss_h[i : i + 900]
+                    qm = ",".join("?" for _ in chunk)
+                    for gid_v, h_v in mcur.execute(
+                        f"SELECT gid, hash FROM torrent WHERE hash IN ({qm});", chunk
+                    ):
+                        if h_v:
+                            hash_to_gid[str(h_v).lower()] = int(gid_v)
+
+            name_to_cands: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            if has_torrent and fallback_names:
+                t_cols = {r[1] for r in mcur.execute("PRAGMA table_info(torrent);")}
+                size_expr = "fsize" if "fsize" in t_cols else "0"
+                nlist = list(fallback_names)
+                for i in range(0, len(nlist), 900):
+                    chunk = nlist[i : i + 900]
+                    qm = ",".join("?" for _ in chunk)
+                    for gid_v, nm_v, sz_v in mcur.execute(
+                        f"SELECT gid, name, {size_expr} FROM torrent WHERE name IN ({qm});",
+                        chunk,
+                    ):
+                        if nm_v:
+                            name_to_cands[str(nm_v)].append((int(gid_v), int(sz_v or 0)))
+
+            all_gids: set[int] = set()
+            for it in items:
+                gid = item_gid[it.rel_path]
+                if gid is None and item_hash[it.rel_path]:
+                    gid = hash_to_gid.get(item_hash[it.rel_path])
+                if gid is None:
+                    ncands = name_to_cands.get(it.name, [])
+                    if ncands:
+                        exact = [c for c in ncands if c[1] > 0 and c[1] == it.size_bytes]
+                        gid = (exact[0] if exact else ncands[0])[0]
+                item_gid[it.rel_path] = gid
+                if gid is not None:
+                    all_gids.add(gid)
+
+            if not all_gids:
+                return
+
+            avail_cols = {r[1] for r in mcur.execute("PRAGMA table_info(gallery);")}
+            wanted = [
+                "gid",
+                "token",
+                "title",
+                "title_jpn",
+                "category",
+                "uploader",
+                "posted",
+                "rating",
+                "filecount",
+                *TAG_COLS,
+            ]
+            cols = [c for c in wanted if c in avail_cols]
+            col_sql = ", ".join(f"`{c}`" for c in cols)
+
+            glist = list(all_gids)
+            for i in range(0, len(glist), 900):
+                chunk = glist[i : i + 900]
+                qm = ",".join("?" for _ in chunk)
+                for row in mcur.execute(
+                    f"SELECT {col_sql} FROM gallery WHERE gid IN ({qm});", chunk
+                ):
+                    d = dict(zip(cols, row, strict=True))
+                    gal_map[d["gid"]] = d
+
+            if {"gid_tid", "tag"}.issubset(tables):
+                for i in range(0, len(glist), 900):
+                    chunk = glist[i : i + 900]
+                    qm = ",".join("?" for _ in chunk)
+                    for gid_v, tname in mcur.execute(
+                        f"SELECT gt.gid, t.name FROM gid_tid gt JOIN tag t ON t.id = gt.tid WHERE gt.gid IN ({qm});",
+                        chunk,
+                    ):
+                        if tname:
+                            s = str(tname).strip().lower()
+                            if ":" in s:
+                                ns, val = s.split(":", 1)
+                                ns, val = ns.strip(), val.strip()
+                                if ns and val:
+                                    rel_tags[gid_v].add((ns, val))
+                            elif s:
+                                rel_tags[gid_v].add(("other", s))
+        finally:
+            mconn.close()
 
         for it in items:
             gid = item_gid[it.rel_path]

@@ -20,6 +20,24 @@ CYAN = "\033[1;36m"
 
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
+_CORE_CONFIG_SECTIONS = frozenset(
+    {
+        "paths",
+        "providers",
+        "filters",
+        "discover",
+        "queue",
+        "download",
+        "package",
+        "validation",
+        "server",
+        "client",
+        "ui",
+        "viewer",
+        "keys",
+    }
+)
+
 
 def _c(text: str, color: str) -> str:
     return f"{color}{text}{RESET}" if USE_COLOR else text
@@ -170,7 +188,7 @@ def _add_user_parser(subparsers) -> None:
 def _add_enrich_parser(subparsers) -> None:
     p = subparsers.add_parser(
         "enrich",
-        help="Opt-in external metadata search & batch enrichment (AniList, MangaDex, OpenLibrary, Google Books)",
+        help="Opt-in metadata search & batch enrichment (RanobeDB, AniList, MangaDex, OpenLibrary, Google Books)",
         formatter_class=ColorHelpFormatter,
     )
     p.add_argument(
@@ -582,16 +600,18 @@ def _add_export_manifest_parser(subparsers) -> None:
 
 
 def _apply_toml_defaults(subparsers, config_data: dict[str, Any]) -> None:
+    """Applies custom [defaults] and non-core per-command TOML tables without clobbering core sentinels."""
     global_defaults = config_data.get("defaults", {})
     if not isinstance(global_defaults, dict):
         global_defaults = {}
+
     for cmd_name, subparser in subparsers.choices.items():
         merged: dict[str, Any] = {}
-        for section in (
-            global_defaults,
-            config_data.get(cmd_name, {}),
-            config_data.get(cmd_name.replace("-", "_"), {}),
-        ):
+        sections: list[Any] = [global_defaults]
+        for key in (cmd_name, cmd_name.replace("-", "_")):
+            if key not in _CORE_CONFIG_SECTIONS:
+                sections.append(config_data.get(key, {}))
+        for section in sections:
             if isinstance(section, dict):
                 for k, v in section.items():
                     if not isinstance(v, dict):
@@ -659,7 +679,7 @@ def _extract_explicit_config(argv: list[str]) -> str | None:
     for idx, tok in enumerate(argv):
         if tok in ("-c", "--config") and idx + 1 < len(argv):
             return argv[idx + 1]
-        if tok.startswith("--config="):
+        if tok.startswith(("--config=", "-c=")):
             return tok.split("=", 1)[1]
     return None
 
@@ -779,6 +799,15 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
 
         t0 = time.monotonic()
         slugs = {s.strip().lower() for s in (args.library or []) if s.strip()} or None
+        if slugs:
+            known_slugs = {lib.slug for lib in resolve_libraries(config, paths)}
+            unknown = sorted(slugs - known_slugs)
+            if unknown:
+                avail = ", ".join(sorted(known_slugs)) or "(none)"
+                print(
+                    f"[WARN] Unknown library slug(s): {', '.join(unknown)} (available: {avail})",
+                    file=sys.stderr,
+                )
         res = index_libraries(
             paths,
             config,
@@ -827,7 +856,11 @@ def main() -> None:
         parser.print_help()
         sys.exit(1)
 
-    _dispatch(args, config_data)
+    try:
+        _dispatch(args, config_data)
+    except KeyboardInterrupt:
+        print("\n[!] Interrupted.", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

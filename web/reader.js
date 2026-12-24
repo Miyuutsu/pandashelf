@@ -210,6 +210,8 @@ async function apiJson(path, opts = {}) {
 
 const rstate = {
   open: false,
+  openSeq: 0,
+  renderSeq: 0,
   item: null,
   mediaType: "comic", // "comic" | "pdf" | "epub"
   prefs: loadPrefs(),
@@ -312,18 +314,18 @@ function setLoading(flag) {
 // ------------------------------------------------------------------
 // Progress & Flags Persistence
 // ------------------------------------------------------------------
-function scheduleProgressSave(payload, immediate = false) {
+function scheduleProgressSave(payload, immediate = false, keepalive = false) {
   if (!rstate.item) return;
   rstate.dirtyPayload = { itemId: rstate.item.id, ...payload };
   clearTimeout(rstate.saveTimer);
   if (immediate) {
-    flushProgressSave();
+    flushProgressSave({ keepalive });
   } else {
-    rstate.saveTimer = setTimeout(flushProgressSave, 650);
+    rstate.saveTimer = setTimeout(() => flushProgressSave(), 650);
   }
 }
 
-async function flushProgressSave() {
+async function flushProgressSave({ keepalive = false } = {}) {
   clearTimeout(rstate.saveTimer);
   const pending = rstate.dirtyPayload;
   if (!pending) return;
@@ -333,9 +335,19 @@ async function flushProgressSave() {
     await apiJson(`/api/items/${itemId}/progress`, {
       method: "POST",
       body: JSON.stringify(body),
+      keepalive: Boolean(keepalive),
     });
   } catch {
     // non-fatal network failure
+  }
+}
+
+function flushOnPageLeave() {
+  if (!rstate.open || !rstate.item) return;
+  if (rstate.mediaType === "epub") {
+    saveEpubProgress(true, true);
+  } else if (rstate.dirtyPayload) {
+    flushProgressSave({ keepalive: true });
   }
 }
 
@@ -351,6 +363,7 @@ async function toggleReaderFlag(kind) {
       method: "POST",
       body: JSON.stringify(payload),
     });
+    if (!rstate.item || rstate.item.id !== res.item_id) return;
     rstate.item.favorite = Boolean(res.favorite);
     rstate.item.favorite_folder_id = res.favorite_folder_id ?? null;
     rstate.item.favorite_folder_name = res.favorite_folder_name || "";
@@ -409,14 +422,16 @@ function applyComicZoomToImages() {
     }
   }
 
+  const overflowX = stage.scrollWidth > stage.clientWidth + 2;
+  const overflowY = stage.scrollHeight > stage.clientHeight + 2;
   if (mode !== "webtoon") {
-    const overflowX = stage.scrollWidth > stage.clientWidth + 2;
-    const overflowY = stage.scrollHeight > stage.clientHeight + 2;
     stage.classList.toggle("overflow-x", overflowX);
     stage.classList.toggle("overflow-y", overflowY);
     stage.classList.toggle("can-pan", overflowX || overflowY);
   } else {
-    stage.classList.remove("overflow-x", "overflow-y", "can-pan");
+    stage.classList.toggle("overflow-x", overflowX);
+    stage.classList.remove("overflow-y");
+    stage.classList.toggle("can-pan", overflowX);
   }
   updateZoomLabel();
 }
@@ -491,6 +506,19 @@ function getSpreadIndices(idx) {
   return pair;
 }
 
+function formatComicPageLabel(idx) {
+  const total = rstate.pages.length;
+  if (!total) return "0 / 0";
+  const cur = Math.max(0, Math.min(total - 1, idx));
+  if (rstate.prefs.comicMode === "double") {
+    const spread = getSpreadIndices(cur);
+    return spread.length === 2
+      ? `${spread[0] + 1}-${spread[1] + 1} / ${total}`
+      : `${cur + 1} / ${total}`;
+  }
+  return `${cur + 1} / ${total}`;
+}
+
 function preloadComicNeighbors(centerIdx) {
   const targets = [centerIdx + 1, centerIdx + 2, centerIdx + 3, centerIdx - 1];
   for (const idx of targets) {
@@ -515,17 +543,7 @@ function updateComicHUD() {
   slider.max = String(Math.max(0, total - 1));
   slider.value = String(cur);
 
-  if (rstate.prefs.comicMode === "double") {
-    const spread = getSpreadIndices(cur);
-    const lbl =
-      spread.length === 2
-        ? `${spread[0] + 1}-${spread[1] + 1} / ${total}`
-        : `${cur + 1} / ${total}`;
-    $("reader-page-label").textContent = lbl;
-  } else {
-    $("reader-page-label").textContent = `${cur + 1} / ${total}`;
-  }
-
+  $("reader-page-label").textContent = formatComicPageLabel(cur);
   $("reader-btn-prev").disabled = cur <= 0;
   $("reader-btn-next").disabled = cur >= total - 1;
 
@@ -542,6 +560,7 @@ function updateComicHUD() {
 
 function renderComicStage() {
   destroyWebtoonObserver();
+  const renderSeq = ++rstate.renderSeq;
   const stage = $("reader-comic-stage");
   const mode = rstate.prefs.comicMode;
   const fit = rstate.prefs.comicFit;
@@ -550,11 +569,13 @@ function renderComicStage() {
   stage.innerHTML = "";
 
   if (!rstate.pages.length) {
+    setLoading(false);
     stage.innerHTML = `<div class="muted">No readable pages found in this item.</div>`;
     return;
   }
 
   if (mode === "webtoon") {
+    setLoading(false);
     const frag = document.createDocumentFragment();
     rstate.pages.forEach((p, idx) => {
       if (p.is_video) {
@@ -573,6 +594,7 @@ function renderComicStage() {
         img.draggable = false;
         img.dataset.pageIdx = String(idx);
         img.onload = () => {
+          if (renderSeq !== rstate.renderSeq || !rstate.open) return;
           if (rstate.prefs.comicFit === "custom") applyComicZoomToImages();
         };
         frag.appendChild(img);
@@ -582,6 +604,7 @@ function renderComicStage() {
 
     rstate.webtoonObserver = new IntersectionObserver(
       (entries) => {
+        if (renderSeq !== rstate.renderSeq || !rstate.open) return;
         let bestIdx = null;
         let bestRatio = 0;
         for (const ent of entries) {
@@ -616,6 +639,7 @@ function renderComicStage() {
   let remaining = indices.length;
 
   const doneOne = () => {
+    if (renderSeq !== rstate.renderSeq || !rstate.open) return;
     remaining -= 1;
     if (remaining <= 0) {
       setLoading(false);
@@ -656,8 +680,8 @@ function renderComicStage() {
 
 function goComicPage(newIdx) {
   const total = rstate.pages.length;
-  if (!total) return;
-  const clamped = Math.max(0, Math.min(total - 1, newIdx));
+  if (!total || !Number.isFinite(newIdx)) return;
+  const clamped = Math.max(0, Math.min(total - 1, Math.floor(newIdx)));
   rstate.pageIdx = clamped;
   if (rstate.prefs.comicMode === "webtoon") {
     const target = $("reader-comic-stage").querySelector(`[data-page-idx="${clamped}"]`);
@@ -777,7 +801,7 @@ function getEpubScrollRatio() {
   return Math.max(0, Math.min(1, el.scrollTop / maxScroll));
 }
 
-function saveEpubProgress(saveImmediate = false) {
+function saveEpubProgress(saveImmediate = false, keepalive = false) {
   const total = rstate.epubSpine.length;
   const cur = rstate.epubSpineIdx;
   const ratio = getEpubScrollRatio();
@@ -794,10 +818,11 @@ function saveEpubProgress(saveImmediate = false) {
       completed: done,
     },
     saveImmediate,
+    keepalive,
   );
 }
 
-function updateEpubHUD(saveImmediate = false) {
+function updateEpubHUD(saveImmediate = false, keepalive = false) {
   const total = rstate.epubSpine.length;
   const cur = rstate.epubSpineIdx;
   const chTitle = rstate.epubSpine[cur]?.title || `Section ${cur + 1}`;
@@ -815,7 +840,7 @@ function updateEpubHUD(saveImmediate = false) {
     $("reader-btn-next").disabled = cur >= total - 1;
   }
 
-  saveEpubProgress(saveImmediate);
+  saveEpubProgress(saveImmediate, keepalive);
 }
 
 function getComicTapDir() {
@@ -841,7 +866,9 @@ function stepEpubPage(delta) {
   if (!el) return;
 
   const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-  const step = Math.max(120, el.clientHeight - 56);
+  const chromeHidden = $("reader-overlay").classList.contains("chrome-hidden");
+  const overlap = chromeHidden ? 56 : 132;
+  const step = Math.max(100, el.clientHeight - overlap);
 
   if (delta > 0) {
     const atBottom = maxScroll <= 24 || el.scrollTop >= maxScroll - 8;
@@ -884,6 +911,18 @@ function wireEpubFrameInteractions() {
   }
   rstate.epubPendingScroll = 0;
   rstate.epubPendingFragment = "";
+
+  // Restore keyboard scroll focus to the chapter iframe when drawers are closed
+  if (
+    $("reader-settings-panel").classList.contains("hidden") &&
+    $("reader-toc-drawer").classList.contains("hidden")
+  ) {
+    try {
+      win.focus();
+    } catch {
+      // ignore focus restrictions
+    }
+  }
 
   let touchStartX = 0;
   let touchStartY = 0;
@@ -1113,10 +1152,10 @@ function wireEpubFrameInteractions() {
 
 function loadEpubChapter(spineIdx, scrollRatio = 0, fragment = "") {
   const total = rstate.epubSpine.length;
-  if (!total) return;
-  const clamped = Math.max(0, Math.min(total - 1, spineIdx));
+  if (!total || !Number.isFinite(spineIdx)) return;
+  const clamped = Math.max(0, Math.min(total - 1, Math.floor(spineIdx)));
   rstate.epubSpineIdx = clamped;
-  rstate.epubPendingScroll = scrollRatio;
+  rstate.epubPendingScroll = Number.isFinite(scrollRatio) ? scrollRatio : 0;
   rstate.epubPendingFragment = fragment;
 
   const entry = rstate.epubSpine[clamped];
@@ -1128,7 +1167,7 @@ function loadEpubChapter(spineIdx, scrollRatio = 0, fragment = "") {
 // ------------------------------------------------------------------
 // Open / Close & Shared Navigation
 // ------------------------------------------------------------------
-async function resolveSeriesSiblings(item) {
+async function resolveSeriesSiblings(item, openSeq) {
   rstate.prevItemId = null;
   rstate.nextItemId = null;
   $("reader-btn-prev-vol").classList.add("hidden");
@@ -1137,6 +1176,7 @@ async function resolveSeriesSiblings(item) {
   if (!item.series_id) return;
   try {
     const ser = await apiJson(`/api/series/${item.series_id}`);
+    if (openSeq !== rstate.openSeq || !rstate.open) return;
     const list = ser.items || [];
     const idx = list.findIndex((x) => x.id === item.id);
     if (idx > 0) {
@@ -1154,7 +1194,10 @@ async function resolveSeriesSiblings(item) {
 
 export async function openReader(itemId) {
   initReaderEvents();
+  const openSeq = ++rstate.openSeq;
+  rstate.renderSeq += 1;
   await flushProgressSave();
+  if (openSeq !== rstate.openSeq) return;
 
   rstate.open = true;
   rstate.preloadCache.clear();
@@ -1162,6 +1205,8 @@ export async function openReader(itemId) {
   rstate.effectiveScale = 1.0;
   rstate.wheelAccum = 0;
   rstate.epubHudKey = "";
+  rstate.dragging = false;
+  rstate.didDrag = false;
   document.body.classList.add("reader-open");
   $("reader-overlay").classList.remove("hidden", "chrome-hidden", "is-epub");
   $("reader-toc-drawer").classList.add("hidden");
@@ -1175,6 +1220,8 @@ export async function openReader(itemId) {
 
   try {
     const item = await apiJson(`/api/items/${itemId}`);
+    if (openSeq !== rstate.openSeq || !rstate.open) return;
+
     rstate.item = item;
     rstate.mediaType = item.media_type || "comic";
     rstate.rtl = Boolean(item.rtl);
@@ -1184,13 +1231,15 @@ export async function openReader(itemId) {
       .filter(Boolean)
       .join(" • ");
 
-    resolveSeriesSiblings(item);
+    resolveSeriesSiblings(item, openSeq);
     syncSettingsUI();
     syncKeybindTooltips();
 
     $("reader-overlay").classList.toggle("is-epub", rstate.mediaType === "epub");
     if (rstate.mediaType === "epub") {
       const manifest = await apiJson(`/api/items/${itemId}/epub/manifest`);
+      if (openSeq !== rstate.openSeq || !rstate.open) return;
+
       rstate.epubFileBase = withBase(manifest.file_base);
       rstate.epubSpine = manifest.spine || [];
       rstate.epubToc = manifest.toc || [];
@@ -1205,12 +1254,15 @@ export async function openReader(itemId) {
       if (m) {
         startCh = Number(m[1]);
         startScroll = Number(m[2]);
+        if (!Number.isFinite(startScroll)) startScroll = 0;
       } else if (item.progress_page > 0) {
         startCh = Math.max(0, item.progress_page - 1);
       }
       loadEpubChapter(startCh, startScroll);
     } else {
       const data = await apiJson(`/api/items/${itemId}/pages`);
+      if (openSeq !== rstate.openSeq || !rstate.open) return;
+
       rstate.pages = (data.pages || []).map((p) => ({ ...p, url: withBase(p.url) }));
       rstate.pageIdx = Math.max(
         0,
@@ -1220,6 +1272,7 @@ export async function openReader(itemId) {
       renderComicStage();
     }
   } catch (err) {
+    if (openSeq !== rstate.openSeq || !rstate.open) return;
     setLoading(false);
     const stage = $("reader-comic-stage");
     stage.classList.remove("hidden");
@@ -1237,10 +1290,16 @@ export async function closeReader() {
   if (rstate.mediaType === "epub") {
     updateEpubHUD(true);
   }
+  rstate.openSeq += 1;
+  rstate.renderSeq += 1;
+  rstate.open = false;
+  rstate.dragging = false;
+  rstate.didDrag = false;
+  $("reader-comic-stage")?.classList.remove("dragging");
+
   await flushProgressSave();
   destroyWebtoonObserver();
 
-  rstate.open = false;
   rstate.item = null;
   rstate.pages = [];
   rstate.epubSpine = [];
@@ -1472,7 +1531,8 @@ function initReaderEvents() {
       }),
     );
   });
-  $("reader-btn-fav-folder")?.addEventListener("click", () => {
+  $("reader-btn-fav-folder")?.addEventListener("click", (e) => {
+    e.stopPropagation();
     if (!rstate.item) return;
     window.dispatchEvent(
       new CustomEvent("pandashelf:open-fav-menu", {
@@ -1481,6 +1541,7 @@ function initReaderEvents() {
           favorite: Boolean(rstate.item.favorite),
           favoriteFolderId: rstate.item.favorite_folder_id ?? null,
           anchorEl: $("reader-btn-fav-folder"),
+          toggle: true,
           onUpdated: (res) => {
             if (!rstate.item || rstate.item.id !== res.item_id) return;
             rstate.item.favorite = Boolean(res.favorite);
@@ -1532,8 +1593,25 @@ function initReaderEvents() {
     if (rstate.nextItemId) openReader(rstate.nextItemId);
   });
 
+  $("reader-slider").addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    if (!Number.isFinite(val)) return;
+    if (rstate.mediaType === "epub") {
+      const total = rstate.epubSpine.length;
+      if (total > 0) {
+        const clamped = Math.max(0, Math.min(total - 1, Math.floor(val)));
+        $("reader-page-label").textContent = `Ch ${clamped + 1} / ${total}`;
+        $("reader-subtitle").textContent =
+          rstate.epubSpine[clamped]?.title || `Section ${clamped + 1}`;
+      }
+    } else {
+      $("reader-page-label").textContent = formatComicPageLabel(val);
+    }
+  });
+
   $("reader-slider").addEventListener("change", (e) => {
     const val = Number(e.target.value);
+    if (!Number.isFinite(val)) return;
     if (rstate.mediaType === "epub") {
       loadEpubChapter(val, 0);
     } else {
@@ -1726,6 +1804,13 @@ function initReaderEvents() {
     }
   });
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushOnPageLeave();
+    }
+  });
+
+  window.addEventListener("pagehide", flushOnPageLeave);
   document.addEventListener("keydown", handleReaderKeydown);
 }
 

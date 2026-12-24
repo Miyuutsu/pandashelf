@@ -6,6 +6,13 @@ from modules.config import EPUB_EXTS
 from modules.ebooks import infer_book_hierarchy, read_epub_metadata
 from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
+_PLACEHOLDER_TITLES = {"unknown", "untitled", "no title", "none", "document"}
+
+
+def _clean_embedded_title(raw: object) -> str:
+    val = str(raw or "").strip()
+    return "" if val.lower() in _PLACEHOLDER_TITLES else val
+
 
 class Provider(MetadataProvider):
     name = "epub"
@@ -20,7 +27,7 @@ class Provider(MetadataProvider):
         opf = read_epub_metadata(item.abs_path)
         hint = infer_book_hierarchy(item.abs_path, item.rel_path, series_mode=item.series_mode)
 
-        title = opf.get("title") or hint["title"]
+        title = _clean_embedded_title(opf.get("title")) or hint["title"]
         opf_series = str(opf.get("series") or "").strip()
         hint_series = str(hint.get("series") or "").strip()
         if item.series_mode in ("folder", "top_folder") and hint_series:

@@ -63,6 +63,21 @@ def _open_local_db_rw(local_db: str) -> sqlite3.Connection | None:
     return None
 
 
+def _delete_local_item_cascade(local_conn: sqlite3.Connection, rel_path: str) -> None:
+    row = local_conn.execute("SELECT id FROM items WHERE rel_path = ?;", (rel_path,)).fetchone()
+    if not row:
+        return
+    iid = int(row[0])
+    local_conn.execute("DELETE FROM item_tags WHERE item_id = ?;", (iid,))
+    local_conn.execute("DELETE FROM reading_progress WHERE item_id = ?;", (iid,))
+    local_conn.execute("DELETE FROM user_favorites WHERE item_id = ?;", (iid,))
+    local_conn.execute(
+        "DELETE FROM metadata_locks WHERE entity_type = 'item' AND entity_id = ?;",
+        (iid,),
+    )
+    local_conn.execute("DELETE FROM items WHERE id = ?;", (iid,))
+
+
 def _sync_local_db_packaged_file(
     local_conn: sqlite3.Connection | None,
     old_rel: str,
@@ -79,7 +94,7 @@ def _sync_local_db_packaged_file(
         if row:
             item_id = int(row[0])
             if new_rel != old_rel:
-                local_conn.execute("DELETE FROM items WHERE rel_path = ?;", (new_rel,))
+                _delete_local_item_cascade(local_conn, new_rel)
             # Set mtime_ns = 0 so the next incremental scan refreshes ComicInfo.xml on this same ID
             local_conn.execute(
                 """
@@ -141,6 +156,66 @@ def _sync_local_db_packaged_dir(
         local_conn.commit()
 
 
+def _find_ledger_row_id(
+    lconn: sqlite3.Connection,
+    rel: str,
+    *,
+    source: str,
+    source_id: str,
+    info_hash: str,
+) -> int | None:
+    row = lconn.execute("SELECT id FROM acquired WHERE final_path = ?;", (rel,)).fetchone()
+    if row:
+        return int(row[0])
+    if info_hash:
+        row = lconn.execute(
+            "SELECT id FROM acquired WHERE source = ? AND source_id = ? AND info_hash = ?;",
+            (source, source_id, info_hash.lower()),
+        ).fetchone()
+        if row:
+            return int(row[0])
+    return None
+
+
+def _mark_ledger_packaged(
+    lconn: sqlite3.Connection,
+    *,
+    row_id: int | None,
+    old_rel: str,
+    new_rel: str,
+    new_fp: str,
+    package_format: str,
+) -> None:
+    now = int(time.time())
+    if row_id is not None:
+        lconn.execute(
+            "DELETE FROM acquired WHERE final_path = ? AND id != ?;",
+            (new_rel, row_id),
+        )
+        lconn.execute(
+            """
+            UPDATE acquired
+            SET final_path = ?, fingerprint = ?, packaged = 1,
+                package_format = ?, packaged_at = ?
+            WHERE id = ?;
+            """,
+            (new_rel, new_fp, package_format, now, row_id),
+        )
+    else:
+        if new_rel != old_rel:
+            lconn.execute("DELETE FROM acquired WHERE final_path = ?;", (new_rel,))
+        lconn.execute(
+            """
+            UPDATE acquired
+            SET final_path = ?, fingerprint = ?, packaged = 1,
+                package_format = ?, packaged_at = ?
+            WHERE final_path = ?;
+            """,
+            (new_rel, new_fp, package_format, now, old_rel),
+        )
+    lconn.commit()
+
+
 def build_comicinfo_xml(
     rec: MetadataRecord,
     *,
@@ -178,10 +253,11 @@ def build_comicinfo_xml(
     add("Summary", rec.summary)
 
     if rec.posted and rec.posted > 0:
-        dt = datetime.fromtimestamp(int(rec.posted), tz=UTC)
-        add("Year", dt.year)
-        add("Month", dt.month)
-        add("Day", dt.day)
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            dt = datetime.fromtimestamp(int(rec.posted), tz=UTC)
+            add("Year", dt.year)
+            add("Month", dt.month)
+            add("Day", dt.day)
 
     artists = sorted({val for ns, val in rec.tags if ns == "artist"})
     groups = sorted({val for ns, val in rec.tags if ns == "group"})
@@ -380,13 +456,23 @@ def _extract_archive_to_dir(archive_path: str, dest_dir: str) -> tuple[bool, str
                 with contextlib.suppress(OSError):
                     os.remove(entry.path)
         if tool in ("7z", "7zz"):
-            cmd = [tool, "x", "-y", "-bd", f"-o{dest_dir}", archive_path]
+            cmd = [tool, "x", "-y", "-bd", "-p-", f"-o{dest_dir}", archive_path]
         elif tool == "unrar":
-            cmd = ["unrar", "x", "-y", "-idq", archive_path, dest_dir + os.sep]
+            cmd = ["unrar", "x", "-y", "-idq", "-p-", archive_path, dest_dir + os.sep]
         else:
             cmd = ["bsdtar", "-xf", archive_path, "-C", dest_dir]
 
-        proc = subprocess.run(cmd, capture_output=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=600,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"{tool}: timed out after 600s")
+            continue
         if proc.returncode == 0:
             return True, ""
         err = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
@@ -717,249 +803,233 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
 
     lconn = init_ledger_db(paths.ledger_db)
     pconn = init_pipeline_db(paths.pipeline_db)
-
-    already_packaged = {
-        str(r[0]).replace("\\", "/")
-        for r in lconn.execute("SELECT final_path FROM acquired WHERE packaged = 1;")
-    }
-
-    print(f"[*] Scanning {paths.completed_dir}...")
-    raw_items = _discover_completed(paths, comp_lib)
-
-    worklist: list[tuple[dict[str, Any], str, list[str]]] = []
-    unsupported_invalid: list[tuple[dict[str, Any], str]] = []
-    skipped_pkg = 0
-    for it in raw_items:
-        if not args.force and it["rel_path"] in already_packaged:
-            skipped_pkg += 1
-            continue
-        kind, sub_arcs = _classify_item(it["abs_path"], it["is_dir"])
-        if kind == "unsupported":
-            ext = os.path.splitext(it["abs_path"])[1].lower()
-            if ext not in BOOK_EXTS and invalid_action == "quarantine":
-                unsupported_invalid.append((it, f"Unsupported file type: {ext or '(none)'}"))
-            continue
-        if kind not in allowed_types:
-            continue
-        if (
-            not args.force
-            and kind == "zip"
-            and it["name"].lower().endswith(".cbz")
-            and _has_comicinfo(it["abs_path"])
-        ):
-            skipped_pkg += 1
-            continue
-        worklist.append((it, kind, sub_arcs))
-
-    if args.limit > 0:
-        worklist = worklist[: args.limit]
-
-    kind_counts = Counter(k for _, k, _ in worklist)
-    inv_note = (
-        f" | Invalid/unsupported to quarantine: {len(unsupported_invalid):,}"
-        if unsupported_invalid
-        else ""
-    )
-    print(
-        f"[*] Candidates to package: {len(worklist):,} "
-        f"(skipped {skipped_pkg:,} already packaged) | Breakdown: {dict(kind_counts)}{inv_note}"
-    )
-    if not worklist and not unsupported_invalid:
-        lconn.close()
-        pconn.close()
-        return
-
-    # Load providers and run fast DB/manifest lookups before per-archive disk probes
-    providers = load_providers(paths, config)
-    stop_on_first = bool(config.get("providers", {}).get("stop_on_first_match", True))
-    if stop_on_first:
-        fast_providers = {"files_sqlite", "files_jsonl", "eh_sqlite"}
-        providers.sort(key=lambda p: 0 if p.name in fast_providers else 1)
-
-    need_fp = bool(config.get("providers", {}).get("compute_fingerprints", True)) and any(
-        p.name in ("files_sqlite", "files_jsonl") for p in providers
-    )
-    disk_objs = []
-    for idx, (it, _, _) in enumerate(worklist, 1):
-        if need_fp:
-            fp, sz = compute_fingerprint(it["abs_path"], it["is_dir"])
-            if sz > 0:
-                it["size_bytes"] = sz
-            if idx % 250 == 0 or idx == len(worklist):
-                print(f"    Fingerprinting {idx:,}/{len(worklist):,}...", end="\r", flush=True)
-        else:
-            fp = ""
-            if it["is_dir"]:
-                it["size_bytes"] = get_path_size(it["abs_path"])
-        disk_objs.append(
-            DiskItem(
-                rel_path=it["rel_path"],
-                abs_path=it["abs_path"],
-                name=it["name"],
-                is_dir=it["is_dir"],
-                mtime_ns=it["mtime_ns"],
-                size_bytes=it["size_bytes"],
-                fingerprint=fp,
-                collision_gid=it["collision_gid"],
-                library_slug=comp_lib.slug if comp_lib else "completed",
-            )
-        )
-    if need_fp:
-        print()
-    print("[*] Resolving metadata via configured providers...")
-    meta_map = _resolve_metadata_batch(providers, config, disk_objs)
-
-    if args.dry_run:
-        matched_meta = sum(1 for it, _, _ in worklist if it["rel_path"] in meta_map)
-        print(
-            f"\n=== PACKAGE DRY-RUN ({len(worklist):,} items, {matched_meta:,} with metadata) ==="
-        )
-        for it, kind, sub_arcs in worklist[:25]:
-            extra = f" ({len(sub_arcs)} sub-archives)" if sub_arcs else ""
-            has_m = "meta" if it["rel_path"] in meta_map else "bare"
-            print(f"  [{kind:<9} | {has_m}] {it['rel_path']}{extra}")
-        if len(worklist) > 25:
-            print(f"  ... and {len(worklist) - 25:,} more")
-        for it, reason in unsupported_invalid[:25]:
-            print(f"  [quarantine] {it['rel_path']} ({reason})")
-        lconn.close()
-        pconn.close()
-        return
-
-    local_conn = _open_local_db_rw(paths.local_db)
-    stop_requested = False
-
-    def _on_sig(_s: int, _f: Any) -> None:
-        nonlocal stop_requested
-        if not stop_requested:
-            stop_requested = True
-            print("\n[!] Interrupt received — finishing current file cleanly and exiting...")
-
-    prev_int = signal.signal(signal.SIGINT, _on_sig)
-    prev_term = signal.signal(signal.SIGTERM, _on_sig)
-
-    scratch_root = (
-        paths.scratch_dir if (paths.scratch_dir and os.path.isdir(paths.scratch_dir)) else None
-    )
-    stats: Counter[str] = Counter()
+    local_conn: sqlite3.Connection | None = None
 
     try:
-        for it, reason in unsupported_invalid:
-            if stop_requested:
-                break
-            try:
-                dst = quarantine_invalid_payload(
-                    paths,
-                    it["abs_path"],
-                    it["rel_path"],
-                    reason,
-                    ledger_conn=lconn,
-                    local_conn=local_conn,
+        already_packaged = {
+            str(r[0]).replace("\\", "/")
+            for r in lconn.execute("SELECT final_path FROM acquired WHERE packaged = 1;")
+        }
+
+        print(f"[*] Scanning {paths.completed_dir}...")
+        raw_items = _discover_completed(paths, comp_lib)
+
+        worklist: list[tuple[dict[str, Any], str, list[str]]] = []
+        unsupported_invalid: list[tuple[dict[str, Any], str]] = []
+        skipped_pkg = 0
+        for it in raw_items:
+            if not args.force and it["rel_path"] in already_packaged:
+                skipped_pkg += 1
+                continue
+            kind, sub_arcs = _classify_item(it["abs_path"], it["is_dir"])
+            if kind == "unsupported":
+                ext = os.path.splitext(it["abs_path"])[1].lower()
+                if ext not in BOOK_EXTS and invalid_action == "quarantine":
+                    unsupported_invalid.append((it, f"Unsupported file type: {ext or '(none)'}"))
+                continue
+            if kind not in allowed_types:
+                continue
+            if (
+                not args.force
+                and kind == "zip"
+                and it["name"].lower().endswith(".cbz")
+                and _has_comicinfo(it["abs_path"])
+            ):
+                skipped_pkg += 1
+                continue
+            worklist.append((it, kind, sub_arcs))
+
+        if args.limit > 0:
+            worklist = worklist[: args.limit]
+
+        kind_counts = Counter(k for _, k, _ in worklist)
+        inv_note = (
+            f" | Invalid/unsupported to quarantine: {len(unsupported_invalid):,}"
+            if unsupported_invalid
+            else ""
+        )
+        print(
+            f"[*] Candidates to package: {len(worklist):,} "
+            f"(skipped {skipped_pkg:,} already packaged) | Breakdown: {dict(kind_counts)}{inv_note}"
+        )
+        if not worklist and not unsupported_invalid:
+            return
+
+        # Load primary providers (skip book/enricher-only plugins during comic packaging)
+        providers = [
+            p
+            for p in load_providers(paths, config)
+            if not getattr(p, "is_enricher", False) and p.name not in ("epub", "pdf")
+        ]
+        stop_on_first = bool(config.get("providers", {}).get("stop_on_first_match", True))
+        if stop_on_first:
+            fast_providers = {"files_sqlite", "files_jsonl", "eh_sqlite"}
+            providers.sort(key=lambda p: 0 if p.name in fast_providers else 1)
+
+        need_fp = bool(config.get("providers", {}).get("compute_fingerprints", True)) and any(
+            p.name in ("files_sqlite", "files_jsonl") for p in providers
+        )
+        disk_objs = []
+        for idx, (it, _, _) in enumerate(worklist, 1):
+            if need_fp:
+                fp, sz = compute_fingerprint(it["abs_path"], it["is_dir"])
+                if sz > 0:
+                    it["size_bytes"] = sz
+                if idx % 250 == 0 or idx == len(worklist):
+                    print(f"    Fingerprinting {idx:,}/{len(worklist):,}...", end="\r", flush=True)
+            else:
+                fp = ""
+                if it["is_dir"]:
+                    it["size_bytes"] = get_path_size(it["abs_path"])
+            disk_objs.append(
+                DiskItem(
+                    rel_path=it["rel_path"],
+                    abs_path=it["abs_path"],
+                    name=it["name"],
+                    is_dir=it["is_dir"],
+                    mtime_ns=it["mtime_ns"],
+                    size_bytes=it["size_bytes"],
+                    fingerprint=fp,
+                    collision_gid=it["collision_gid"],
+                    library_slug=comp_lib.slug if comp_lib else "completed",
                 )
-                pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (it["rel_path"],))
-                pconn.commit()
-                stats["quarantined"] += 1
-                print(f"  [QUARANTINED] {it['rel_path']} -> {dst} ({reason})")
-            except OSError as exc:
-                stats["failed"] += 1
-                print(f"  [ERROR] Could not quarantine {it['rel_path']}: {exc}")
-
-        for idx, (it, kind, sub_arcs) in enumerate(worklist, 1):
-            if stop_requested:
-                break
-
-            rel = it["rel_path"]
-            abs_p = it["abs_path"]
-            real_src = os.path.realpath(abs_p)
-            rec = meta_map.get(rel, MetadataRecord(source="local"))
-            stem = (
-                os.path.splitext(os.path.basename(real_src))[0]
-                if not it["is_dir"]
-                else os.path.basename(real_src)
             )
-            print(f"[{idx:,}/{len(worklist):,}] ({kind}) {it['name'][:72]}")
+        if need_fp:
+            print()
+        print("[*] Resolving metadata via configured providers...")
+        meta_map = _resolve_metadata_batch(providers, config, disk_objs)
 
-            if invalid_action != "keep":
-                is_valid, inv_reason, _, _ = inspect_media_payload(abs_p)
-                if not is_valid:
-                    if invalid_action == "quarantine":
-                        dst = quarantine_invalid_payload(
-                            paths,
-                            abs_p,
-                            rel,
-                            inv_reason,
-                            ledger_conn=lconn,
-                            local_conn=local_conn,
-                        )
-                        pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
-                        pconn.commit()
-                        stats["quarantined"] += 1
-                        print(f"  [QUARANTINED] {rel} -> {dst} ({inv_reason})")
-                    else:
-                        stats["ignored"] += 1
-                        print(f"  [IGNORED] {rel} ({inv_reason})")
-                    continue
-
-            # Ensure original identity is in ledger before any mutation
-            upsert_ledger_record(
-                lconn,
-                {
-                    "source": rec.source or "local",
-                    "source_id": rec.source_id,
-                    "info_hash": str(rec.extra.get("info_hash") or ""),
-                    "orig_filename": it["name"],
-                    "orig_size": it["size_bytes"],
-                    "final_path": rel,
-                    "packaged": 0,
-                },
+        if args.dry_run:
+            matched_meta = sum(1 for it, _, _ in worklist if it["rel_path"] in meta_map)
+            print(
+                f"\n=== PACKAGE DRY-RUN ({len(worklist):,} items, {matched_meta:,} with metadata) ==="
             )
-            lconn.commit()
+            for it, kind, sub_arcs in worklist[:25]:
+                extra = f" ({len(sub_arcs)} sub-archives)" if sub_arcs else ""
+                has_m = "meta" if it["rel_path"] in meta_map else "bare"
+                print(f"  [{kind:<9} | {has_m}] {it['rel_path']}{extra}")
+            if len(worklist) > 25:
+                print(f"  ... and {len(worklist) - 25:,} more")
+            for it, reason in unsupported_invalid[:25]:
+                print(f"  [quarantine] {it['rel_path']} ({reason})")
+            return
 
-            try:
-                if kind == "dir_multi":
-                    # Convert each sub-archive into a volume .cbz inside the same series folder
-                    vol_count = len(sub_arcs)
-                    for v_idx, sub_p in enumerate(sub_arcs, 1):
-                        sub_real = os.path.realpath(sub_p)
-                        sub_stem = os.path.splitext(os.path.basename(sub_real))[0]
-                        sub_dst = os.path.join(os.path.dirname(sub_real), f"{sub_stem}.cbz")
-                        if (
-                            not args.force
-                            and sub_real.lower().endswith(".cbz")
-                            and _has_comicinfo(sub_real)
-                        ):
-                            continue
-                        tmp_cbz = f"{sub_dst}.pandashelf.{os.getpid()}.tmp"
-                        try:
-                            if zipfile.is_zipfile(sub_real):
-                                vol_pages = _count_zip_media(sub_real)
-                                xml_b = build_comicinfo_xml(
-                                    rec,
-                                    fallback_title=stem,
-                                    volume=str(v_idx),
-                                    number=str(v_idx),
-                                    count=vol_count,
-                                    page_count_override=vol_pages,
-                                )
-                                _package_zip_file(
-                                    sub_p,
-                                    sub_real,
-                                    sub_dst,
-                                    tmp_cbz,
-                                    xml_b,
-                                    zip_mode=zip_mode,
-                                    repack_comp=repack_comp,
-                                    verify_crc=verify_crc,
-                                    force=args.force,
-                                )
-                            else:
-                                with tempfile.TemporaryDirectory(
-                                    prefix="ps_pkg_", dir=scratch_root
-                                ) as td:
-                                    ok_ex, err_ex = _extract_archive_to_dir(sub_real, td)
-                                    if not ok_ex:
-                                        raise RuntimeError(f"extract failed: {err_ex}")
-                                    vol_pages = _count_dir_media(td)
+        local_conn = _open_local_db_rw(paths.local_db)
+        stop_requested = False
+
+        def _on_sig(_s: int, _f: Any) -> None:
+            nonlocal stop_requested
+            if not stop_requested:
+                stop_requested = True
+                print("\n[!] Interrupt received — finishing current file cleanly and exiting...")
+
+        prev_int = signal.signal(signal.SIGINT, _on_sig)
+        prev_term = signal.signal(signal.SIGTERM, _on_sig)
+
+        scratch_root = (
+            paths.scratch_dir if (paths.scratch_dir and os.path.isdir(paths.scratch_dir)) else None
+        )
+        stats: Counter[str] = Counter()
+
+        try:
+            for it, reason in unsupported_invalid:
+                if stop_requested:
+                    break
+                try:
+                    dst = quarantine_invalid_payload(
+                        paths,
+                        it["abs_path"],
+                        it["rel_path"],
+                        reason,
+                        ledger_conn=lconn,
+                        local_conn=local_conn,
+                    )
+                    pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (it["rel_path"],))
+                    pconn.commit()
+                    stats["quarantined"] += 1
+                    print(f"  [QUARANTINED] {it['rel_path']} -> {dst} ({reason})")
+                except OSError as exc:
+                    stats["failed"] += 1
+                    print(f"  [ERROR] Could not quarantine {it['rel_path']}: {exc}")
+
+            for idx, (it, kind, sub_arcs) in enumerate(worklist, 1):
+                if stop_requested:
+                    break
+
+                rel = it["rel_path"]
+                abs_p = it["abs_path"]
+                real_src = os.path.realpath(abs_p)
+                rec = meta_map.get(rel, MetadataRecord(source="local"))
+                stem = (
+                    os.path.splitext(os.path.basename(real_src))[0]
+                    if not it["is_dir"]
+                    else os.path.basename(real_src)
+                )
+                print(f"[{idx:,}/{len(worklist):,}] ({kind}) {it['name'][:72]}")
+
+                if invalid_action != "keep":
+                    is_valid, inv_reason, _, _ = inspect_media_payload(abs_p)
+                    if not is_valid:
+                        if invalid_action == "quarantine":
+                            dst = quarantine_invalid_payload(
+                                paths,
+                                abs_p,
+                                rel,
+                                inv_reason,
+                                ledger_conn=lconn,
+                                local_conn=local_conn,
+                            )
+                            pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                            pconn.commit()
+                            stats["quarantined"] += 1
+                            print(f"  [QUARANTINED] {rel} -> {dst} ({inv_reason})")
+                        else:
+                            stats["ignored"] += 1
+                            print(f"  [IGNORED] {rel} ({inv_reason})")
+                        continue
+
+                # Ensure original identity is in ledger before any mutation
+                rec_source = rec.source or "local"
+                rec_hash = str(rec.extra.get("info_hash") or "").lower()
+                upsert_ledger_record(
+                    lconn,
+                    {
+                        "source": rec_source,
+                        "source_id": rec.source_id,
+                        "info_hash": rec_hash,
+                        "orig_filename": it["name"],
+                        "orig_size": it["size_bytes"],
+                        "final_path": rel,
+                        "packaged": 0,
+                    },
+                )
+                lconn.commit()
+                ledger_row_id = _find_ledger_row_id(
+                    lconn,
+                    rel,
+                    source=rec_source,
+                    source_id=rec.source_id,
+                    info_hash=rec_hash,
+                )
+
+                try:
+                    if kind == "dir_multi":
+                        # Convert each sub-archive into a volume .cbz inside the same series folder
+                        vol_count = len(sub_arcs)
+                        for v_idx, sub_p in enumerate(sub_arcs, 1):
+                            sub_real = os.path.realpath(sub_p)
+                            sub_stem = os.path.splitext(os.path.basename(sub_real))[0]
+                            sub_dst = os.path.join(os.path.dirname(sub_real), f"{sub_stem}.cbz")
+                            if (
+                                not args.force
+                                and sub_real.lower().endswith(".cbz")
+                                and _has_comicinfo(sub_real)
+                            ):
+                                continue
+                            tmp_cbz = f"{sub_dst}.pandashelf.{os.getpid()}.tmp"
+                            try:
+                                if zipfile.is_zipfile(sub_real):
+                                    vol_pages = _count_zip_media(sub_real)
                                     xml_b = build_comicinfo_xml(
                                         rec,
                                         fallback_title=stem,
@@ -968,126 +1038,151 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                                         count=vol_count,
                                         page_count_override=vol_pages,
                                     )
-                                    _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
-                                ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-                                if not ok_v:
-                                    raise RuntimeError(f"verify failed: {err_v}")
-                                _finalize_atomic_replace(
-                                    sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False
-                                )
-                        finally:
-                            with contextlib.suppress(OSError):
-                                os.remove(tmp_cbz)
+                                    _package_zip_file(
+                                        sub_p,
+                                        sub_real,
+                                        sub_dst,
+                                        tmp_cbz,
+                                        xml_b,
+                                        zip_mode=zip_mode,
+                                        repack_comp=repack_comp,
+                                        verify_crc=verify_crc,
+                                        force=args.force,
+                                    )
+                                else:
+                                    with tempfile.TemporaryDirectory(
+                                        prefix="ps_pkg_", dir=scratch_root
+                                    ) as td:
+                                        ok_ex, err_ex = _extract_archive_to_dir(sub_real, td)
+                                        if not ok_ex:
+                                            raise RuntimeError(f"extract failed: {err_ex}")
+                                        vol_pages = _count_dir_media(td)
+                                        xml_b = build_comicinfo_xml(
+                                            rec,
+                                            fallback_title=stem,
+                                            volume=str(v_idx),
+                                            number=str(v_idx),
+                                            count=vol_count,
+                                            page_count_override=vol_pages,
+                                        )
+                                        _pack_dir_to_cbz(
+                                            td, tmp_cbz, xml_b, compression=repack_comp
+                                        )
+                                    ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+                                    if not ok_v:
+                                        raise RuntimeError(f"verify failed: {err_v}")
+                                    _finalize_atomic_replace(
+                                        sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False
+                                    )
+                            finally:
+                                with contextlib.suppress(OSError):
+                                    os.remove(tmp_cbz)
 
-                    new_fp, _ = compute_fingerprint(abs_p, True)
-                    lconn.execute(
-                        """
-                        UPDATE acquired
-                        SET fingerprint = ?, packaged = 1, package_format = 'cbz_series', packaged_at = ?
-                        WHERE final_path = ?;
-                        """,
-                        (new_fp, int(time.time()), rel),
-                    )
-                    lconn.commit()
-                    _sync_local_db_packaged_dir(local_conn, rel, new_fp)
-                    pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
-                    pconn.commit()
-                    stats["dir_multi"] += 1
-                    continue
-
-                # Single-archive or flat-folder -> single .cbz
-                real_dst = os.path.join(os.path.dirname(real_src), f"{stem}.cbz")
-                tmp_cbz = f"{real_dst}.pandashelf.{os.getpid()}.tmp"
-
-                try:
-                    if kind == "zip":
-                        pg = _count_zip_media(real_src) or rec.page_count
-                        xml_b = build_comicinfo_xml(
-                            rec, fallback_title=stem, page_count_override=pg
+                        new_fp, _ = compute_fingerprint(abs_p, True)
+                        _mark_ledger_packaged(
+                            lconn,
+                            row_id=ledger_row_id,
+                            old_rel=rel,
+                            new_rel=rel,
+                            new_fp=new_fp,
+                            package_format="cbz_series",
                         )
-                        new_logical = _package_zip_file(
-                            abs_p,
-                            real_src,
-                            real_dst,
-                            tmp_cbz,
-                            xml_b,
-                            zip_mode=zip_mode,
-                            repack_comp=repack_comp,
-                            verify_crc=verify_crc,
-                            force=args.force,
-                        )
-                    else:
-                        if kind == "archive":
-                            with tempfile.TemporaryDirectory(
-                                prefix="ps_pkg_", dir=scratch_root
-                            ) as td:
-                                ok_ex, err_ex = _extract_archive_to_dir(real_src, td)
-                                if not ok_ex:
-                                    raise RuntimeError(f"extract failed: {err_ex}")
-                                pg = _count_dir_media(td) or rec.page_count
-                                xml_b = build_comicinfo_xml(
-                                    rec, fallback_title=stem, page_count_override=pg
-                                )
-                                _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
-                        elif kind == "dir_flat":
-                            pg = _count_dir_media(real_src) or rec.page_count
+                        _sync_local_db_packaged_dir(local_conn, rel, new_fp)
+                        pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                        pconn.commit()
+                        stats["dir_multi"] += 1
+                        continue
+
+                    # Single-archive or flat-folder -> single .cbz
+                    real_dst = os.path.join(os.path.dirname(real_src), f"{stem}.cbz")
+                    tmp_cbz = f"{real_dst}.pandashelf.{os.getpid()}.tmp"
+
+                    try:
+                        if kind == "zip":
+                            pg = _count_zip_media(real_src) or rec.page_count
                             xml_b = build_comicinfo_xml(
                                 rec, fallback_title=stem, page_count_override=pg
                             )
-                            _pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
+                            new_logical = _package_zip_file(
+                                abs_p,
+                                real_src,
+                                real_dst,
+                                tmp_cbz,
+                                xml_b,
+                                zip_mode=zip_mode,
+                                repack_comp=repack_comp,
+                                verify_crc=verify_crc,
+                                force=args.force,
+                            )
+                        else:
+                            if kind == "archive":
+                                with tempfile.TemporaryDirectory(
+                                    prefix="ps_pkg_", dir=scratch_root
+                                ) as td:
+                                    ok_ex, err_ex = _extract_archive_to_dir(real_src, td)
+                                    if not ok_ex:
+                                        raise RuntimeError(f"extract failed: {err_ex}")
+                                    pg = _count_dir_media(td) or rec.page_count
+                                    xml_b = build_comicinfo_xml(
+                                        rec, fallback_title=stem, page_count_override=pg
+                                    )
+                                    _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
+                            elif kind == "dir_flat":
+                                pg = _count_dir_media(real_src) or rec.page_count
+                                xml_b = build_comicinfo_xml(
+                                    rec, fallback_title=stem, page_count_override=pg
+                                )
+                                _pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
 
-                        ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-                        if not ok_v:
-                            raise RuntimeError(f"verify failed: {err_v}")
+                            ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+                            if not ok_v:
+                                raise RuntimeError(f"verify failed: {err_v}")
 
-                        new_logical = _finalize_atomic_replace(
-                            abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=it["is_dir"]
+                            new_logical = _finalize_atomic_replace(
+                                abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=it["is_dir"]
+                            )
+                        new_rel = make_library_rel_path(new_logical, paths, comp_lib)
+                        new_fp, new_sz = compute_fingerprint(new_logical, False)
+                        _mark_ledger_packaged(
+                            lconn,
+                            row_id=ledger_row_id,
+                            old_rel=rel,
+                            new_rel=new_rel,
+                            new_fp=new_fp,
+                            package_format="cbz",
                         )
-                    new_rel = make_library_rel_path(new_logical, paths, comp_lib)
-                    new_fp, new_sz = compute_fingerprint(new_logical, False)
-                    if new_rel != rel:
-                        lconn.execute("DELETE FROM acquired WHERE final_path = ?;", (new_rel,))
-                    lconn.execute(
-                        """
-                        UPDATE acquired
-                        SET final_path = ?, fingerprint = ?, packaged = 1,
-                            package_format = 'cbz', packaged_at = ?
-                        WHERE final_path = ?;
-                        """,
-                        (new_rel, new_fp, int(time.time()), rel),
-                    )
-                    lconn.commit()
-                    _sync_local_db_packaged_file(
-                        local_conn, rel, new_rel, new_logical, new_fp, new_sz
-                    )
-                    pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
-                    pconn.commit()
-                    stats[kind] += 1
-                    if args.verbose:
-                        print(f"    -> {new_rel} ({fmt_bytes(new_sz)})")
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.remove(tmp_cbz)
+                        _sync_local_db_packaged_file(
+                            local_conn, rel, new_rel, new_logical, new_fp, new_sz
+                        )
+                        pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                        pconn.commit()
+                        stats[kind] += 1
+                        if args.verbose:
+                            print(f"    -> {new_rel} ({fmt_bytes(new_sz)})")
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.remove(tmp_cbz)
 
-            except Exception as exc:
-                stats["failed"] += 1
-                print(f"  [ERROR] {rel}: {exc}")
-                pconn.execute(
-                    """
-                    INSERT OR REPLACE INTO package_jobs (rel_path, real_path, stage, tmp_path, error, updated_at)
-                    VALUES (?, ?, 'failed', '', ?, ?);
-                    """,
-                    (rel, real_src, str(exc), int(time.time())),
-                )
-                pconn.commit()
+                except Exception as exc:
+                    stats["failed"] += 1
+                    print(f"  [ERROR] {rel}: {exc}")
+                    pconn.execute(
+                        """
+                        INSERT OR REPLACE INTO package_jobs (rel_path, real_path, stage, tmp_path, error, updated_at)
+                        VALUES (?, ?, 'failed', '', ?, ?);
+                        """,
+                        (rel, real_src, str(exc), int(time.time())),
+                    )
+                    pconn.commit()
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+
+        print("\n=== PACKAGE SUMMARY ===")
+        for k, v in stats.most_common():
+            print(f"  {k:<14}: {v:,}")
     finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
         if local_conn is not None:
             local_conn.close()
         lconn.close()
         pconn.close()
-
-    print("\n=== PACKAGE SUMMARY ===")
-    for k, v in stats.most_common():
-        print(f"  {k:<14}: {v:,}")

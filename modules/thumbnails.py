@@ -1,6 +1,7 @@
 """Qt GUI thumbnail manager (bounded LIFO async queue) backed by headless thumb_core."""
 
 import concurrent.futures
+import contextlib
 import os
 import threading
 import time
@@ -21,8 +22,8 @@ __all__ = [
 
 
 class _ThumbSignals(QtCore.QObject):
-    # item_id, rel_path, decoded QImage (null on failure)
-    ready = Signal(int, str, object)
+    # gen, item_id, rel_path, decoded QImage (null on failure)
+    ready = Signal(int, int, str, object)
 
 
 class _ThumbLoopWorker(QtCore.QRunnable):
@@ -51,6 +52,7 @@ class ThumbnailManager(QtCore.QObject):
         self._remote_client: RemoteClient | None = None
 
         self._lock = threading.Lock()
+        self._gen = 0
         self._pending: OrderedDict[str, tuple[int, str]] = OrderedDict()
         self._in_flight: set[str] = set()
         self._active_workers = 0
@@ -64,6 +66,7 @@ class ThumbnailManager(QtCore.QObject):
 
     def set_remote_client(self, client: RemoteClient | None) -> None:
         with self._lock:
+            self._gen += 1
             self._remote_client = client
             self._pending.clear()
         self._pix_cache.clear()
@@ -75,6 +78,7 @@ class ThumbnailManager(QtCore.QObject):
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True
+            self._gen += 1
             self._pending.clear()
         self._pool.clear()
         self._pool.waitForDone(2000)
@@ -111,19 +115,27 @@ class ThumbnailManager(QtCore.QObject):
                 if self._closed or not self._pending:
                     self._active_workers -= 1
                     return
+                gen = self._gen
+                remote = self._remote_client
                 rel_path, (item_id, abs_path) = self._pending.popitem(last=True)
                 self._in_flight.add(rel_path)
 
-            img = self._load_or_generate_qimage(item_id, abs_path, rel_path)
+            img = self._load_or_generate_qimage(item_id, abs_path, rel_path, remote)
 
             with self._lock:
                 self._in_flight.discard(rel_path)
-                closed = self._closed
-            if not closed:
-                self._signals.ready.emit(item_id, rel_path, img)
+                stale = self._closed or gen != self._gen
+            if not stale:
+                with contextlib.suppress(RuntimeError):
+                    self._signals.ready.emit(gen, item_id, rel_path, img)
 
-    def _load_or_generate_qimage(self, item_id: int, abs_path: str, rel_path: str) -> QtGui.QImage:
-        remote = self._remote_client
+    def _load_or_generate_qimage(
+        self,
+        item_id: int,
+        abs_path: str,
+        rel_path: str,
+        remote: RemoteClient | None,
+    ) -> QtGui.QImage:
         if remote is not None:
             cpath = remote.ensure_remote_thumb(item_id, self.thumb_cache_dir)
             if cpath and os.path.isfile(cpath):
@@ -149,8 +161,8 @@ class ThumbnailManager(QtCore.QObject):
         while len(self._pix_cache) > self.max_ram:
             self._pix_cache.popitem(last=False)
 
-    def _on_ready(self, item_id: int, rel_path: str, img: QtGui.QImage) -> None:
-        if self._closed:
+    def _on_ready(self, gen: int, item_id: int, rel_path: str, img: QtGui.QImage) -> None:
+        if self._closed or gen != self._gen:
             return
         if not img.isNull():
             pix = QtGui.QPixmap.fromImage(img)
@@ -214,7 +226,12 @@ class ThumbPregenThread(QtCore.QThread):
             for fut in concurrent.futures.as_completed(futures):
                 if self._cancel.is_set():
                     break
-                item_id, rel, res = fut.result()
+                try:
+                    item_id, rel, res = fut.result()
+                except Exception:
+                    done += 1
+                    failed += 1
+                    continue
                 if res is None:
                     continue
                 done += 1

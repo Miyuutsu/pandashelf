@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import html
 import importlib.util
 import mimetypes
 import os
@@ -276,22 +277,36 @@ class _GallerySourceCache:
 
 
 class _LoginRateLimiter:
-    """In-memory sliding-window rate limiter for failed login attempts."""
+    """Bounded in-memory sliding-window rate limiter for failed authentication attempts."""
 
-    def __init__(self, max_failures: int = 10, window_seconds: float = 300.0) -> None:
+    def __init__(
+        self, max_failures: int = 10, window_seconds: float = 300.0, max_keys: int = 4096
+    ) -> None:
         self._max = max_failures
         self._window = window_seconds
+        self._max_keys = max(64, max_keys)
         self._lock = threading.Lock()
-        self._failures: dict[str, list[float]] = {}
+        self._failures: OrderedDict[str, list[float]] = OrderedDict()
 
     def _prune(self, key: str, now: float) -> list[float]:
         cutoff = now - self._window
         recent = [t for t in self._failures.get(key, ()) if t > cutoff]
         if recent:
             self._failures[key] = recent
+            self._failures.move_to_end(key)
         else:
             self._failures.pop(key, None)
         return recent
+
+    def _sweep(self, now: float) -> None:
+        if len(self._failures) < self._max_keys:
+            return
+        cutoff = now - self._window
+        stale = [k for k, ts in self._failures.items() if not ts or ts[-1] <= cutoff]
+        for k in stale:
+            self._failures.pop(k, None)
+        while len(self._failures) >= self._max_keys:
+            self._failures.popitem(last=False)
 
     def is_blocked(self, key: str) -> bool:
         now = time.monotonic()
@@ -301,9 +316,11 @@ class _LoginRateLimiter:
     def record_failure(self, key: str) -> None:
         now = time.monotonic()
         with self._lock:
+            self._sweep(now)
             recent = self._prune(key, now)
             recent.append(now)
             self._failures[key] = recent
+            self._failures.move_to_end(key)
 
     def clear(self, key: str) -> None:
         with self._lock:
@@ -548,6 +565,8 @@ class _ServerContext:
     def db_rw(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.paths.local_db, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         try:
             yield conn
         finally:
@@ -653,9 +672,14 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         if allow_basic:
             basic = _parse_basic_auth(str(request.headers.get("authorization") or ""))
             if basic:
+                ip = _client_ip(request)
+                if ctx.login_limiter.is_blocked(ip):
+                    return None
                 u = authenticate_credentials(conn, basic[0], basic[1], allow_opds_token=True)
                 if u:
+                    ctx.login_limiter.clear(ip)
                     return u
+                ctx.login_limiter.record_failure(ip)
         return None
 
     def _require_user(
@@ -701,6 +725,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         library_id: int
         query: str = ""
         isbn: str = ""
+        target: str = "series"
         providers: list[str] = Field(default_factory=list)
         limit_per_provider: int = 6
         refresh: bool = False
@@ -762,11 +787,10 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         return FileResponse(
             cached_path,
             media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
-    def _serve_download(conn: sqlite3.Connection, item_id: int) -> FileResponse:
-        info, abs_path = resolve_item_abs_path(conn, ctx.paths, ctx.libraries, item_id)
+    def _serve_download(info: dict[str, Any] | None, abs_path: str) -> FileResponse:
         if not info or not abs_path or not os.path.exists(abs_path):
             raise HTTPException(status_code=404, detail="Item file not found")
         mime = guess_acquisition_mime(info["name"], info["is_dir"], info["media_type"])
@@ -993,7 +1017,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def api_item_download(item_id: int, request: Request) -> FileResponse:
         with ctx.db_ro() as conn:
             _require_user(request, conn)
-            return _serve_download(conn, item_id)
+            info, abs_path = resolve_item_abs_path(conn, ctx.paths, ctx.libraries, item_id)
+        return _serve_download(info, abs_path)
 
     @app.get("/api/items/{item_id}/pages")
     def api_item_pages(item_id: int, request: Request) -> dict[str, Any]:
@@ -1318,12 +1343,20 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def api_external_search(payload: ExternalSearchPayload, request: Request) -> dict[str, Any]:
         with ctx.db_rw() as conn:
             _require_user(request, conn, admin=True)
+            lib_row = conn.execute(
+                "SELECT lib_type FROM libraries WHERE id = ?;", (payload.library_id,)
+            ).fetchone()
+            prefer_novel = bool(lib_row and str(lib_row[0]).lower() == "book")
+            target = "item" if str(payload.target or "").strip().lower() == "item" else "series"
             try:
                 return search_external_for_library(
                     conn,
                     payload.library_id,
                     payload.query,
                     isbn=payload.isbn,
+                    target=target,
+                    prefer_novel=prefer_novel,
+                    ranobedb_path=ctx.paths.ranobedb_db,
                     providers=payload.providers or None,
                     limit_per_provider=max(1, min(15, payload.limit_per_provider)),
                     refresh=payload.refresh,
@@ -1453,7 +1486,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 msg = await websocket.receive_text()
                 if msg.strip().lower() == "ping":
                     await websocket.send_json({"type": "pong", "ts": int(time.time())})
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
             ctx.ws_mgr.disconnect(websocket)
@@ -1708,7 +1741,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def opds_tok_download(token: str, item_id: int, request: Request) -> FileResponse:
         with ctx.db_ro() as conn:
             _require_user(request, conn, path_token=token)
-            return _serve_download(conn, item_id)
+            info, abs_path = resolve_item_abs_path(conn, ctx.paths, ctx.libraries, item_id)
+        return _serve_download(info, abs_path)
 
     @app.get("/opds/t/{token}/{kind}")
     def opds_tok_collection(
@@ -1897,7 +1931,8 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def kindle_tok_download(token: str, item_id: int, request: Request) -> FileResponse:
         with ctx.db_ro() as conn:
             _require_user(request, conn, path_token=token)
-            return _serve_download(conn, item_id)
+            info, abs_path = resolve_item_abs_path(conn, ctx.paths, ctx.libraries, item_id)
+        return _serve_download(info, abs_path)
 
     @app.get("/kindle/t/{token}/{kind}")
     def kindle_tok_collection(
@@ -1932,7 +1967,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
 
         @app.get("/")
         def landing() -> HTMLResponse:
-            p = ctx.base_prefix
+            p = html.escape(ctx.base_prefix, quote=True)
             return HTMLResponse(
                 f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>PandaShelf Server</title></head>

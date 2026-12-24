@@ -68,7 +68,7 @@ def _pager_html(
     offset: int,
     extra_query: dict[str, str] | None = None,
 ) -> str:
-    if total <= limit and offset == 0:
+    if total <= 0 or (total <= limit and offset == 0):
         return ""
     links: list[str] = []
 
@@ -80,7 +80,7 @@ def _pager_html(
 
     if offset > 0:
         links.append(f'<a href="{_esc(_url(max(0, offset - limit)))}">&laquo; Prev</a>')
-    start_n = offset + 1
+    start_n = min(total, offset + 1)
     end_n = min(total, offset + limit)
     links.append(f"<span>{start_n}-{end_n} of {total:,}</span>")
     if offset + limit < total:

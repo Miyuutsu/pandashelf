@@ -12,6 +12,9 @@ from typing import Any
 
 def open_master_ro(db_path: str) -> sqlite3.Connection:
     abs_path = os.path.abspath(db_path)
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Database file not found: {abs_path}")
+
     wal_exists = os.path.exists(abs_path + "-wal")
     shm_exists = os.path.exists(abs_path + "-shm")
 
@@ -254,6 +257,9 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_reading_progress_updated ON reading_progress(user_id, updated_at DESC);"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reading_progress_item ON reading_progress(item_id);"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_flags_fp ON user_flags(fingerprint);")
     conn.execute(
@@ -262,45 +268,53 @@ def init_local_db(db_path: str) -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_user_favorites_folder ON user_favorites(user_id, folder_id);"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_favorites_item ON user_favorites(item_id);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_user_favorites_fp ON user_favorites(fingerprint);")
 
-    # Backfill source-agnostic fields from legacy EH columns if present
-    conn.execute(
-        """
-        UPDATE items
-        SET source = 'ehentai', source_id = CAST(gid AS TEXT)
-        WHERE (source IS NULL OR source = '') AND gid IS NOT NULL;
-        """
-    )
-    conn.execute(
-        """
-        UPDATE items
-        SET alt_title = title_jpn
-        WHERE (alt_title IS NULL OR alt_title = '') AND title_jpn IS NOT NULL AND title_jpn != '';
-        """
-    )
-    legacy_urls = conn.execute(
-        """
-        SELECT id, gid, token FROM items
-        WHERE (urls_json IS NULL OR urls_json = '' OR urls_json = '[]')
-          AND gid IS NOT NULL AND token IS NOT NULL AND token != '';
-        """
-    ).fetchall()
-    if legacy_urls:
-        conn.executemany(
-            "UPDATE items SET urls_json = ? WHERE id = ?;",
-            [
-                (
-                    json.dumps(
-                        [
-                            f"https://e-hentai.org/g/{gid}/{tok}/",
-                            f"https://exhentai.org/g/{gid}/{tok}/",
-                        ]
-                    ),
-                    iid,
-                )
-                for iid, gid, tok in legacy_urls
-            ],
+    # One-time backfill of source-agnostic fields from legacy EH columns
+    eh_mig_row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'migrated_legacy_eh_v1';"
+    ).fetchone()
+    if eh_mig_row is None:
+        conn.execute(
+            """
+            UPDATE items
+            SET source = 'ehentai', source_id = CAST(gid AS TEXT)
+            WHERE (source IS NULL OR source = '') AND gid IS NOT NULL;
+            """
+        )
+        conn.execute(
+            """
+            UPDATE items
+            SET alt_title = title_jpn
+            WHERE (alt_title IS NULL OR alt_title = '') AND title_jpn IS NOT NULL AND title_jpn != '';
+            """
+        )
+        legacy_urls = conn.execute(
+            """
+            SELECT id, gid, token FROM items
+            WHERE (urls_json IS NULL OR urls_json = '' OR urls_json = '[]')
+              AND gid IS NOT NULL AND token IS NOT NULL AND token != '';
+            """
+        ).fetchall()
+        if legacy_urls:
+            conn.executemany(
+                "UPDATE items SET urls_json = ? WHERE id = ?;",
+                [
+                    (
+                        json.dumps(
+                            [
+                                f"https://e-hentai.org/g/{gid}/{tok}/",
+                                f"https://exhentai.org/g/{gid}/{tok}/",
+                            ]
+                        ),
+                        iid,
+                    )
+                    for iid, gid, tok in legacy_urls
+                ],
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('migrated_legacy_eh_v1', '1');"
         )
 
     # One-time migration of legacy user_flags.favorite rows into per-user user_favorites
