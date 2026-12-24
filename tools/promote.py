@@ -10,11 +10,39 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from modules.archives import inspect_media_payload
-from modules.config import AppPaths, LibraryConfig, make_library_rel_path, resolve_libraries
+from modules.config import (
+    ARCHIVE_EXTS,
+    ZIP_EXTS,
+    AppPaths,
+    LibraryConfig,
+    make_library_rel_path,
+    resolve_libraries,
+)
 from modules.database import open_master_ro
 from modules.providers import compute_fingerprint
 from modules.state_db import init_ledger_db, init_pipeline_db, upsert_ledger_record
 from modules.utils import COLLISION_GID_RE, fmt_bytes
+
+_PACKAGABLE_EXTS = (".cbz", *sorted((ZIP_EXTS | ARCHIVE_EXTS) - {".cbz"}))
+
+
+def _find_stem_collision(dest_dir: str, target_name: str, is_dir: bool) -> str | None:
+    """Returns path of an existing packagable sibling in dest_dir sharing the same CBZ stem."""
+    if not os.path.isdir(dest_dir):
+        return None
+    ext = "" if is_dir else os.path.splitext(target_name)[1].lower()
+    if not is_dir and ext not in (ZIP_EXTS | ARCHIVE_EXTS):
+        return None
+    stem = target_name if is_dir else os.path.splitext(target_name)[0]
+    if not stem:
+        return None
+    for cand in [*(f"{stem}{e}" for e in _PACKAGABLE_EXTS), stem]:
+        if cand == target_name:
+            continue
+        cand_path = os.path.join(dest_dir, cand)
+        if os.path.lexists(cand_path):
+            return cand_path
+    return None
 
 
 def _find_completed_library(paths: AppPaths, config: dict[str, Any] | None) -> LibraryConfig | None:
@@ -142,14 +170,38 @@ def promote_single_item(
         dest_root = paths.completed_dir
         outcome = "completed"
 
-    dst_dir = os.path.join(dest_root, target_subdir) if target_subdir else dest_root
+    dst_subdir = target_subdir
+    dst_dir = os.path.join(dest_root, dst_subdir) if dst_subdir else dest_root
     dst_path = os.path.join(dst_dir, target_name)
 
     if os.path.lexists(dst_path):
         return "dest_exists", f"destination already exists: {dst_path}"
 
+    stem_routed = ""
+    if outcome == "completed":
+        src_is_dir = os.path.isdir(src_path)
+        conflict = _find_stem_collision(dst_dir, target_name, src_is_dir)
+        if conflict is not None:
+            if not dst_subdir:
+                tag = (
+                    f"gid_{gid}"
+                    if gid is not None
+                    else f"stem_{info_hash[:12] if info_hash else int(time.time())}"
+                )
+                dst_subdir = f"_collisions/{tag}"
+                dst_dir = os.path.join(dest_root, dst_subdir)
+                dst_path = os.path.join(dst_dir, target_name)
+                if os.path.lexists(dst_path):
+                    return "dest_exists", f"destination already exists: {dst_path}"
+                sub_conflict = _find_stem_collision(dst_dir, target_name, src_is_dir)
+                if sub_conflict is not None:
+                    return "dest_exists", f"stem collision with existing: {sub_conflict}"
+                stem_routed = f" [stem collision with {os.path.basename(conflict)}]"
+            else:
+                return "dest_exists", f"stem collision with existing: {conflict}"
+
     if dry_run:
-        extra = f" [{invalid_reason}]" if invalid_reason else ""
+        extra = f" [{invalid_reason}]" if invalid_reason else stem_routed
         return outcome, f"{fmt_bytes(disk_bytes)} ({disk_files}f){extra} -> {dst_path}"
 
     try:
@@ -205,7 +257,7 @@ def promote_single_item(
             pconn.commit()
         if outcome == "invalid":
             return "invalid", f"{invalid_reason} -> {rel_final}"
-        return "completed", f"{fmt_bytes(disk_bytes)} -> {rel_final}"
+        return "completed", f"{fmt_bytes(disk_bytes)}{stem_routed} -> {rel_final}"
 
     msg = f"size/file mismatch: disk={disk_bytes}B/{disk_files}f vs expected={expected_bytes}B/{expected_files}f"
     if info_hash:
@@ -363,7 +415,7 @@ def run_promote(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             comp_lib=comp_lib,
         )
         counts[outcome] += 1
-        if outcome != "completed" or args.verbose:
+        if outcome != "completed" or args.verbose or "[stem collision" in detail:
             print(f"  [{outcome.upper()}] {name}: {detail}")
 
     pconn.close()
