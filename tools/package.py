@@ -14,6 +14,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
+from modules.archives import _FastZipHandle
 from modules.config import (
     ARCHIVE_EXTS,
     IMAGE_EXTS,
@@ -257,6 +258,14 @@ def _safe_zip_dt(dt: tuple[int, int, int, int, int, int]) -> tuple[int, int, int
     return dt if dt and dt[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
 
 
+def _has_legacy_non_ascii_names(zip_path: str) -> bool:
+    """True if any ZIP entry has non-ASCII characters without the UTF-8 flag (0x800)."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        return any(
+            (zi.flag_bits & 0x800) == 0 and not zi.filename.isascii() for zi in zf.infolist()
+        )
+
+
 def _repack_zip(
     src_real: str,
     tmp_cbz: str,
@@ -266,28 +275,42 @@ def _repack_zip(
 ) -> int:
     """Rebuilds src_real into tmp_cbz using target compression in natural page order."""
     media_count = 0
-    with zipfile.ZipFile(src_real, "r") as zin:
-        members = [
-            zi
-            for zi in zin.infolist()
-            if not zi.is_dir()
-            and "__MACOSX" not in zi.filename
-            and zi.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() != "comicinfo.xml"
-        ]
-        members.sort(key=lambda zi: natural_path_key(zi.filename))
-        with zipfile.ZipFile(tmp_cbz, "w", compression=compression, allowZip64=True) as zout:
-            for zi in members:
-                clean_zi = zipfile.ZipInfo(
-                    filename=zi.filename, date_time=_safe_zip_dt(zi.date_time)
-                )
-                clean_zi.compress_type = compression
-                clean_zi.external_attr = zi.external_attr
-                clean_zi.comment = zi.comment
-                zout.writestr(clean_zi, zin.read(zi.filename))
-                bn = zi.filename.replace("\\", "/").rsplit("/", 1)[-1]
-                if os.path.splitext(bn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
-                    media_count += 1
-            zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
+    fast_handle: _FastZipHandle | None = None
+    try:
+        with zipfile.ZipFile(src_real, "r") as zin:
+            infos = zin.infolist()
+            members = [
+                zi
+                for zi in infos
+                if not zi.is_dir()
+                and "__MACOSX" not in zi.filename
+                and zi.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() != "comicinfo.xml"
+            ]
+            members.sort(key=lambda zi: natural_path_key(zi.filename))
+            with zipfile.ZipFile(tmp_cbz, "w", compression=compression, allowZip64=True) as zout:
+                for zi in members:
+                    try:
+                        data = zin.read(zi.filename)
+                    except zipfile.BadZipFile:
+                        if fast_handle is None:
+                            fast_handle = _FastZipHandle(src_real, infos=infos)
+                        data = fast_handle.read(zi.filename)
+                        if not data and zi.file_size > 0:
+                            raise
+                    clean_zi = zipfile.ZipInfo(
+                        filename=zi.filename, date_time=_safe_zip_dt(zi.date_time)
+                    )
+                    clean_zi.compress_type = compression
+                    clean_zi.external_attr = zi.external_attr
+                    clean_zi.comment = zi.comment
+                    zout.writestr(clean_zi, data)
+                    bn = zi.filename.replace("\\", "/").rsplit("/", 1)[-1]
+                    if os.path.splitext(bn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
+                        media_count += 1
+                zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
+    finally:
+        if fast_handle is not None:
+            fast_handle.close()
     return media_count
 
 
@@ -633,7 +656,7 @@ def _package_zip_file(
     """Packages a .zip/.cbz via fast in-place tail append (default) or full repack."""
     _check_replace_target(orig_path, real_src, real_dst)
 
-    if zip_mode == "repack":
+    if zip_mode == "repack" or _has_legacy_non_ascii_names(real_src):
         _repack_zip(real_src, tmp_cbz, xml_bytes, compression=repack_comp)
         ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
         if not ok_v:

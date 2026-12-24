@@ -124,51 +124,53 @@ def _save_jpeg_thumb(img: Image.Image, cache_path: str) -> bool:
             img.close()
 
 
-def _extract_cover_bytes(abs_path: str) -> bytes:
+def _extract_and_decode_cover(abs_path: str) -> Image.Image | None:
     if not os.path.exists(abs_path):
-        return b""
+        return None
 
     if not os.path.isdir(abs_path):
         ext = os.path.splitext(abs_path)[1].lower()
         if ext in EPUB_EXTS:
-            return extract_epub_cover_bytes(abs_path)
+            return _decode_pil_with_fallbacks(extract_epub_cover_bytes(abs_path))
         if ext in PDF_EXTS:
-            return render_pdf_page_bytes(abs_path, page_index=0, max_size=THUMB_MAX_SIZE, fmt="PNG")
+            raw = render_pdf_page_bytes(abs_path, page_index=0, max_size=THUMB_MAX_SIZE, fmt="PNG")
+            return _decode_pil_with_fallbacks(raw)
 
     src = GallerySource(abs_path)
     try:
         if src.error or src.page_count() == 0:
-            return b""
+            return None
         img_indices = [i for i, e in enumerate(src.entries) if not e["is_video"]][:5]
         for idx in img_indices:
             raw = src.read_raw_bytes(idx)
-            if raw:
-                return raw
+            if not raw:
+                continue
+            img = _decode_pil_with_fallbacks(raw)
+            if img is not None:
+                return img
         vid_indices = [i for i, e in enumerate(src.entries) if e["is_video"]][:1]
         for idx in vid_indices:
             ent = src.entries[idx]
+            raw = b""
             if ent["src"] == "file":
                 raw = extract_video_frame_bytes(ent["path"])
-                if raw:
-                    return raw
             elif ent.get("size", 0) <= 250 * 1024 * 1024 and shutil.which("ffmpeg"):
                 tmp_p = src.materialize_for_external(idx)
                 if tmp_p:
                     raw = extract_video_frame_bytes(tmp_p)
-                    if raw:
-                        return raw
+            if raw:
+                img = _decode_pil_with_fallbacks(raw)
+                if img is not None:
+                    return img
     finally:
         src.close()
-    return b""
+    return None
 
 
 def generate_cover_thumbnail(abs_path: str, cache_path: str, force: bool = False) -> bool:
     if not force and os.path.isfile(cache_path):
         return True
-    raw = _extract_cover_bytes(abs_path)
-    if not raw:
-        return False
-    img = _decode_pil_with_fallbacks(raw)
+    img = _extract_and_decode_cover(abs_path)
     if img is None:
         return False
     return _save_jpeg_thumb(img, cache_path)

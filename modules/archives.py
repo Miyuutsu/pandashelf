@@ -88,7 +88,7 @@ class _FastZipHandle:
             hdr = os.pread(fd, 30, meta.header_offset)
             if len(hdr) < 30 or hdr[0:4] != _LOCAL_HDR_SIG:
                 return self._read_fallback(member)
-            _, _, _, _, _, _, _, _, fname_len, extra_len = struct.unpack("<4s5H3I2H", hdr)
+            fname_len, extra_len = struct.unpack_from("<2H", hdr, 26)
             data_offset = meta.header_offset + 30 + fname_len + extra_len
             raw = os.pread(fd, meta.compress_size, data_offset)
             if len(raw) != meta.compress_size:
