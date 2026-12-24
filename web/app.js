@@ -51,6 +51,10 @@ function saveUiPrefs() {
         sort: state.sort,
         pagingMode: state.pagingMode,
         pageSize: state.pageSize,
+        nav: state.nav,
+        libraryId: state.libraryId,
+        libraryMode: state.libraryMode,
+        favFolderId: state.favFolderId,
       }),
     );
   } catch {
@@ -282,11 +286,47 @@ async function boot() {
 
     $("auth-overlay").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
+    if (isMobileViewport()) {
+      $("sidebar").classList.add("collapsed");
+      syncSidebarBackdrop();
+    }
     setupInfiniteObserver();
     setupCoverObserver();
     setupScrollControls();
     await loadLibraries();
     await loadFavoriteFolders();
+    const savedPrefs = loadUiPrefs();
+    if (
+      savedPrefs.nav === "library" &&
+      state.libraries.some((l) => l.id === Number(savedPrefs.libraryId))
+    ) {
+      state.nav = "library";
+      state.libraryId = Number(savedPrefs.libraryId);
+      const lib = state.libraries.find((l) => l.id === state.libraryId);
+      if (savedPrefs.libraryMode === "items" || savedPrefs.libraryMode === "series") {
+        state.libraryMode =
+          savedPrefs.libraryMode === "series" && (lib?.series_count || 0) === 0
+            ? "items"
+            : savedPrefs.libraryMode;
+      } else {
+        state.libraryMode = (lib?.series_count || 0) > 0 ? "series" : "items";
+      }
+    } else if (["recent", "continue", "favorites"].includes(savedPrefs.nav)) {
+      state.nav = savedPrefs.nav;
+      if (state.nav === "favorites") {
+        const savedFid = savedPrefs.favFolderId;
+        if (savedFid === 0) {
+          state.favFolderId = 0;
+        } else if (
+          savedFid !== null &&
+          savedFid !== undefined &&
+          state.favFolders.some((f) => f.id === Number(savedFid))
+        ) {
+          state.favFolderId = Number(savedFid);
+        }
+      }
+    }
+    updateNavActiveClasses();
     await loadCategories();
     await loadTags();
     await loadView();
@@ -1654,16 +1694,24 @@ async function openItemDetail(itemId) {
           <div class="detail-actions">
             <button class="btn primary" id="detail-read-btn" data-read-id="${it.id}">Read</button>
             <a class="btn" href="${BASE}/api/items/${it.id}/download">Download</a>
-            <button
-              class="btn ${it.favorite ? "active-fav" : ""}"
-              id="detail-fav-btn"
-              data-fav-id="${it.id}"
-              data-fav-val="${it.favorite ? "1" : "0"}"
-              data-folder-id="${it.favorite_folder_id ?? ""}"
-              title="${esc(detailFavTip)}"
-            >
-              ${it.favorite ? `&#9733; ${esc(it.favorite_folder_name || "Favorited")}` : "&#9734; Favorite"}
-            </button>
+            <div class="fav-btn-group">
+              <button
+                class="btn ${it.favorite ? "active-fav" : ""}"
+                id="detail-fav-btn"
+                data-fav-id="${it.id}"
+                data-fav-val="${it.favorite ? "1" : "0"}"
+                data-folder-id="${it.favorite_folder_id ?? ""}"
+                title="${esc(detailFavTip)}"
+              >
+                ${it.favorite ? `&#9733; ${esc(it.favorite_folder_name || "Favorited")}` : "&#9734; Favorite"}
+              </button>
+              <button
+                class="btn fav-folder-caret"
+                data-fav-folder-btn="${it.id}"
+                title="Choose favorite folder"
+                aria-label="Choose favorite folder"
+              >&#9662;</button>
+            </div>
             ${
               admin
                 ? `<button class="btn" id="detail-hide-btn" data-hide-id="${it.id}" data-hide-val="${it.hidden ? "1" : "0"}">
@@ -1716,6 +1764,21 @@ $("detail-body").addEventListener("click", async (e) => {
   if (readBtn) {
     $("detail-modal").classList.add("hidden");
     openReader(Number(readBtn.dataset.readId));
+    return;
+  }
+
+  const favFolderBtn = e.target.closest("[data-fav-folder-btn]");
+  if (favFolderBtn) {
+    const mainFavBtn = $("detail-fav-btn");
+    const id = Number(favFolderBtn.dataset.favFolderBtn);
+    const curFid = mainFavBtn?.dataset.folderId ? Number(mainFavBtn.dataset.folderId) : null;
+    openFavFolderPopover({
+      itemId: id,
+      favorite: mainFavBtn?.dataset.favVal === "1",
+      favoriteFolderId: curFid,
+      anchorEl: favFolderBtn,
+      onUpdated: (res) => syncDetailFavButton(mainFavBtn, res),
+    });
     return;
   }
 
@@ -2255,22 +2318,26 @@ function openFavFolderPopover({ itemId, favorite, favoriteFolderId, anchorEl, on
   `;
 
   pop.classList.remove("hidden");
-  pop.style.left = "0px";
-  pop.style.top = "0px";
-
-  const rect = anchorEl.getBoundingClientRect();
-  const pr = pop.getBoundingClientRect();
-  const gap = 6;
-  let left = rect.right + gap;
-  if (left + pr.width > window.innerWidth - 10) {
-    left = Math.max(10, rect.left - pr.width - gap);
+  if (window.matchMedia?.("(max-width: 640px)")?.matches) {
+    pop.style.left = "";
+    pop.style.top = "";
+  } else {
+    pop.style.left = "0px";
+    pop.style.top = "0px";
+    const rect = anchorEl.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const gap = 6;
+    let left = rect.right + gap;
+    if (left + pr.width > window.innerWidth - 10) {
+      left = Math.max(10, rect.left - pr.width - gap);
+    }
+    let top = rect.top;
+    if (top + pr.height > window.innerHeight - 10) {
+      top = Math.max(10, window.innerHeight - pr.height - 10);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
   }
-  let top = rect.top;
-  if (top + pr.height > window.innerHeight - 10) {
-    top = Math.max(10, window.innerHeight - pr.height - 10);
-  }
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
 
   pop.onclick = async (ev) => {
     const fBtn = ev.target.closest("[data-pop-folder]");
@@ -2310,9 +2377,53 @@ function openFavFolderPopover({ itemId, favorite, favoriteFolderId, anchorEl, on
 // ------------------------------------------------------------------
 // Event Wiring
 // ------------------------------------------------------------------
+function isMobileViewport() {
+  return Boolean(window.matchMedia?.("(max-width: 780px)")?.matches);
+}
+
+function syncSidebarBackdrop() {
+  const backdrop = $("sidebar-backdrop");
+  if (!backdrop) return;
+  const openOnMobile = isMobileViewport() && !$("sidebar").classList.contains("collapsed");
+  backdrop.classList.toggle("hidden", !openOnMobile);
+}
+
+function closeMobileSidebar() {
+  if (!isMobileViewport()) return;
+  $("sidebar").classList.add("collapsed");
+  syncSidebarBackdrop();
+}
+
 $("btn-menu").addEventListener("click", () => {
   $("sidebar").classList.toggle("collapsed");
+  syncSidebarBackdrop();
 });
+
+$("sidebar-backdrop")?.addEventListener("click", closeMobileSidebar);
+
+$("sidebar").addEventListener("click", (e) => {
+  if (!isMobileViewport()) return;
+  if (
+    e.target.closest(
+      "[data-nav], [data-lib-id], [data-fav-folder], [data-tag-inc], [data-tag-exc]",
+    )
+  ) {
+    closeMobileSidebar();
+  }
+});
+
+$("brand-home").addEventListener("click", () => {
+  closeMobileSidebar();
+});
+
+$("btn-toolbar-filters")?.addEventListener("click", () => {
+  const tb = $("toolbar");
+  if (!tb) return;
+  const isOpen = tb.classList.toggle("filters-open");
+  $("btn-toolbar-filters").setAttribute("aria-expanded", isOpen ? "true" : "false");
+});
+
+window.addEventListener("resize", syncSidebarBackdrop);
 
 $("btn-new-fav-folder").addEventListener("click", async () => {
   const name = window.prompt("New favorite folder name:");
@@ -2384,6 +2495,7 @@ $("fav-folder-nav").addEventListener("click", async (e) => {
   state.libraryId = null;
   state.seriesId = null;
   state.offset = 0;
+  saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
   loadTags();
@@ -2402,6 +2514,7 @@ $("brand-home").addEventListener("click", (e) => {
   state.excludeTags = [];
   state.offset = 0;
   $("search-input").value = "";
+  saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
   loadTags();
@@ -2416,6 +2529,7 @@ $("quick-nav").addEventListener("click", (e) => {
   state.libraryId = null;
   state.seriesId = null;
   state.offset = 0;
+  saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
   loadTags();
@@ -2433,6 +2547,7 @@ $("library-nav").addEventListener("click", (e) => {
   state.seriesId = null;
   state.libraryMode = (lib?.series_count || 0) > 0 ? "series" : "items";
   state.offset = 0;
+  saveUiPrefs();
   updateNavActiveClasses();
   loadCategories();
   loadTags();
@@ -2444,6 +2559,7 @@ $("view-switch").addEventListener("click", (e) => {
   if (!btn) return;
   state.libraryMode = btn.dataset.mode;
   state.offset = 0;
+  saveUiPrefs();
   loadView();
 });
 

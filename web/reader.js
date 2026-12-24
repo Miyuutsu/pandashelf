@@ -45,10 +45,12 @@ const DEFAULT_PREFS = {
   comicMode: "single", // "single" | "double" | "webtoon"
   comicFit: "contain", // "contain" | "width" | "height" | "original" | "custom"
   comicCoverSolo: true,
+  comicTapNav: "ltr", // "ltr" | "rtl" | "auto" | "off"
   epubTheme: "dark", // "dark" | "sepia" | "light"
   epubFontSize: 18,
   epubFont: "serif", // "serif" | "sans"
   epubWidth: "medium", // "narrow" | "medium" | "wide"
+  epubTapNav: "ltr", // "ltr" | "rtl" | "off"
 };
 
 const EPUB_THEMES = {
@@ -239,6 +241,8 @@ const rstate = {
   epubSpineIdx: 0,
   epubPendingScroll: 0,
   epubPendingFragment: "",
+  epubHudKey: "",
+  suppressClickUntil: 0,
   // Progress debounce
   saveTimer: null,
   dirtyPayload: null,
@@ -256,12 +260,14 @@ function syncSettingsUI() {
   $("reader-comic-fit").value = rstate.prefs.comicFit;
   $("reader-comic-rtl").checked = rstate.rtl;
   $("reader-comic-cover-solo").checked = Boolean(rstate.prefs.comicCoverSolo);
+  $("reader-comic-tap").value = rstate.prefs.comicTapNav || "ltr";
 
   $("reader-epub-theme").value = rstate.prefs.epubTheme;
   $("reader-epub-fontsize").value = String(rstate.prefs.epubFontSize);
   $("reader-epub-fontsize-val").textContent = `${rstate.prefs.epubFontSize}px`;
   $("reader-epub-font").value = rstate.prefs.epubFont;
   $("reader-epub-width").value = rstate.prefs.epubWidth;
+  $("reader-epub-tap").value = rstate.prefs.epubTapNav || "ltr";
   updateZoomLabel();
   syncFlagButtons();
 }
@@ -726,6 +732,9 @@ function applyEpubStylesToFrame() {
     html {
       background: ${theme.bg} !important;
       color: ${theme.fg} !important;
+      min-height: 100% !important;
+      overscroll-behavior: none !important;
+      -webkit-text-size-adjust: 100%;
     }
     body {
       background: ${theme.bg} !important;
@@ -735,8 +744,11 @@ function applyEpubStylesToFrame() {
       line-height: 1.65 !important;
       max-width: ${width} !important;
       margin: 0 auto !important;
-      padding: 28px 22px 64px !important;
+      padding: 64px 18px 92px !important;
+      box-sizing: border-box !important;
       word-wrap: break-word;
+      overflow-wrap: break-word;
+      overscroll-behavior: none !important;
     }
     p, div, span, li, blockquote, h1, h2, h3, h4, h5, h6 {
       color: inherit !important;
@@ -765,22 +777,10 @@ function getEpubScrollRatio() {
   return Math.max(0, Math.min(1, el.scrollTop / maxScroll));
 }
 
-function updateEpubHUD(saveImmediate = false) {
+function saveEpubProgress(saveImmediate = false) {
   const total = rstate.epubSpine.length;
   const cur = rstate.epubSpineIdx;
   const ratio = getEpubScrollRatio();
-
-  const slider = $("reader-slider");
-  slider.min = "0";
-  slider.max = String(Math.max(0, total - 1));
-  slider.value = String(cur);
-
-  const chTitle = rstate.epubSpine[cur]?.title || `Section ${cur + 1}`;
-  $("reader-subtitle").textContent = chTitle;
-  $("reader-page-label").textContent = `Ch ${cur + 1} / ${total}`;
-  $("reader-btn-prev").disabled = cur <= 0;
-  $("reader-btn-next").disabled = cur >= total - 1;
-
   const pct =
     total > 0 ? Math.min(100, Math.round(((cur + ratio) / total) * 1000) / 10) : 0;
   const done = total > 0 && cur >= total - 1 && ratio >= 0.92;
@@ -795,6 +795,75 @@ function updateEpubHUD(saveImmediate = false) {
     },
     saveImmediate,
   );
+}
+
+function updateEpubHUD(saveImmediate = false) {
+  const total = rstate.epubSpine.length;
+  const cur = rstate.epubSpineIdx;
+  const chTitle = rstate.epubSpine[cur]?.title || `Section ${cur + 1}`;
+  const hudKey = `${cur}/${total}:${chTitle}`;
+
+  if (rstate.epubHudKey !== hudKey) {
+    rstate.epubHudKey = hudKey;
+    const slider = $("reader-slider");
+    slider.min = "0";
+    slider.max = String(Math.max(0, total - 1));
+    slider.value = String(cur);
+    $("reader-subtitle").textContent = chTitle;
+    $("reader-page-label").textContent = `Ch ${cur + 1} / ${total}`;
+    $("reader-btn-prev").disabled = cur <= 0;
+    $("reader-btn-next").disabled = cur >= total - 1;
+  }
+
+  saveEpubProgress(saveImmediate);
+}
+
+function getComicTapDir() {
+  const mode = rstate.prefs.comicTapNav || "ltr";
+  if (mode === "off") return 0;
+  if (mode === "rtl") return -1;
+  if (mode === "auto") return rstate.rtl ? -1 : 1;
+  return 1;
+}
+
+function getEpubTapDir() {
+  const mode = rstate.prefs.epubTapNav || "ltr";
+  if (mode === "off") return 0;
+  if (mode === "rtl") return -1;
+  return 1;
+}
+
+function stepEpubPage(delta) {
+  const frame = $("reader-epub-frame");
+  const doc = frame.contentDocument;
+  if (!doc) return;
+  const el = doc.scrollingElement || doc.documentElement || doc.body;
+  if (!el) return;
+
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+  const step = Math.max(120, el.clientHeight - 56);
+
+  if (delta > 0) {
+    const atBottom = maxScroll <= 24 || el.scrollTop >= maxScroll - 8;
+    if (atBottom) {
+      if (rstate.epubSpineIdx + 1 < rstate.epubSpine.length) {
+        loadEpubChapter(rstate.epubSpineIdx + 1, 0);
+      }
+      return;
+    }
+    el.scrollTop = Math.min(maxScroll, el.scrollTop + step);
+    saveEpubProgress(false);
+  } else if (delta < 0) {
+    const atTop = maxScroll <= 24 || el.scrollTop <= 8;
+    if (atTop) {
+      if (rstate.epubSpineIdx > 0) {
+        loadEpubChapter(rstate.epubSpineIdx - 1, 1);
+      }
+      return;
+    }
+    el.scrollTop = Math.max(0, el.scrollTop - step);
+    saveEpubProgress(false);
+  }
 }
 
 function wireEpubFrameInteractions() {
@@ -816,44 +885,210 @@ function wireEpubFrameInteractions() {
   rstate.epubPendingScroll = 0;
   rstate.epubPendingFragment = "";
 
-  doc.addEventListener("click", (e) => {
-    const link = e.target.closest("a[href]");
-    if (!link) return;
-    const rawHref = link.getAttribute("href") || "";
-    if (!rawHref) return;
-    if (/^https?:\/\//i.test(rawHref) || /^mailto:/i.test(rawHref)) {
-      e.preventDefault();
-      window.open(rawHref, "_blank", "noopener,noreferrer");
-      return;
-    }
-    if (rawHref.startsWith("#")) return;
-    try {
-      const resolved = new URL(rawHref, win.location.href);
-      const baseMarker = `${rstate.epubFileBase}`;
-      const pos = resolved.pathname.indexOf(baseMarker);
-      if (pos !== -1) {
-        const relMember = decodeURIComponent(resolved.pathname.slice(pos + baseMarker.length));
-        const targetIdx = rstate.epubSpine.findIndex(
-          (s) => s.href.toLowerCase() === relMember.toLowerCase(),
-        );
-        if (targetIdx !== -1) {
-          e.preventDefault();
-          loadEpubChapter(targetIdx, 0, resolved.hash.replace(/^#/, ""));
-        }
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchStartAt = 0;
+  let touchMoved = false;
+  let touchMulti = false;
+  let mouseDownX = 0;
+  let mouseDownY = 0;
+  let mouseDragged = false;
+  let lastScrollActivity = 0;
+  let epubWheelAccum = 0;
+
+  doc.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        touchMoved = true;
+        touchMulti = true;
+        return;
       }
-    } catch {
-      // ignore malformed href
+      touchMulti = false;
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      touchStartAt = performance.now();
+      touchMoved = false;
+    },
+    { passive: true },
+  );
+
+  doc.addEventListener(
+    "touchmove",
+    (e) => {
+      if (touchMoved || e.touches.length !== 1) return;
+      if (
+        Math.abs(e.touches[0].clientX - touchStartX) > 10 ||
+        Math.abs(e.touches[0].clientY - touchStartY) > 10
+      ) {
+        touchMoved = true;
+      }
+    },
+    { passive: true },
+  );
+
+  doc.addEventListener(
+    "touchend",
+    (e) => {
+      if (touchMulti || !e.changedTouches.length) return;
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      const dt = performance.now() - touchStartAt;
+      if (dt < 500 && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        rstate.suppressClickUntil = performance.now() + 350;
+        const dir = getEpubTapDir() || 1;
+        stepEpubPage(dx < 0 ? dir : -dir);
+      }
+    },
+    { passive: true },
+  );
+
+  doc.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    mouseDownX = e.clientX;
+    mouseDownY = e.clientY;
+    mouseDragged = false;
+  });
+
+  doc.addEventListener("mouseup", (e) => {
+    if (e.button !== 0) return;
+    if (Math.abs(e.clientX - mouseDownX) > 6 || Math.abs(e.clientY - mouseDownY) > 6) {
+      mouseDragged = true;
     }
   });
 
-  // Forward keyboard shortcuts & Ctrl+Wheel font zoom from inside iframe
+  doc.addEventListener("click", (e) => {
+    const link = e.target.closest("a[href]");
+    if (link) {
+      const rawHref = link.getAttribute("href") || "";
+      if (!rawHref) return;
+      if (/^https?:\/\//i.test(rawHref) || /^mailto:/i.test(rawHref)) {
+        e.preventDefault();
+        window.open(rawHref, "_blank", "noopener,noreferrer");
+        return;
+      }
+      if (rawHref.startsWith("#")) return;
+      try {
+        const resolved = new URL(rawHref, win.location.href);
+        const baseMarker = `${rstate.epubFileBase}`;
+        const pos = resolved.pathname.indexOf(baseMarker);
+        if (pos !== -1) {
+          const relMember = decodeURIComponent(resolved.pathname.slice(pos + baseMarker.length));
+          const targetIdx = rstate.epubSpine.findIndex(
+            (s) => s.href.toLowerCase() === relMember.toLowerCase(),
+          );
+          if (targetIdx !== -1) {
+            e.preventDefault();
+            loadEpubChapter(targetIdx, 0, resolved.hash.replace(/^#/, ""));
+          }
+        }
+      } catch {
+        // ignore malformed href
+      }
+      return;
+    }
+
+    if (performance.now() < rstate.suppressClickUntil) return;
+    if (touchMoved) {
+      touchMoved = false;
+      return;
+    }
+    if (mouseDragged) {
+      mouseDragged = false;
+      return;
+    }
+    if (e.target.closest("button, input, select, textarea, summary, details")) return;
+    const sel = win.getSelection?.();
+    if (sel && String(sel).trim().length > 0) return;
+
+    if (!$("reader-settings-panel").classList.contains("hidden")) {
+      $("reader-settings-panel").classList.add("hidden");
+      return;
+    }
+    if (!$("reader-toc-drawer").classList.contains("hidden")) {
+      $("reader-toc-drawer").classList.add("hidden");
+      return;
+    }
+
+    const dir = getEpubTapDir();
+    if (dir !== 0) {
+      const xRatio = e.clientX / Math.max(1, win.innerWidth);
+      if (xRatio < 0.3) {
+        stepEpubPage(-dir);
+        return;
+      }
+      if (xRatio > 0.7) {
+        stepEpubPage(dir);
+        return;
+      }
+    }
+    $("reader-overlay").classList.toggle("chrome-hidden");
+  });
+
+  // Forward keyboard shortcuts, Ctrl+Wheel font zoom & edge-turn chapter scrolling
   doc.addEventListener("keydown", (e) => handleReaderKeydown(e));
   doc.addEventListener(
     "wheel",
     (e) => {
-      if (e.ctrlKey && e.deltaY !== 0) {
+      if (e.deltaY === 0) return;
+      if (e.ctrlKey) {
         e.preventDefault();
         adjustZoom(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+        return;
+      }
+
+      const scroller = doc.scrollingElement || doc.documentElement || doc.body;
+      if (!scroller) return;
+      const dy =
+        e.deltaMode === 1
+          ? e.deltaY * 32
+          : e.deltaMode === 2
+            ? e.deltaY * scroller.clientHeight
+            : e.deltaY;
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const now = performance.now();
+
+      if (maxScroll <= 24) {
+        e.preventDefault();
+        if (now - rstate.lastEdgeTurn < 350) return;
+        if (Math.abs(dy) >= 40) {
+          epubWheelAccum = 0;
+          rstate.lastEdgeTurn = now;
+          stepEpubPage(dy > 0 ? 1 : -1);
+        } else {
+          epubWheelAccum += dy;
+          if (Math.abs(epubWheelAccum) >= 50) {
+            const turn = epubWheelAccum > 0 ? 1 : -1;
+            epubWheelAccum = 0;
+            rstate.lastEdgeTurn = now;
+            stepEpubPage(turn);
+          }
+        }
+        return;
+      }
+
+      const atBottom = scroller.scrollTop >= maxScroll - 4;
+      const atTop = scroller.scrollTop <= 4;
+      if (dy > 0 && atBottom) {
+        if (
+          now - lastScrollActivity > 350 &&
+          now - rstate.lastEdgeTurn > 450 &&
+          rstate.epubSpineIdx + 1 < rstate.epubSpine.length
+        ) {
+          e.preventDefault();
+          rstate.lastEdgeTurn = now;
+          loadEpubChapter(rstate.epubSpineIdx + 1, 0);
+        }
+      } else if (dy < 0 && atTop) {
+        if (
+          now - lastScrollActivity > 350 &&
+          now - rstate.lastEdgeTurn > 450 &&
+          rstate.epubSpineIdx > 0
+        ) {
+          e.preventDefault();
+          rstate.lastEdgeTurn = now;
+          loadEpubChapter(rstate.epubSpineIdx - 1, 1);
+        }
       }
     },
     { passive: false },
@@ -863,11 +1098,12 @@ function wireEpubFrameInteractions() {
   win.addEventListener(
     "scroll",
     () => {
+      lastScrollActivity = performance.now();
       if (scrollTick) return;
       scrollTick = setTimeout(() => {
         scrollTick = null;
-        if (rstate.open && rstate.mediaType === "epub") updateEpubHUD(false);
-      }, 250);
+        if (rstate.open && rstate.mediaType === "epub") saveEpubProgress(false);
+      }, 800);
     },
     { passive: true },
   );
@@ -925,7 +1161,9 @@ export async function openReader(itemId) {
   rstate.zoomFactor = 1.0;
   rstate.effectiveScale = 1.0;
   rstate.wheelAccum = 0;
-  $("reader-overlay").classList.remove("hidden", "chrome-hidden");
+  rstate.epubHudKey = "";
+  document.body.classList.add("reader-open");
+  $("reader-overlay").classList.remove("hidden", "chrome-hidden", "is-epub");
   $("reader-toc-drawer").classList.add("hidden");
   $("reader-settings-panel").classList.add("hidden");
   $("reader-comic-stage").classList.add("hidden");
@@ -950,6 +1188,7 @@ export async function openReader(itemId) {
     syncSettingsUI();
     syncKeybindTooltips();
 
+    $("reader-overlay").classList.toggle("is-epub", rstate.mediaType === "epub");
     if (rstate.mediaType === "epub") {
       const manifest = await apiJson(`/api/items/${itemId}/epub/manifest`);
       rstate.epubFileBase = withBase(manifest.file_base);
@@ -1008,6 +1247,8 @@ export async function closeReader() {
   rstate.preloadCache.clear();
   $("reader-epub-frame").src = "about:blank";
   $("reader-overlay").classList.add("hidden");
+  $("reader-overlay").classList.remove("is-epub");
+  document.body.classList.remove("reader-open");
 
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {});
@@ -1231,6 +1472,26 @@ function initReaderEvents() {
       }),
     );
   });
+  $("reader-btn-fav-folder")?.addEventListener("click", () => {
+    if (!rstate.item) return;
+    window.dispatchEvent(
+      new CustomEvent("pandashelf:open-fav-menu", {
+        detail: {
+          itemId: rstate.item.id,
+          favorite: Boolean(rstate.item.favorite),
+          favoriteFolderId: rstate.item.favorite_folder_id ?? null,
+          anchorEl: $("reader-btn-fav-folder"),
+          onUpdated: (res) => {
+            if (!rstate.item || rstate.item.id !== res.item_id) return;
+            rstate.item.favorite = Boolean(res.favorite);
+            rstate.item.favorite_folder_id = res.favorite_folder_id ?? null;
+            rstate.item.favorite_folder_name = res.favorite_folder_name || "";
+            syncFlagButtons();
+          },
+        },
+      }),
+    );
+  });
   $("reader-btn-hide").addEventListener("click", () => toggleReaderFlag("hidden"));
 
   $("reader-btn-toc").addEventListener("click", () => {
@@ -1313,20 +1574,65 @@ function initReaderEvents() {
     stage.classList.remove("dragging");
   });
 
-  // Double-click toggles fullscreen (matching Qt viewer)
+  // Touch swipe-to-turn pages in single/double comic mode (when not zoomed horizontally)
+  let comicTouchX = 0;
+  let comicTouchY = 0;
+  let comicTouchAt = 0;
+  let comicTouchMulti = false;
+
+  stage.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        comicTouchMulti = true;
+        return;
+      }
+      comicTouchMulti = false;
+      comicTouchX = e.touches[0].clientX;
+      comicTouchY = e.touches[0].clientY;
+      comicTouchAt = performance.now();
+    },
+    { passive: true },
+  );
+
+  stage.addEventListener(
+    "touchend",
+    (e) => {
+      if (comicTouchMulti || rstate.prefs.comicMode === "webtoon" || !e.changedTouches.length) {
+        return;
+      }
+      if (stage.scrollWidth > stage.clientWidth + 6) return;
+      const dx = e.changedTouches[0].clientX - comicTouchX;
+      const dy = e.changedTouches[0].clientY - comicTouchY;
+      const dt = performance.now() - comicTouchAt;
+      if (dt < 500 && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        rstate.suppressClickUntil = performance.now() + 350;
+        const dir = getComicTapDir() || (rstate.rtl ? -1 : 1);
+        stepComic(dx < 0 ? dir : -dir);
+      }
+    },
+    { passive: true },
+  );
+
+  // Double-click toggles fullscreen on desktop pointers (avoid fighting rapid mobile taps)
   stage.addEventListener("dblclick", (e) => {
+    if (window.matchMedia?.("(pointer: coarse)")?.matches) return;
     if (e.target.tagName.toLowerCase() === "video") return;
     toggleFullscreen();
   });
 
   // Click zones for comic paging (left 30%, right 30%, center toggles HUD chrome)
   stage.addEventListener("click", (e) => {
+    if (performance.now() < rstate.suppressClickUntil) return;
     if (rstate.didDrag) {
       rstate.didDrag = false;
       return;
     }
     if (e.target.tagName.toLowerCase() === "video") return;
-    $("reader-settings-panel").classList.add("hidden");
+    if (!$("reader-settings-panel").classList.contains("hidden")) {
+      $("reader-settings-panel").classList.add("hidden");
+      return;
+    }
     const rect = stage.getBoundingClientRect();
     const xRatio = (e.clientX - rect.left) / Math.max(1, rect.width);
 
@@ -1334,14 +1640,18 @@ function initReaderEvents() {
       $("reader-overlay").classList.toggle("chrome-hidden");
       return;
     }
-    const dir = rstate.rtl ? -1 : 1;
-    if (xRatio < 0.3) {
-      stepComic(-dir);
-    } else if (xRatio > 0.7) {
-      stepComic(dir);
-    } else {
-      $("reader-overlay").classList.toggle("chrome-hidden");
+    const dir = getComicTapDir();
+    if (dir !== 0) {
+      if (xRatio < 0.3) {
+        stepComic(-dir);
+        return;
+      }
+      if (xRatio > 0.7) {
+        stepComic(dir);
+        return;
+      }
     }
+    $("reader-overlay").classList.toggle("chrome-hidden");
   });
 
   // EPUB iframe load hook
@@ -1377,6 +1687,10 @@ function initReaderEvents() {
     savePrefs(rstate.prefs);
     renderComicStage();
   });
+  $("reader-comic-tap").addEventListener("change", (e) => {
+    rstate.prefs.comicTapNav = e.target.value;
+    savePrefs(rstate.prefs);
+  });
 
   // EPUB settings bindings
   $("reader-epub-theme").addEventListener("change", (e) => {
@@ -1400,6 +1714,10 @@ function initReaderEvents() {
     rstate.prefs.epubWidth = e.target.value;
     savePrefs(rstate.prefs);
     applyEpubStylesToFrame();
+  });
+  $("reader-epub-tap").addEventListener("change", (e) => {
+    rstate.prefs.epubTapNav = e.target.value;
+    savePrefs(rstate.prefs);
   });
 
   window.addEventListener("resize", () => {

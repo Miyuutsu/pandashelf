@@ -25,6 +25,13 @@ html, body {
   color: var(--text);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.reader-open {
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .hidden {
@@ -106,6 +113,8 @@ input:focus,
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
 }
 
 .topbar {
@@ -892,39 +901,60 @@ input:focus,
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
-@media (max-width: 780px) {
-  .sidebar {
-    position: fixed;
-    left: 0;
-    top: 54px;
-    bottom: 0;
-    z-index: 50;
-    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.5);
-  }
-
-  .card-grid {
-    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-    gap: 12px;
-  }
-
-  .detail-cover {
-    width: 140px;
-  }
-}
+/* Mobile layout rules live at the bottom of this stylesheet */
 
 /* Full-Screen Reader */
 .reader-overlay {
   position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
   background: #0b0d10;
   z-index: 150;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
-.reader-overlay.chrome-hidden .reader-topbar,
-.reader-overlay.chrome-hidden .reader-bottombar {
-  display: none;
+@media (min-width: 781px) {
+  .reader-overlay:not(.is-epub).chrome-hidden .reader-topbar,
+  .reader-overlay:not(.is-epub).chrome-hidden .reader-bottombar {
+    display: none;
+  }
+}
+
+.reader-overlay.is-epub .reader-topbar,
+.reader-overlay.is-epub .reader-bottombar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  will-change: transform, opacity;
+  transform: translate3d(0, 0, 0);
+  transition: transform 0.18s ease, opacity 0.18s ease;
+}
+
+.reader-overlay.is-epub .reader-topbar {
+  top: 0;
+  padding-top: calc(8px + env(safe-area-inset-top));
+}
+
+.reader-overlay.is-epub .reader-bottombar {
+  bottom: 0;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+}
+
+.reader-overlay.is-epub.chrome-hidden .reader-topbar {
+  transform: translate3d(0, -105%, 0);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.reader-overlay.is-epub.chrome-hidden .reader-bottombar {
+  transform: translate3d(0, 105%, 0);
+  opacity: 0;
+  pointer-events: none;
 }
 
 .reader-topbar,
@@ -1783,4 +1813,389 @@ input:focus,
 .fav-pop-new-form .btn {
   padding: 4px 8px;
   font-size: 12px;
+}
+/* Mobile Helpers, Touch Favorite Group & Sidebar Backdrop */
+.mobile-only {
+  display: none;
+}
+
+.btn-text-short {
+  display: none;
+}
+
+.fav-btn-group {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.fav-btn-group > .btn:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.fav-folder-caret {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: none;
+  padding: 6px 8px;
+  min-width: 28px;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.58);
+  z-index: 80;
+}
+
+.card-grid.list-mode {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.reader-comic-stage {
+  touch-action: pan-x pan-y pinch-zoom;
+}
+
+@media (hover: none) {
+  .fav-folder-actions {
+    opacity: 1;
+  }
+
+  .card:hover {
+    transform: none;
+  }
+}
+
+@media (max-width: 1080px) {
+  .desktop-only-control {
+    display: none !important;
+  }
+}
+
+/* Mobile Layout (<= 780px) */
+@media (max-width: 780px) {
+  .mobile-only {
+    display: inline-flex;
+  }
+
+  .topbar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: calc(8px + env(safe-area-inset-top)) 10px 8px;
+    gap: 8px;
+  }
+
+  .topbar-left {
+    gap: 6px;
+  }
+
+  .topbar-right {
+    gap: 6px;
+  }
+
+  .topbar-right .btn {
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .search-bar {
+    order: 3;
+    flex: 1 0 100%;
+    max-width: none;
+  }
+
+  .search-bar input,
+  input[type="text"],
+  input[type="password"],
+  input[type="search"],
+  input[type="number"],
+  .select-input {
+    font-size: 16px;
+  }
+
+  .scan-badge {
+    max-width: 130px;
+    font-size: 11px;
+  }
+
+  /* Full-height slide-over sidebar drawer */
+  .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: min(290px, 84vw);
+    padding: calc(14px + env(safe-area-inset-top)) 12px calc(18px + env(safe-area-inset-bottom));
+    z-index: 90;
+    box-shadow: 6px 0 28px rgba(0, 0, 0, 0.65);
+  }
+
+  .fav-folder-actions {
+    opacity: 1;
+  }
+
+  /* Compact header + collapsible mobile filter panel */
+  .main-header {
+    padding: 8px 10px;
+  }
+
+  .toolbar {
+    gap: 8px;
+  }
+
+  .toolbar-left {
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .toolbar h2 {
+    font-size: 16px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  #view-count {
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  #btn-toolbar-filters {
+    margin-left: auto;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .toolbar-right {
+    display: none;
+    flex: 1 0 100%;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+    gap: 8px;
+  }
+
+  .toolbar.filters-open .toolbar-right {
+    display: flex;
+  }
+
+  .toolbar-right .select-input {
+    flex: 1 1 140px;
+    min-width: 0;
+    padding: 6px 8px;
+    font-size: 14px;
+  }
+
+  .main-scroll {
+    padding: 10px 10px calc(28px + env(safe-area-inset-bottom));
+  }
+
+  .card-grid {
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+    gap: 10px;
+  }
+
+  .scroll-top-btn {
+    right: 12px;
+    bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+
+  .toast {
+    left: 12px;
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    text-align: center;
+  }
+
+  /* Reader: GPU-composited overlay bars for both comics & EPUBs on mobile */
+  .reader-overlay .reader-topbar,
+  .reader-overlay .reader-bottombar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    will-change: transform, opacity;
+    transform: translate3d(0, 0, 0);
+    transition: transform 0.18s ease, opacity 0.18s ease;
+  }
+
+  .reader-overlay .reader-topbar {
+    top: 0;
+    padding: calc(6px + env(safe-area-inset-top)) 8px 6px;
+    gap: 6px;
+  }
+
+  .reader-overlay .reader-bottombar {
+    bottom: 0;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    gap: 5px;
+  }
+
+  .reader-overlay.chrome-hidden .reader-topbar {
+    transform: translate3d(0, -105%, 0);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .reader-overlay.chrome-hidden .reader-bottombar {
+    transform: translate3d(0, 105%, 0);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .reader-top-left {
+    flex: 1;
+    min-width: 0;
+    gap: 6px;
+  }
+
+  .reader-top-right {
+    flex-shrink: 0;
+    gap: 5px;
+  }
+
+  .reader-title,
+  .reader-subtitle {
+    max-width: none;
+  }
+
+  .reader-toc-drawer {
+    top: 0;
+    bottom: 0;
+    width: min(320px, 88vw);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    z-index: 35;
+  }
+}
+
+/* Narrow Phone Refinements (<= 640px) */
+@media (max-width: 640px) {
+  .btn-text,
+  .btn-text-full,
+  .reader-zoom-group,
+  #reader-btn-fullscreen {
+    display: none !important;
+  }
+
+  .btn-text-short {
+    display: inline;
+  }
+
+  .card-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .card-body {
+    padding: 7px 8px 8px;
+  }
+
+  .card-title {
+    font-size: 12px;
+  }
+
+  /* Modals & Series Banner */
+  .overlay {
+    padding: 8px;
+    align-items: flex-end;
+  }
+
+  .modal-card {
+    padding: 16px;
+    max-height: 90dvh;
+    border-radius: 12px;
+  }
+
+  .detail-layout {
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .detail-cover {
+    width: 148px;
+    margin: 0 auto;
+  }
+
+  .detail-info {
+    min-width: 0;
+  }
+
+  .detail-info h2 {
+    font-size: 17px;
+    margin-right: 28px;
+  }
+
+  .series-banner {
+    padding: 10px;
+    gap: 10px;
+  }
+
+  .series-banner img {
+    width: 78px;
+    height: 110px;
+  }
+
+  .series-banner h3 {
+    font-size: 15px;
+  }
+
+  /* Reader Compact Controls */
+  .reader-topbar .btn,
+  .reader-bottombar .btn {
+    padding: 6px 8px;
+    min-height: 36px;
+    font-size: 12px;
+  }
+
+  .reader-page-label {
+    min-width: 48px;
+    font-size: 11px;
+  }
+
+  .reader-slider {
+    min-width: 60px;
+  }
+
+  .reader-settings-panel {
+    top: auto;
+    left: 10px;
+    right: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    width: auto;
+    max-height: 75dvh;
+    overflow-y: auto;
+    z-index: 35;
+  }
+
+  /* Bottom-sheet Favorite Folder Picker */
+  .fav-folder-popover {
+    left: 10px !important;
+    right: 10px !important;
+    top: auto !important;
+    bottom: calc(10px + env(safe-area-inset-bottom)) !important;
+    min-width: 0;
+    max-width: none;
+    padding: 10px;
+    border-radius: 12px;
+  }
+
+  .fav-pop-item {
+    padding: 10px;
+    font-size: 14px;
+  }
+
+  .list-table th:nth-child(5),
+  .list-table td:nth-child(5),
+  .list-table th:nth-child(6),
+  .list-table td:nth-child(6),
+  .list-table th:nth-child(8),
+  .list-table td:nth-child(8) {
+    display: none;
+  }
+
+  .list-table td.title-cell {
+    min-width: 160px;
+  }
 }

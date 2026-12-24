@@ -56,10 +56,13 @@ from modules.widgets import (
 _REMOTE_SORT_MAP = {
     "Posted (Newest)": "posted_desc",
     "Posted (Oldest)": "posted_asc",
+    "Recently Added": "added_desc",
     "Rating (High)": "rating_desc",
     "Size (Largest)": "size_desc",
     "Size (Smallest)": "size_asc",
     "Title (A-Z)": "title_asc",
+    "Title (Z-A)": "title_desc",
+    "Most Pages": "pages_desc",
     "Random": "random",
 }
 
@@ -139,6 +142,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.client_mode: str = "local"
         self.remote_client: RemoteClient | None = None
         self._remote_libraries: list[dict[str, Any]] = []
+        self._library_slug_by_id: dict[int, str] = {}
         self._remote_detail_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self._remote_offset: int = 0
         self._remote_infinite_batch: int = 72
@@ -266,17 +270,7 @@ class MainWindow(QtWidgets.QMainWindow):
         top_bar.addWidget(self.cat_combo)
 
         self.sort_combo = QtWidgets.QComboBox()
-        self.sort_combo.addItems(
-            [
-                "Posted (Newest)",
-                "Posted (Oldest)",
-                "Rating (High)",
-                "Size (Largest)",
-                "Size (Smallest)",
-                "Title (A-Z)",
-                "Random",
-            ]
-        )
+        self.sort_combo.addItems(list(_REMOTE_SORT_MAP.keys()))
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         top_bar.addWidget(self.sort_combo)
 
@@ -699,6 +693,22 @@ class MainWindow(QtWidgets.QMainWindow):
         ui_cfg = self.config["ui"]
         dirty = False
 
+        saved_lib = str(ui_cfg.get("last_library") or "").strip()
+        if saved_lib:
+            target_lid = next(
+                (lid for lid, slug in self._library_slug_by_id.items() if slug == saved_lib),
+                None,
+            )
+            self.lib_combo.blockSignals(True)
+            l_idx = self.lib_combo.findData(target_lid) if target_lid is not None else -1
+            if l_idx >= 0:
+                self.lib_combo.setCurrentIndex(l_idx)
+            else:
+                self.lib_combo.setCurrentIndex(0)
+                ui_cfg["last_library"] = ""
+                dirty = True
+            self.lib_combo.blockSignals(False)
+
         self._sync_category_dropdown()
 
         if ui_cfg.get("remember_sort", True):
@@ -778,25 +788,41 @@ class MainWindow(QtWidgets.QMainWindow):
         val = self.lib_combo.currentData()
         return int(val) if isinstance(val, int) else None
 
+    def _selected_library_slug(self) -> str:
+        lid = self._selected_library_id()
+        if lid is None:
+            return ""
+        return self._library_slug_by_id.get(lid, "")
+
     def _sync_library_dropdown(self) -> None:
+        cur_slug = self._selected_library_slug()
         cur_val = self.lib_combo.currentData()
-        entries: list[tuple[str, int]] = []
+        entries: list[tuple[str, int, str]] = []
         if self._is_remote():
             for lib in self._remote_libraries:
-                entries.append((f"{lib['name']} ({lib.get('item_count', 0):,})", int(lib["id"])))
+                lid = int(lib["id"])
+                slug = str(lib.get("slug") or lib.get("name") or lid)
+                entries.append((f"{lib['name']} ({lib.get('item_count', 0):,})", lid, slug))
         else:
             with contextlib.suppress(Exception):
                 rows = self.conn.execute(
-                    "SELECT id, name FROM libraries WHERE enabled = 1 ORDER BY id ASC;"
+                    "SELECT id, slug, name FROM libraries WHERE enabled = 1 ORDER BY id ASC;"
                 ).fetchall()
-                entries = [(str(r[1]), int(r[0])) for r in rows]
+                entries = [(str(r[2]), int(r[0]), str(r[1] or r[2] or r[0])) for r in rows]
+
+        self._library_slug_by_id = {lid: slug for _label, lid, slug in entries}
 
         self.lib_combo.blockSignals(True)
         self.lib_combo.clear()
         self.lib_combo.addItem("All Libraries", None)
-        for label, lid in entries:
+        for label, lid, _slug in entries:
             self.lib_combo.addItem(label, lid)
-        idx = self.lib_combo.findData(cur_val)
+        target_lid = (
+            next((lid for lid, slug in self._library_slug_by_id.items() if slug == cur_slug), None)
+            if cur_slug
+            else cur_val
+        )
+        idx = self.lib_combo.findData(target_lid)
         self.lib_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.lib_combo.blockSignals(False)
         self.lib_combo.setVisible(len(entries) > 1 or self._is_remote())
@@ -905,6 +931,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_library_changed(self, _idx: int) -> None:
         self._current_page = 1
+        self.config["ui"]["last_library"] = self._selected_library_slug()
+        self._config_save_timer.start()
         self._sync_category_dropdown()
         self.refresh_results()
 
@@ -1407,6 +1435,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if accepted:
             self.config = dlg.get_config()
             ui_cfg = self.config["ui"]
+            ui_cfg["last_library"] = self._selected_library_slug()
             if ui_cfg.get("remember_sort", True):
                 ui_cfg["last_sort"] = self.sort_combo.currentText()
             if ui_cfg.get("remember_filters", True):
@@ -1944,10 +1973,13 @@ class MainWindow(QtWidgets.QMainWindow):
         sort_map = {
             "Posted (Newest)": "i.posted DESC, i.id DESC",
             "Posted (Oldest)": "i.posted ASC, i.id ASC",
+            "Recently Added": "i.id DESC",
             "Rating (High)": "i.rating DESC, i.posted DESC",
             "Size (Largest)": "i.size_bytes DESC",
             "Size (Smallest)": "i.size_bytes ASC",
             "Title (A-Z)": "lower(COALESCE(NULLIF(i.title, ''), i.name)) ASC",
+            "Title (Z-A)": "lower(COALESCE(NULLIF(i.title, ''), i.name)) DESC",
+            "Most Pages": "i.filecount DESC, i.id DESC",
             "Random": "RANDOM()",
         }
         if self.chk_continue.isChecked():

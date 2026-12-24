@@ -190,6 +190,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "remember_filters": True,
         "remember_search_history": False,
         "last_sort": "Posted (Newest)",
+        "last_library": "",
         "last_category": "All Categories",
         "last_include_tags": [],
         "last_exclude_tags": [],
