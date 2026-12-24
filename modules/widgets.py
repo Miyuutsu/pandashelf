@@ -374,6 +374,17 @@ class ResultsTableModel(QtCore.QAbstractTableModel):
         self._rel_to_row = {r["rel_path"]: i for i, r in enumerate(rows)}
         self.endResetModel()
 
+    def append_rows(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        start = len(self._rows)
+        end = start + len(rows) - 1
+        self.beginInsertRows(QtCore.QModelIndex(), start, end)
+        for idx, r in enumerate(rows, start=start):
+            self._rows.append(r)
+            self._rel_to_row[r["rel_path"]] = idx
+        self.endInsertRows()
+
     def get_row(self, row_idx: int) -> dict[str, Any] | None:
         return self._rows[row_idx] if 0 <= row_idx < len(self._rows) else None
 

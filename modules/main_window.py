@@ -113,14 +113,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self._tab_fullscreen_active = False
         self._state_restored = False
 
+        # Unified Local / Remote pagination & infinite-scroll state
+        ui_cfg = self.config["ui"]
+        saved_paging = str(ui_cfg.get("browse_paging", "infinite")).strip().lower()
+        self._paging_mode: str = "paged" if saved_paging == "paged" else "infinite"
+        saved_ps = int(ui_cfg.get("page_size", 48) or 48)
+        self._page_size: int = saved_ps if saved_ps in (24, 48, 72, 96) else 48
+        self._current_page: int = 1
+        self._total_items: int = 0
+        self._local_all_rows: list[dict[str, Any]] = []
+        self._local_total_bytes: int = 0
+
         # Deluge-style Local / Thin Client mode state
         self.client_mode: str = "local"
         self.remote_client: RemoteClient | None = None
         self._remote_libraries: list[dict[str, Any]] = []
         self._remote_detail_cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self._remote_offset: int = 0
-        self._remote_limit: int = 150
+        self._remote_infinite_batch: int = 72
         self._remote_total: int = 0
+        self._remote_loaded_ids: set[int] = set()
+        self._remote_has_more: bool = False
+        self._remote_loading_more: bool = False
         self._remote_tmp_dir: str | None = None
         self._pending_remote_pages: dict[int, tuple[int, int]] = {}
 
@@ -274,6 +288,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmb_view.currentIndexChanged.connect(self._on_view_mode_changed)
         top_bar.addWidget(self.cmb_view)
 
+        self.cmb_paging = QtWidgets.QComboBox()
+        self.cmb_paging.addItem("Infinite", "infinite")
+        self.cmb_paging.addItem("Pages", "paged")
+        self.cmb_paging.setToolTip("Switch between Infinite Scroll and Paginated browsing")
+        self.cmb_paging.setCurrentIndex(1 if self._paging_mode == "paged" else 0)
+        self.cmb_paging.currentIndexChanged.connect(self._on_paging_mode_changed)
+        top_bar.addWidget(self.cmb_paging)
+
         self.thumb_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.thumb_slider.setRange(120, 300)
         self.thumb_slider.setValue(int(ui_cfg.get("thumb_size", 180)))
@@ -396,6 +418,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.fav_requested.connect(self.toggle_active_favorite)
         self.table.hide_requested.connect(self.toggle_active_hidden)
         self.table.selectionModel().currentRowChanged.connect(self._on_selection_changed)
+        self.table.verticalScrollBar().valueChanged.connect(self._check_remote_infinite_scroll)
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
@@ -430,6 +453,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.thumb_view.fav_requested.connect(self.toggle_active_favorite)
         self.thumb_view.hide_requested.connect(self.toggle_active_hidden)
         self.thumb_view.selectionModel().currentRowChanged.connect(self._on_selection_changed)
+        self.thumb_view.verticalScrollBar().valueChanged.connect(self._check_remote_infinite_scroll)
         self.view_stack.addWidget(self.thumb_view)
 
         self.view_stack.setCurrentIndex(0 if ui_cfg["view_mode"] == "list" else 1)
@@ -558,23 +582,46 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_split.addWidget(self.info_panel)
         self.main_split.setSizes([290, 910, 330])
 
-        # Remote pagination bar (visible only in Thin Client mode when total > page size)
-        self.remote_pager = QtWidgets.QWidget()
-        rp_layout = QtWidgets.QHBoxLayout(self.remote_pager)
-        rp_layout.setContentsMargins(0, 2, 0, 0)
-        rp_layout.setSpacing(8)
-        rp_layout.addStretch(1)
-        self.btn_remote_prev = QtWidgets.QPushButton("« Prev Page")
-        self.btn_remote_prev.clicked.connect(self._on_remote_prev_page)
-        rp_layout.addWidget(self.btn_remote_prev)
-        self.lbl_remote_page = QtWidgets.QLabel("")
-        rp_layout.addWidget(self.lbl_remote_page)
-        self.btn_remote_next = QtWidgets.QPushButton("Next Page »")
-        self.btn_remote_next.clicked.connect(self._on_remote_next_page)
-        rp_layout.addWidget(self.btn_remote_next)
-        rp_layout.addStretch(1)
-        self.remote_pager.setVisible(False)
-        root_layout.addWidget(self.remote_pager)
+        # Unified pagination bar (visible in Paginated mode for both Local and Remote)
+        self.pager_bar = QtWidgets.QWidget()
+        pb_layout = QtWidgets.QHBoxLayout(self.pager_bar)
+        pb_layout.setContentsMargins(0, 2, 0, 0)
+        pb_layout.setSpacing(8)
+        pb_layout.addStretch(1)
+
+        self.btn_prev_page = QtWidgets.QPushButton("« Previous")
+        self.btn_prev_page.clicked.connect(self._on_prev_page)
+        pb_layout.addWidget(self.btn_prev_page)
+
+        self.ed_page_jump = QtWidgets.QLineEdit("1")
+        self.ed_page_jump.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.ed_page_jump.setFixedWidth(58)
+        self.ed_page_jump.setValidator(QtGui.QIntValidator(1, 999999, self))
+        self.ed_page_jump.setToolTip("Enter page number and press Enter")
+        self.ed_page_jump.returnPressed.connect(self._on_page_jump_submitted)
+        self.ed_page_jump.editingFinished.connect(self._on_page_jump_submitted)
+        pb_layout.addWidget(self.ed_page_jump)
+
+        self.lbl_page_total = QtWidgets.QLabel("of 1")
+        pb_layout.addWidget(self.lbl_page_total)
+
+        self.btn_next_page = QtWidgets.QPushButton("Next »")
+        self.btn_next_page.clicked.connect(self._on_next_page)
+        pb_layout.addWidget(self.btn_next_page)
+
+        pb_layout.addSpacing(12)
+        self.cmb_page_size = QtWidgets.QComboBox()
+        for ps in (24, 48, 72, 96):
+            self.cmb_page_size.addItem(f"{ps} / page", ps)
+        ps_idx = self.cmb_page_size.findData(self._page_size)
+        self.cmb_page_size.setCurrentIndex(ps_idx if ps_idx >= 0 else 1)
+        self.cmb_page_size.setToolTip("Items displayed per page")
+        self.cmb_page_size.currentIndexChanged.connect(self._on_page_size_changed)
+        pb_layout.addWidget(self.cmb_page_size)
+
+        pb_layout.addStretch(1)
+        self.pager_bar.setVisible(False)
+        root_layout.addWidget(self.pager_bar)
 
         self.tabs.addTab(lib_page, "Library")
         tb = self.tabs.tabBar()
@@ -747,8 +794,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if not initial:
             self._close_all_viewers()
         self._remote_detail_cache.clear()
+        self._current_page = 1
+        self._total_items = 0
+        self._local_all_rows = []
+        self._local_total_bytes = 0
         self._remote_offset = 0
         self._remote_total = 0
+        self._remote_loaded_ids.clear()
+        self._remote_has_more = False
+        self._remote_loading_more = False
         self._info_item = None
         self.thumb_delegate.clear_scaled_cache()
 
@@ -826,40 +880,103 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_rescan.setToolTip(
                 "Incremental scan of configured libraries (Shift-click for full rebuild)"
             )
-            self.remote_pager.setVisible(False)
 
     def _on_library_changed(self, _idx: int) -> None:
-        self._remote_offset = 0
+        self._current_page = 1
         self._sync_category_dropdown()
         self.refresh_results()
 
     def _on_filter_toggled(self, _state: int) -> None:
-        self._remote_offset = 0
+        self._current_page = 1
         self.refresh_results()
 
     def _on_search_text_changed(self, _text: str) -> None:
-        self._remote_offset = 0
+        self._current_page = 1
         self._search_timer.start()
 
-    def _on_remote_prev_page(self) -> None:
-        if self._remote_offset > 0:
-            self._remote_offset = max(0, self._remote_offset - self._remote_limit)
-            self.refresh_results()
+    def _update_pager_ui(self) -> None:
+        show = self._paging_mode == "paged" and self._total_items > 0
+        self.pager_bar.setVisible(show)
+        if not show:
+            return
+        total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
+        self._current_page = max(1, min(self._current_page, total_pages))
+        self.ed_page_jump.blockSignals(True)
+        self.ed_page_jump.setText(str(self._current_page))
+        self.ed_page_jump.blockSignals(False)
+        self.lbl_page_total.setText(f"of {total_pages:,}")
+        self.btn_prev_page.setEnabled(self._current_page > 1)
+        self.btn_next_page.setEnabled(self._current_page < total_pages)
 
-    def _on_remote_next_page(self) -> None:
-        if self._remote_offset + self._remote_limit < self._remote_total:
-            self._remote_offset += self._remote_limit
-            self.refresh_results()
+    def _go_to_page(self, page: int) -> None:
+        total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
+        target = max(1, min(page, total_pages))
+        self.ed_page_jump.blockSignals(True)
+        self.ed_page_jump.setText(str(target))
+        self.ed_page_jump.blockSignals(False)
+        if target == self._current_page:
+            return
+        self._current_page = target
+        if self._is_remote():
+            self._refresh_results_remote(scroll_top=True)
+        else:
+            self._apply_local_page_slice(scroll_top=True)
+
+    def _on_prev_page(self) -> None:
+        if self._current_page > 1:
+            self._go_to_page(self._current_page - 1)
+
+    def _on_next_page(self) -> None:
+        total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
+        if self._current_page < total_pages:
+            self._go_to_page(self._current_page + 1)
+
+    def _on_page_jump_submitted(self) -> None:
+        raw = self.ed_page_jump.text().strip()
+        if not raw.isdigit():
+            self.ed_page_jump.blockSignals(True)
+            self.ed_page_jump.setText(str(self._current_page))
+            self.ed_page_jump.blockSignals(False)
+            return
+        self._go_to_page(int(raw))
+
+    def _on_paging_mode_changed(self, _idx: int) -> None:
+        new_mode = str(self.cmb_paging.currentData() or "infinite")
+        if new_mode == self._paging_mode:
+            return
+        self._paging_mode = new_mode
+        self._current_page = 1
+        self.config["ui"]["browse_paging"] = new_mode
+        self._config_save_timer.start()
+        if self._is_remote():
+            self._refresh_results_remote(scroll_top=True)
+        else:
+            self._apply_local_page_slice(scroll_top=True)
+
+    def _on_page_size_changed(self, _idx: int) -> None:
+        new_size = int(self.cmb_page_size.currentData() or 48)
+        if new_size == self._page_size:
+            return
+        anchor_idx = (max(1, self._current_page) - 1) * self._page_size
+        self._page_size = new_size
+        self._current_page = (anchor_idx // new_size) + 1
+        self.config["ui"]["page_size"] = new_size
+        self._config_save_timer.start()
+        if self._paging_mode == "paged":
+            if self._is_remote():
+                self._refresh_results_remote(scroll_top=True)
+            else:
+                self._apply_local_page_slice(scroll_top=True)
 
     def _on_sort_changed(self, _idx: int) -> None:
-        self._remote_offset = 0
+        self._current_page = 1
         if self.config["ui"].get("remember_sort", True):
             self.config["ui"]["last_sort"] = self.sort_combo.currentText()
             self._config_save_timer.start()
         self.refresh_results()
 
     def _on_category_changed(self, _idx: int) -> None:
-        self._remote_offset = 0
+        self._current_page = 1
         self._persist_filter_state()
         self.refresh_results()
 
@@ -891,7 +1008,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_search_submitted(self) -> None:
         self._search_timer.stop()
-        self._remote_offset = 0
+        self._current_page = 1
         self._record_search_history(self.search_input.text())
         self.refresh_results()
 
@@ -916,6 +1033,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._save_current_config()
         self.view_stack.setCurrentIndex(idx)
         self.thumb_slider.setVisible(mode == "thumbs")
+        if self._is_remote() and self._paging_mode == "infinite" and self._remote_has_more:
+            QtCore.QTimer.singleShot(60, self._check_remote_infinite_scroll)
 
     def _on_thumb_size_changed(self, val: int) -> None:
         self.config["ui"]["thumb_size"] = val
@@ -947,7 +1066,8 @@ class MainWindow(QtWidgets.QMainWindow):
         mods = QtWidgets.QApplication.keyboardModifiers()
         filtered_only = bool(mods & QtCore.Qt.KeyboardModifier.ShiftModifier)
         if filtered_only:
-            items_list = [(r["id"], r["rel_path"]) for r in self.model.get_all_rows()]
+            source_rows = self._local_all_rows or self.model.get_all_rows()
+            items_list = [(r["id"], r["rel_path"]) for r in source_rows]
         else:
             items_list = self.conn.execute("SELECT id, rel_path FROM items ORDER BY id;").fetchall()
 
@@ -1005,6 +1125,26 @@ class MainWindow(QtWidgets.QMainWindow):
             for w in list(self._viewer_windows.values()):
                 w.viewer.settings = self.config
 
+            new_paging = (
+                "paged"
+                if str(ui_cfg.get("browse_paging", "infinite")).strip().lower() == "paged"
+                else "infinite"
+            )
+            raw_ps = int(ui_cfg.get("page_size", 48) or 48)
+            new_ps = raw_ps if raw_ps in (24, 48, 72, 96) else 48
+            paging_changed = new_paging != self._paging_mode or new_ps != self._page_size
+            if paging_changed:
+                self._paging_mode = new_paging
+                self._page_size = new_ps
+                self._current_page = 1
+                self.cmb_paging.blockSignals(True)
+                self.cmb_paging.setCurrentIndex(1 if new_paging == "paged" else 0)
+                self.cmb_paging.blockSignals(False)
+                self.cmb_page_size.blockSignals(True)
+                ps_idx = self.cmb_page_size.findData(new_ps)
+                self.cmb_page_size.setCurrentIndex(ps_idx if ps_idx >= 0 else 1)
+                self.cmb_page_size.blockSignals(False)
+
             new_client = dict(self.config.get("client", DEFAULT_CONFIG["client"]))
             if new_client != old_client:
                 target_mode = str(new_client.get("mode") or "local").strip().lower()
@@ -1019,6 +1159,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     10000,
                 )
             else:
+                if paging_changed:
+                    if self._is_remote():
+                        self._refresh_results_remote(scroll_top=True)
+                    else:
+                        self._apply_local_page_slice(scroll_top=True)
                 self.status_bar.showMessage(f"Settings saved to {self.config_path}.", 5000)
 
     # ---- Rescanning ----
@@ -1074,7 +1219,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- Tag Filters ----
     def _refresh_after_tag_change(self) -> None:
-        self._remote_offset = 0
+        self._current_page = 1
         self._persist_filter_state()
         self._rebuild_active_chips()
         self.refresh_results()
@@ -1239,20 +1384,153 @@ class MainWindow(QtWidgets.QMainWindow):
             "completed": 1 if it.get("completed") else 0,
         }
 
-    def _refresh_results_remote(self) -> None:
+    def _check_remote_infinite_scroll(self, _value: int = 0) -> None:
+        if (
+            not self._is_remote()
+            or self._paging_mode != "infinite"
+            or self.chk_continue.isChecked()
+            or not self._remote_has_more
+            or self._remote_loading_more
+        ):
+            return
+        sb = self._active_view().verticalScrollBar()
+        if sb is None:
+            return
+        max_val = sb.maximum()
+        threshold = max(120, int(sb.pageStep() * 1.5))
+        if max_val <= 0 or sb.value() >= max_val - threshold:
+            self._load_more_remote()
+
+    def _load_more_remote(self) -> None:
+        if self.remote_client is None or self._remote_loading_more or not self._remote_has_more:
+            return
+        self._remote_loading_more = True
+        sort_key = _REMOTE_SORT_MAP.get(self.sort_combo.currentText(), "posted_desc")
+        cat = self.cat_combo.currentText()
+        try:
+            data = self.remote_client.list_items(
+                library_id=self._selected_library_id(),
+                category="" if cat == "All Categories" else cat,
+                q=self.search_input.text().strip(),
+                include_tags=sorted(self.include_tags),
+                exclude_tags=sorted(self.exclude_tags),
+                fav_only=self.chk_fav_only.isChecked(),
+                include_hidden=self.chk_show_hidden.isChecked(),
+                sort=sort_key,
+                limit=self._remote_infinite_batch,
+                offset=self._remote_offset,
+            )
+        except RemoteClientError as exc:
+            self._remote_loading_more = False
+            self.status_bar.showMessage(f"Remote error: {exc}", 8000)
+            return
+
+        self._remote_total = int(data.get("total") or 0)
+        self._total_items = self._remote_total
+        raw_items = data.get("items") or []
+        self._remote_offset += len(raw_items)
+
+        new_rows: list[dict[str, Any]] = []
+        for raw in raw_items:
+            norm = self._normalize_remote_item(raw)
+            if norm["id"] not in self._remote_loaded_ids:
+                self._remote_loaded_ids.add(norm["id"])
+                new_rows.append(norm)
+
+        if new_rows:
+            self.model.append_rows(new_rows)
+
+        self._remote_has_more = (
+            self._paging_mode == "infinite"
+            and self._remote_offset < self._remote_total
+            and len(raw_items) > 0
+        )
+        self._remote_loading_more = False
+
+        loaded_rows = self.model.get_all_rows()
+        total_bytes = sum(r["size_bytes"] for r in loaded_rows)
+        self.status_bar.showMessage(
+            f"[Remote] Showing {len(loaded_rows):,} of {self._remote_total:,} items ({fmt_bytes(total_bytes)})"
+        )
+        if self._remote_has_more:
+            QtCore.QTimer.singleShot(60, self._check_remote_infinite_scroll)
+
+    def _refresh_results_remote(self, *, scroll_top: bool = False) -> None:
         if self.remote_client is None:
             return
+        self._remote_loading_more = False
+        self._remote_has_more = False
+        self._remote_loaded_ids.clear()
+
         if self.chk_continue.isChecked():
             try:
-                cont_items = self.remote_client.list_continue_reading(limit=self._remote_limit)
+                cont_items = self.remote_client.list_continue_reading(limit=100)
             except RemoteClientError as exc:
                 self.status_bar.showMessage(f"Remote error: {exc}", 8000)
                 return
-            self._remote_total = len(cont_items)
-            rows = [self._normalize_remote_item(r) for r in cont_items]
+            all_cont = [self._normalize_remote_item(r) for r in cont_items]
+            self._remote_total = len(all_cont)
+            self._total_items = self._remote_total
+            if self._paging_mode == "paged":
+                total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
+                self._current_page = max(1, min(self._current_page, total_pages))
+                start = (self._current_page - 1) * self._page_size
+                rows = all_cont[start : start + self._page_size]
+                self._update_pager_ui()
+            else:
+                rows = all_cont
+                self.pager_bar.setVisible(False)
+            self.model.set_rows(rows)
+            if scroll_top:
+                self.table.scrollToTop()
+                self.thumb_view.scrollToTop()
+            total_bytes = sum(r["size_bytes"] for r in rows)
+            self.status_bar.showMessage(
+                f"[Remote] Showing {len(rows):,} of {self._remote_total:,} items ({fmt_bytes(total_bytes)})"
+            )
+            if rows and (
+                self._info_item is None
+                or self.model.find_row_by_rel(self._info_item["rel_path"]) < 0
+            ):
+                self._populate_info_pane(rows[0])
+            elif not rows:
+                self._populate_info_pane(None)
+            self.refresh_facets_only()
+            return
+
+        sort_key = _REMOTE_SORT_MAP.get(self.sort_combo.currentText(), "posted_desc")
+        cat = self.cat_combo.currentText()
+        if self._paging_mode == "paged":
+            limit = self._page_size
+            offset = (max(1, self._current_page) - 1) * self._page_size
         else:
-            sort_key = _REMOTE_SORT_MAP.get(self.sort_combo.currentText(), "posted_desc")
-            cat = self.cat_combo.currentText()
+            limit = self._remote_infinite_batch
+            offset = 0
+
+        try:
+            data = self.remote_client.list_items(
+                library_id=self._selected_library_id(),
+                category="" if cat == "All Categories" else cat,
+                q=self.search_input.text().strip(),
+                include_tags=sorted(self.include_tags),
+                exclude_tags=sorted(self.exclude_tags),
+                fav_only=self.chk_fav_only.isChecked(),
+                include_hidden=self.chk_show_hidden.isChecked(),
+                sort=sort_key,
+                limit=limit,
+                offset=offset,
+            )
+        except RemoteClientError as exc:
+            self.status_bar.showMessage(f"Remote error: {exc}", 8000)
+            return
+
+        self._remote_total = int(data.get("total") or 0)
+        self._total_items = self._remote_total
+
+        if self._paging_mode == "paged" and self._total_items > 0 and offset >= self._total_items:
+            total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
+            self._current_page = total_pages
+            offset = (self._current_page - 1) * self._page_size
             try:
                 data = self.remote_client.list_items(
                     library_id=self._selected_library_id(),
@@ -1263,31 +1541,44 @@ class MainWindow(QtWidgets.QMainWindow):
                     fav_only=self.chk_fav_only.isChecked(),
                     include_hidden=self.chk_show_hidden.isChecked(),
                     sort=sort_key,
-                    limit=self._remote_limit,
-                    offset=self._remote_offset,
+                    limit=limit,
+                    offset=offset,
                 )
             except RemoteClientError as exc:
                 self.status_bar.showMessage(f"Remote error: {exc}", 8000)
                 return
             self._remote_total = int(data.get("total") or 0)
-            rows = [self._normalize_remote_item(r) for r in (data.get("items") or [])]
+            self._total_items = self._remote_total
+
+        rows = [self._normalize_remote_item(r) for r in (data.get("items") or [])]
+        self._remote_offset = offset + len(rows)
+        self._remote_loaded_ids = {r["id"] for r in rows}
+        self._remote_has_more = (
+            self._paging_mode == "infinite"
+            and self._remote_offset < self._remote_total
+            and len(rows) > 0
+        )
         self.model.set_rows(rows)
 
-        show_pager = self._remote_total > self._remote_limit or self._remote_offset > 0
-        self.remote_pager.setVisible(show_pager)
-        if show_pager:
-            start = self._remote_offset + 1 if rows else 0
-            end = self._remote_offset + len(rows)
-            self.lbl_remote_page.setText(f"{start:,}–{end:,} of {self._remote_total:,}")
-            self.btn_remote_prev.setEnabled(self._remote_offset > 0)
-            self.btn_remote_next.setEnabled(
-                self._remote_offset + self._remote_limit < self._remote_total
-            )
+        if scroll_top:
+            self.table.scrollToTop()
+            self.thumb_view.scrollToTop()
 
         total_bytes = sum(r["size_bytes"] for r in rows)
-        self.status_bar.showMessage(
-            f"[Remote] Showing {len(rows):,} of {self._remote_total:,} items ({fmt_bytes(total_bytes)})"
-        )
+        if self._paging_mode == "paged":
+            self._update_pager_ui()
+            total_pages = max(1, (self._total_items + self._page_size - 1) // self._page_size)
+            self.status_bar.showMessage(
+                f"[Remote] Showing {len(rows):,} of {self._remote_total:,} items "
+                f"(Page {self._current_page:,} of {total_pages:,} • {fmt_bytes(total_bytes)})"
+            )
+        else:
+            self.pager_bar.setVisible(False)
+            self.status_bar.showMessage(
+                f"[Remote] Showing {len(rows):,} of {self._remote_total:,} items ({fmt_bytes(total_bytes)})"
+            )
+            if self._remote_has_more:
+                QtCore.QTimer.singleShot(60, self._check_remote_infinite_scroll)
 
         if rows and (
             self._info_item is None or self.model.find_row_by_rel(self._info_item["rel_path"]) < 0
@@ -1298,11 +1589,46 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.refresh_facets_only()
 
+    def _apply_local_page_slice(self, *, scroll_top: bool = False) -> None:
+        total = len(self._local_all_rows)
+        self._total_items = total
+        if self._paging_mode == "paged":
+            total_pages = max(1, (total + self._page_size - 1) // self._page_size)
+            self._current_page = max(1, min(self._current_page, total_pages))
+            start = (self._current_page - 1) * self._page_size
+            rows = self._local_all_rows[start : start + self._page_size]
+            self.model.set_rows(rows)
+            self._update_pager_ui()
+            if total:
+                self.status_bar.showMessage(
+                    f"Showing {len(rows):,} of {total:,} galleries "
+                    f"(Page {self._current_page:,} of {total_pages:,} • {fmt_bytes(self._local_total_bytes)})"
+                )
+            else:
+                self.status_bar.showMessage("Showing 0 galleries")
+        else:
+            rows = self._local_all_rows
+            self.model.set_rows(rows)
+            self.pager_bar.setVisible(False)
+            self.status_bar.showMessage(
+                f"Showing {total:,} galleries ({fmt_bytes(self._local_total_bytes)})"
+            )
+
+        if scroll_top:
+            self.table.scrollToTop()
+            self.thumb_view.scrollToTop()
+
+        if rows and (
+            self._info_item is None or self.model.find_row_by_rel(self._info_item["rel_path"]) < 0
+        ):
+            self._populate_info_pane(rows[0])
+        elif not rows:
+            self._populate_info_pane(None)
+
     def refresh_results(self) -> None:
         if self._is_remote():
             self._refresh_results_remote()
             return
-        self.remote_pager.setVisible(False)
         where_sql, params = self._build_where()
         sort_map = {
             "Posted (Newest)": "i.posted DESC, i.id DESC",
@@ -1382,7 +1708,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "completed",
         )
         rows = [dict(zip(cols, r, strict=True)) for r in raw_rows]
-        self.model.set_rows(rows)
+        self._local_all_rows = rows
+        self._local_total_bytes = sum(r["size_bytes"] for r in rows)
         self._sync_category_dropdown()
 
         cur.execute("CREATE TEMP TABLE IF NOT EXISTS _matched (id INTEGER PRIMARY KEY);")
@@ -1391,14 +1718,7 @@ class MainWindow(QtWidgets.QMainWindow):
             cur.executemany("INSERT INTO _matched (id) VALUES (?);", [(r["id"],) for r in rows])
         self.conn.commit()
 
-        total_bytes = sum(r["size_bytes"] for r in rows)
-        self.status_bar.showMessage(f"Showing {len(rows):,} galleries ({fmt_bytes(total_bytes)})")
-
-        if rows and self._info_item is None:
-            self._populate_info_pane(rows[0])
-        elif not rows:
-            self._populate_info_pane(None)
-
+        self._apply_local_page_slice()
         self.refresh_facets_only()
 
     def _sync_category_dropdown(self) -> None:
@@ -1962,6 +2282,12 @@ class MainWindow(QtWidgets.QMainWindow):
         row_idx = self.model.find_row_by_rel(rel_path)
         if row_idx >= 0:
             self.model.update_row_flags(row_idx, int(fav), int(hid))
+        if not self._is_remote():
+            for r in self._local_all_rows:
+                if r["rel_path"] == rel_path:
+                    r["favorite"] = int(fav)
+                    r["hidden"] = int(hid)
+                    break
 
         if self._info_item and self._info_item["rel_path"] == rel_path:
             self._info_item["favorite"] = int(fav)
@@ -1996,6 +2322,11 @@ class MainWindow(QtWidgets.QMainWindow):
             row = self.model.get_row(row_idx)
             if row:
                 row["last_page"] = int(page_idx)
+        if not self._is_remote():
+            for r in self._local_all_rows:
+                if r["rel_path"] == rel_path:
+                    r["last_page"] = int(page_idx)
+                    break
 
     def _flush_last_pages(self) -> None:
         if self._pending_remote_pages and self.remote_client is not None:

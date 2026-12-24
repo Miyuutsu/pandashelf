@@ -40,7 +40,7 @@ class ThumbnailManager(QtCore.QObject):
 
     thumb_ready = Signal(int, str)  # item_id, rel_path
 
-    def __init__(self, thumb_cache_dir: str, max_ram_items: int = 1200, max_pending: int = 64):
+    def __init__(self, thumb_cache_dir: str, max_ram_items: int = 1200, max_pending: int = 96):
         super().__init__()
         self.thumb_cache_dir = thumb_cache_dir
         self.max_ram = max_ram_items
@@ -54,7 +54,7 @@ class ThumbnailManager(QtCore.QObject):
         self._pending: OrderedDict[str, tuple[int, str]] = OrderedDict()
         self._in_flight: set[str] = set()
         self._active_workers = 0
-        self._max_workers = min(4, max(2, os.cpu_count() or 4))
+        self._max_workers = min(8, max(4, os.cpu_count() or 4))
         self._closed = False
 
         self._pool = QtCore.QThreadPool(self)

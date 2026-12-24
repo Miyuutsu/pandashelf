@@ -81,6 +81,21 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_single.setChecked(bool(ui_cfg["single_click_open"]))
         form_b.addRow(self.chk_single)
 
+        self.cmb_browse_paging = QtWidgets.QComboBox()
+        self.cmb_browse_paging.addItem("Infinite Scroll", "infinite")
+        self.cmb_browse_paging.addItem("Paginated", "paged")
+        cur_paging = str(ui_cfg.get("browse_paging", "infinite")).strip().lower()
+        self.cmb_browse_paging.setCurrentIndex(1 if cur_paging == "paged" else 0)
+        form_b.addRow("Browse pagination:", self.cmb_browse_paging)
+
+        self.cmb_page_size = QtWidgets.QComboBox()
+        for ps in (24, 48, 72, 96):
+            self.cmb_page_size.addItem(f"{ps} items per page", ps)
+        cur_ps = int(ui_cfg.get("page_size", 48) or 48)
+        ps_idx = self.cmb_page_size.findData(cur_ps)
+        self.cmb_page_size.setCurrentIndex(ps_idx if ps_idx >= 0 else 1)
+        form_b.addRow("Items per page:", self.cmb_page_size)
+
         self.cmb_layout = QtWidgets.QComboBox()
         self.cmb_layout.addItems(["Single Page", "Double Page", "Vertical Scroll"])
         self.cmb_layout.setCurrentIndex(
@@ -350,6 +365,8 @@ class SettingsDialog(QtWidgets.QDialog):
         out: dict[str, Any] = json.loads(json.dumps(self._orig))
         out["ui"]["open_mode"] = "tab" if self.cmb_open.currentIndex() == 0 else "window"
         out["ui"]["single_click_open"] = self.chk_single.isChecked()
+        out["ui"]["browse_paging"] = str(self.cmb_browse_paging.currentData() or "infinite")
+        out["ui"]["page_size"] = int(self.cmb_page_size.currentData() or 48)
         out["ui"]["remember_sort"] = self.chk_remember_sort.isChecked()
         out["ui"]["remember_filters"] = self.chk_remember_filters.isChecked()
         out["ui"]["remember_search_history"] = self.chk_search_history.isChecked()

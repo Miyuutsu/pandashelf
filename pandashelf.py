@@ -99,6 +99,7 @@ from modules.server_store import (
     set_user_flag,
     upsert_reading_progress,
 )
+from modules.thumb_core import get_thumb_cache_path
 
 SESSION_COOKIE = "ps_session"
 
@@ -335,10 +336,17 @@ class _WSManager:
 
 
 class _ScanManager:
-    def __init__(self, paths: AppPaths, config: dict[str, Any], ws_mgr: _WSManager) -> None:
+    def __init__(
+        self,
+        paths: AppPaths,
+        config: dict[str, Any],
+        ws_mgr: _WSManager,
+        on_complete: Any = None,
+    ) -> None:
         self.paths = paths
         self.config = config
         self.ws_mgr = ws_mgr
+        self._on_complete = on_complete
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
@@ -386,6 +394,8 @@ class _ScanManager:
                 progress_cb=_on_progress,
                 cancel_event=self._cancel,
             )
+            if self._on_complete is not None:
+                self._on_complete()
             summary = res.summary_line()
             self.status["last_result"] = summary
             self.status["last_message"] = summary
@@ -418,9 +428,88 @@ class _ServerContext:
         self.auth_enabled = bool(scfg.get("auth_enabled", True))
         self.session_ttl_days = int(scfg.get("session_ttl_days", 30))
         self.ws_mgr = _WSManager()
-        self.scan_mgr = _ScanManager(paths, config, self.ws_mgr)
+        self._cache_lock = threading.Lock()
+        self._auth_cache: dict[tuple[str, str], tuple[AuthUser, float]] = {}
+        self._cover_cache: OrderedDict[int, tuple[str | None, float]] = OrderedDict()
+        self.scan_mgr = _ScanManager(paths, config, self.ws_mgr, on_complete=self.clear_cover_cache)
         self.source_cache = _GallerySourceCache(max_entries=16)
         self.login_limiter = _LoginRateLimiter()
+
+    def get_cached_auth(self, kind: str, raw_token: str) -> AuthUser | None:
+        if not raw_token:
+            return None
+        key = (kind, raw_token)
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._auth_cache.get(key)
+            if hit is None:
+                return None
+            if hit[1] <= now:
+                self._auth_cache.pop(key, None)
+                return None
+            return hit[0]
+
+    def put_cached_auth(self, kind: str, raw_token: str, user: AuthUser, ttl: float = 30.0) -> None:
+        if not raw_token:
+            return
+        now = time.monotonic()
+        with self._cache_lock:
+            if len(self._auth_cache) > 128:
+                self._auth_cache = {k: v for k, v in self._auth_cache.items() if v[1] > now}
+            self._auth_cache[(kind, raw_token)] = (user, now + ttl)
+
+    def evict_cached_auth(self, kind: str, raw_token: str) -> None:
+        if not raw_token:
+            return
+        with self._cache_lock:
+            self._auth_cache.pop((kind, raw_token), None)
+
+    def get_cached_cover(self, item_id: int) -> tuple[bool, str | None]:
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._cover_cache.get(item_id)
+            if hit is None:
+                return False, None
+            cpath, exp = hit
+            if exp <= now:
+                self._cover_cache.pop(item_id, None)
+                return False, None
+            self._cover_cache.move_to_end(item_id)
+            return True, cpath
+
+    def put_cached_cover(self, item_id: int, cpath: str | None) -> None:
+        ttl = 3600.0 if cpath else 300.0
+        exp = time.monotonic() + ttl
+        with self._cache_lock:
+            self._cover_cache[item_id] = (cpath, exp)
+            self._cover_cache.move_to_end(item_id)
+            while len(self._cover_cache) > 8192:
+                self._cover_cache.popitem(last=False)
+
+    def prime_covers(self, items: list[dict[str, Any]]) -> None:
+        tdir = self.paths.thumb_cache_dir
+        hits: list[tuple[int, str]] = []
+        for it in items:
+            iid = it.get("id")
+            rel = it.get("rel_path")
+            if not iid or not rel:
+                continue
+            cpath = get_thumb_cache_path(tdir, str(rel))
+            if os.path.isfile(cpath):
+                hits.append((int(iid), cpath))
+        if not hits:
+            return
+        exp = time.monotonic() + 3600.0
+        with self._cache_lock:
+            for iid, cpath in hits:
+                self._cover_cache[iid] = (cpath, exp)
+                self._cover_cache.move_to_end(iid)
+            while len(self._cover_cache) > 8192:
+                self._cover_cache.popitem(last=False)
+
+    def clear_cover_cache(self) -> None:
+        with self._cache_lock:
+            self._cover_cache.clear()
 
     def init_storage(self) -> None:
         local_parent = os.path.dirname(self.paths.local_db)
@@ -620,12 +709,45 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
         locked_fields: list[str] | None = None
         auto_lock_edited: bool = True
 
-    def _serve_cover(conn: sqlite3.Connection, item_id: int) -> FileResponse:
-        cpath = ensure_item_thumb(conn, ctx.paths, ctx.libraries, item_id)
-        if not cpath:
+    def _serve_cover_fast(
+        request: Request, item_id: int, *, path_token: str | None = None
+    ) -> FileResponse:
+        authed = not ctx.auth_enabled
+        tok_kind = ""
+        tok_val = ""
+        if not authed:
+            if path_token:
+                tok_kind, tok_val = "token", path_token
+            else:
+                hdr_tok = _extract_bearer_or_key(request.headers)
+                if hdr_tok:
+                    tok_kind, tok_val = "token", hdr_tok
+                else:
+                    cookie_tok = request.cookies.get(SESSION_COOKIE, "")
+                    if cookie_tok:
+                        tok_kind, tok_val = "cookie", cookie_tok
+            if tok_val and ctx.get_cached_auth(tok_kind, tok_val) is not None:
+                authed = True
+
+        cache_hit, cached_path = ctx.get_cached_cover(item_id)
+        if cache_hit and cached_path and not os.path.isfile(cached_path):
+            cache_hit = False
+            cached_path = None
+
+        if not authed or not cache_hit:
+            with ctx.db_ro() as conn:
+                if not authed:
+                    user = _require_user(request, conn, path_token=path_token)
+                    if tok_val:
+                        ctx.put_cached_auth(tok_kind, tok_val, user)
+                if not cache_hit:
+                    cached_path = ensure_item_thumb(conn, ctx.paths, ctx.libraries, item_id)
+                    ctx.put_cached_cover(item_id, cached_path)
+
+        if not cached_path:
             raise HTTPException(status_code=404, detail="Cover unavailable")
         return FileResponse(
-            cpath,
+            cached_path,
             media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=86400"},
         )
@@ -720,6 +842,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
     def api_auth_logout(request: Request, response: Response) -> dict[str, Any]:
         cookie_tok = request.cookies.get(SESSION_COOKIE, "")
         if cookie_tok:
+            ctx.evict_cached_auth("cookie", cookie_tok)
             with ctx.db_rw() as conn:
                 revoke_session(conn, cookie_tok)
         response.delete_cookie(key=SESSION_COOKIE, path=ctx.base_prefix or "/")
@@ -798,6 +921,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
             user = _require_user(request, conn)
             total = count_continue_reading(conn, user_id=user.id)
             rows = list_continue_reading(conn, user_id=user.id, limit=limit, offset=offset)
+        ctx.prime_covers(rows)
         return {"total": total, "limit": limit, "offset": offset, "items": rows}
 
     @app.get("/api/items")
@@ -834,6 +958,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
                 offset=offset,
                 user_id=user.id,
             )
+        ctx.prime_covers(rows)
         return {"total": total, "limit": limit, "offset": offset, "items": rows}
 
     @app.get("/api/items/{item_id}")
@@ -847,9 +972,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
 
     @app.get("/api/items/{item_id}/cover")
     def api_item_cover(item_id: int, request: Request) -> FileResponse:
-        with ctx.db_ro() as conn:
-            _require_user(request, conn)
-            return _serve_cover(conn, item_id)
+        return _serve_cover_fast(request, item_id)
 
     @app.get("/api/items/{item_id}/download")
     def api_item_download(item_id: int, request: Request) -> FileResponse:
@@ -1500,9 +1623,7 @@ def create_app(paths: AppPaths, config: dict[str, Any]) -> Any:
 
     @app.get("/opds/t/{token}/items/{item_id}/cover")
     def opds_tok_cover(token: str, item_id: int, request: Request) -> FileResponse:
-        with ctx.db_ro() as conn:
-            _require_user(request, conn, path_token=token)
-            return _serve_cover(conn, item_id)
+        return _serve_cover_fast(request, item_id, path_token=token)
 
     @app.get("/opds/t/{token}/items/{item_id}/download")
     def opds_tok_download(token: str, item_id: int, request: Request) -> FileResponse:

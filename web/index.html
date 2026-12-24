@@ -82,8 +82,9 @@
       </aside>
 
       <!-- Main Content -->
-      <main class="main-content">
-        <div class="toolbar">
+      <main id="main-content" class="main-content">
+        <div class="main-header">
+          <div class="toolbar">
           <div class="toolbar-left">
             <button id="btn-back" class="btn hidden">&larr; Back</button>
             <h2 id="view-title">Recently Added</h2>
@@ -119,6 +120,18 @@
               <button data-layout="list" class="seg-btn">List</button>
             </div>
 
+            <div id="paging-switch" class="segmented" title="Switch between Paginated and Infinite Scroll browsing">
+              <button data-paging="paged" class="seg-btn active">Pages</button>
+              <button data-paging="infinite" class="seg-btn">Infinite</button>
+            </div>
+
+            <select id="page-size-select" class="select-input" title="Items per page">
+              <option value="24">24 / page</option>
+              <option value="48" selected>48 / page</option>
+              <option value="72">72 / page</option>
+              <option value="96">96 / page</option>
+            </select>
+
             <input
               type="range"
               id="thumb-size-slider"
@@ -138,16 +151,36 @@
         </div>
 
         <div id="active-filters" class="active-filters hidden"></div>
-        <div id="series-banner" class="series-banner hidden"></div>
-
-        <div id="grid-container" class="card-grid"></div>
-        <div id="empty-state" class="empty-state hidden">No items match the current view.</div>
-
-        <div id="pagination" class="pagination hidden">
-          <button id="btn-prev-page" class="btn">&laquo; Previous</button>
-          <span id="page-info" class="muted"></span>
-          <button id="btn-next-page" class="btn">Next &raquo;</button>
         </div>
+
+        <div id="main-scroll" class="main-scroll">
+          <div id="series-banner" class="series-banner hidden"></div>
+          <div id="infinite-resume-bar" class="infinite-resume-bar hidden"></div>
+
+          <div id="grid-container" class="card-grid"></div>
+          <div id="empty-state" class="empty-state hidden">No items match the current view.</div>
+          <div id="infinite-status" class="infinite-status muted hidden"></div>
+
+          <div id="pagination" class="pagination hidden">
+            <button id="btn-prev-page" class="btn">&laquo; Previous</button>
+            <span class="page-jump">
+              <input
+                type="number"
+                id="page-jump-input"
+                class="page-jump-input"
+                min="1"
+                step="1"
+                value="1"
+                aria-label="Current page"
+                title="Enter page number and press Enter"
+              >
+              <span class="muted">of <span id="page-total">1</span></span>
+            </span>
+            <button id="btn-next-page" class="btn">Next &raquo;</button>
+          </div>
+        </div>
+
+        <button id="btn-scroll-top" class="btn scroll-top-btn hidden" title="Jump to top">&uarr; Top</button>
       </main>
 
       <!-- Optional Right-Hand Information Pane -->

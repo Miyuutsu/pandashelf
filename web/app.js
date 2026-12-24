@@ -8,6 +8,9 @@ import {
 const BASE = window.location.pathname.replace(/\/+$/, "");
 
 const UI_PREFS_KEY = "pandashelf_web_ui_prefs_v1";
+const VALID_PAGE_SIZES = [24, 48, 72, 96];
+const INFINITE_BATCH_SIZE = 48;
+const COVER_MAX_CONCURRENT = 18;
 
 const ITEM_SORTS = [
   ["posted_desc", "Posted (Newest)"],
@@ -46,6 +49,8 @@ function saveUiPrefs() {
         thumbSize: state.thumbSize,
         showInfoPane: state.showInfoPane,
         sort: state.sort,
+        pagingMode: state.pagingMode,
+        pageSize: state.pageSize,
       }),
     );
   } catch {
@@ -80,9 +85,23 @@ const state = {
   nsColors: {},
   includeTags: [],
   excludeTags: [],
-  limit: 48,
+  pagingMode: _savedPrefs.pagingMode === "infinite" ? "infinite" : "paged",
+  pageSize: VALID_PAGE_SIZES.includes(Number(_savedPrefs.pageSize))
+    ? Number(_savedPrefs.pageSize)
+    : 48,
   offset: 0,
   total: 0,
+  loadedItems: [],
+  loadedIds: new Set(),
+  loadedKind: "items",
+  infiniteStartOffset: 0,
+  infiniteResumePage: 1,
+  isLoadingMore: false,
+  hasMore: false,
+  viewRequestSeq: 0,
+  lastScrollTop: 0,
+  suppressAutoPrevUntil: 0,
+  autoPrevCooldownUntil: 0,
   tags: [],
   tagNs: "",
   tagFilterText: "",
@@ -91,6 +110,35 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function getActiveLimit() {
+  return state.pagingMode === "infinite" ? INFINITE_BATCH_SIZE : state.pageSize;
+}
+
+function scrollMainToTop() {
+  const scroller = $("main-scroll");
+  if (scroller) {
+    scroller.scrollTop = 0;
+    state.lastScrollTop = 0;
+  }
+}
+
+function getFirstVisibleGlobalIndex() {
+  const scroller = $("main-scroll");
+  const grid = $("grid-container");
+  const fallback = state.pagingMode === "infinite" ? state.infiniteStartOffset : state.offset;
+  if (!scroller || !grid) return fallback;
+  const topEdge = scroller.getBoundingClientRect().top + 8;
+  const els = grid.querySelectorAll("[data-global-idx]");
+  for (const el of els) {
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > topEdge) {
+      const idx = Number.parseInt(el.dataset.globalIdx, 10);
+      if (Number.isFinite(idx) && idx >= 0) return idx;
+    }
+  }
+  return fallback;
+}
 
 function esc(val) {
   return String(val ?? "")
@@ -226,9 +274,13 @@ async function boot() {
     $("chk-info-pane").checked = state.showInfoPane;
     $("info-pane").classList.toggle("hidden", !state.showInfoPane);
     $("chk-show-hidden").checked = state.includeHidden;
+    $("page-size-select").value = String(state.pageSize);
 
     $("auth-overlay").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
+    setupInfiniteObserver();
+    setupCoverObserver();
+    setupScrollControls();
     await loadLibraries();
     await loadCategories();
     await loadTags();
@@ -331,7 +383,10 @@ function connectWebSocket() {
       if (msg.item_id) {
         invalidateDetailCache(Number(msg.item_id));
       }
-      if ($("reader-overlay").classList.contains("hidden")) {
+      if (
+        $("reader-overlay").classList.contains("hidden") &&
+        (state.pagingMode !== "infinite" || state.nav === "continue")
+      ) {
         loadView();
       }
     }
@@ -549,6 +604,14 @@ function syncToolbarControls() {
     btn.classList.toggle("active", btn.dataset.layout === state.viewLayout);
   });
   $("thumb-size-slider").classList.toggle("hidden", !seriesMode && state.viewLayout === "list");
+
+  const inSingleSeries = state.seriesId !== null;
+  $("paging-switch").classList.toggle("hidden", inSingleSeries);
+  document.querySelectorAll("#paging-switch .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.paging === state.pagingMode);
+  });
+  $("page-size-select").classList.toggle("hidden", inSingleSeries || state.pagingMode !== "paged");
+  $("page-size-select").value = String(state.pageSize);
   renderActiveFilters();
 }
 
@@ -568,22 +631,397 @@ function renderActiveFilters() {
   wrap.classList.toggle("hidden", chips.length === 0);
 }
 
+let infiniteObserver = null;
+let coverObserver = null;
+const coverVisible = new Set();
+let coverInFlight = 0;
+let coverGeneration = 0;
+let coverPumpTimer = null;
+let coverPumpDue = 0;
+let scrollControlsBound = false;
+
+function setupInfiniteObserver() {
+  if (infiniteObserver) infiniteObserver.disconnect();
+  const rootEl = $("main-scroll");
+  const sentinel = $("infinite-status");
+  if (!rootEl || !sentinel || typeof IntersectionObserver === "undefined") return;
+  infiniteObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        loadMore();
+      }
+    },
+    { root: rootEl, rootMargin: "400px 0px" },
+  );
+  infiniteObserver.observe(sentinel);
+}
+
+function setupCoverObserver() {
+  if (coverObserver) coverObserver.disconnect();
+  const rootEl = $("main-scroll");
+  if (!rootEl || typeof IntersectionObserver === "undefined") return;
+  coverObserver = new IntersectionObserver(
+    (entries) => {
+      let added = false;
+      for (const entry of entries) {
+        const img = entry.target;
+        if (entry.isIntersecting) {
+          if (!img.dataset.coverState) {
+            coverVisible.add(img);
+            added = true;
+          }
+        } else {
+          coverVisible.delete(img);
+        }
+      }
+      if (added) scheduleCoverPump(25);
+    },
+    { root: rootEl, rootMargin: "250px 0px" },
+  );
+}
+
+function resetCoverQueue() {
+  coverGeneration += 1;
+  coverInFlight = 0;
+  coverVisible.clear();
+  clearTimeout(coverPumpTimer);
+  coverPumpTimer = null;
+  coverPumpDue = 0;
+  setupCoverObserver();
+}
+
+function observePendingCovers() {
+  const grid = $("grid-container");
+  if (!grid) return;
+  const imgs = grid.querySelectorAll("img[data-cover-src]:not([data-cover-observed])");
+  if (!coverObserver) {
+    for (const img of imgs) {
+      img.dataset.coverObserved = "1";
+      img.src = img.dataset.coverSrc;
+    }
+    return;
+  }
+  for (const img of imgs) {
+    img.dataset.coverObserved = "1";
+    coverObserver.observe(img);
+  }
+}
+
+function scheduleCoverPump(delayMs = 0) {
+  const wait = Math.max(0, delayMs);
+  const due = Date.now() + wait;
+  if (coverPumpTimer !== null && coverPumpDue <= due) {
+    return;
+  }
+  if (coverPumpTimer !== null) {
+    clearTimeout(coverPumpTimer);
+  }
+  coverPumpDue = due;
+  coverPumpTimer = setTimeout(() => {
+    coverPumpTimer = null;
+    coverPumpDue = 0;
+    pumpCoverQueue();
+  }, wait);
+}
+
+function pumpCoverQueue() {
+  while (coverInFlight < COVER_MAX_CONCURRENT && coverVisible.size > 0) {
+    const nextImg = coverVisible.values().next().value;
+    coverVisible.delete(nextImg);
+    if (!nextImg || !nextImg.isConnected || nextImg.dataset.coverState) {
+      continue;
+    }
+    startCoverLoad(nextImg);
+  }
+}
+
+function startCoverLoad(img) {
+  const url = img.dataset.coverSrc;
+  if (!url) return;
+  const gen = coverGeneration;
+  img.dataset.coverState = "loading";
+  coverInFlight += 1;
+
+  const finish = () => {
+    if (gen !== coverGeneration) return;
+    coverInFlight = Math.max(0, coverInFlight - 1);
+    img.onload = null;
+    img.onerror = null;
+    pumpCoverQueue();
+  };
+
+  img.onload = () => {
+    if (gen !== coverGeneration) return;
+    img.dataset.coverState = "loaded";
+    if (coverObserver) coverObserver.unobserve(img);
+    finish();
+  };
+
+  img.onerror = () => {
+    if (gen !== coverGeneration) return;
+    img.dataset.coverState = "error";
+    if (coverObserver) coverObserver.unobserve(img);
+    if (img.isConnected) {
+      if (img.dataset.coverKind === "series") {
+        img.remove();
+      } else {
+        img.outerHTML = '<div class="cover-placeholder">No Cover</div>';
+      }
+    }
+    finish();
+  };
+
+  img.src = url;
+}
+
+function updateScrollTopButton() {
+  const btn = $("btn-scroll-top");
+  const scroller = $("main-scroll");
+  if (!btn || !scroller) return;
+  const inInfinite = state.pagingMode === "infinite" && state.seriesId === null;
+  const scrolledDown = scroller.scrollTop > 350;
+  const resumed = state.infiniteStartOffset > 0;
+  if (!inInfinite || (!scrolledDown && !resumed)) {
+    btn.classList.add("hidden");
+    return;
+  }
+  if (scroller.scrollTop <= 120 && resumed) {
+    btn.innerHTML = "&uarr; #1";
+    btn.title = "Jump to item #1";
+  } else {
+    btn.innerHTML = "&uarr; Top";
+    btn.title = "Jump to top";
+  }
+  btn.classList.remove("hidden");
+}
+
+function setupScrollControls() {
+  if (scrollControlsBound) return;
+  const scroller = $("main-scroll");
+  if (!scroller) return;
+  scrollControlsBound = true;
+
+  scroller.addEventListener(
+    "scroll",
+    () => {
+      const curTop = scroller.scrollTop;
+      const scrollingUp = curTop < state.lastScrollTop;
+      state.lastScrollTop = curTop;
+      updateScrollTopButton();
+
+      const now = Date.now();
+      if (
+        scrollingUp &&
+        curTop <= 260 &&
+        state.pagingMode === "infinite" &&
+        state.seriesId === null &&
+        state.infiniteStartOffset > 0 &&
+        !state.isLoadingMore &&
+        now >= state.suppressAutoPrevUntil &&
+        now >= state.autoPrevCooldownUntil
+      ) {
+        loadPrevious();
+      }
+    },
+    { passive: true },
+  );
+
+  scroller.addEventListener(
+    "wheel",
+    (e) => {
+      const now = Date.now();
+      if (
+        e.deltaY < 0 &&
+        scroller.scrollTop <= 2 &&
+        state.pagingMode === "infinite" &&
+        state.seriesId === null &&
+        state.infiniteStartOffset > 0 &&
+        !state.isLoadingMore &&
+        now >= state.suppressAutoPrevUntil &&
+        now >= state.autoPrevCooldownUntil
+      ) {
+        loadPrevious();
+      }
+    },
+    { passive: true },
+  );
+}
+
+function updateInfiniteResumeBar() {
+  const bar = $("infinite-resume-bar");
+  if (
+    !bar ||
+    state.pagingMode !== "infinite" ||
+    state.seriesId !== null ||
+    state.infiniteStartOffset <= 0
+  ) {
+    bar?.classList.add("hidden");
+    return;
+  }
+  const firstItem = state.infiniteStartOffset + 1;
+  bar.innerHTML = `
+    <span class="muted">Resumed from page ${state.infiniteResumePage.toLocaleString()} (item #${firstItem.toLocaleString()}) &mdash; scroll up to load earlier</span>
+    <span class="infinite-resume-actions">
+      <button class="btn" data-inf-prev="1" ${state.isLoadingMore ? "disabled" : ""}>&laquo; Load earlier</button>
+      <button class="btn" data-inf-top="1" ${state.isLoadingMore ? "disabled" : ""}>Start from #1</button>
+    </span>
+  `;
+  bar.classList.remove("hidden");
+}
+
+function updateInfiniteStatus() {
+  const el = $("infinite-status");
+  if (state.pagingMode !== "infinite" || state.seriesId !== null || state.total === 0) {
+    el.classList.add("hidden");
+    return;
+  }
+  const rangeStart = state.infiniteStartOffset + 1;
+  const rangeEnd = Math.min(state.total, state.infiniteStartOffset + state.loadedItems.length);
+  if (state.isLoadingMore) {
+    el.textContent = "Loading more...";
+    el.classList.remove("hidden");
+  } else if (state.hasMore) {
+    el.textContent =
+      state.infiniteStartOffset > 0
+        ? `Showing ${rangeStart.toLocaleString()}–${rangeEnd.toLocaleString()} of ${state.total.toLocaleString()} — scroll for more`
+        : `Loaded ${state.loadedItems.length.toLocaleString()} of ${state.total.toLocaleString()} — scroll for more`;
+    el.classList.remove("hidden");
+  } else if (state.infiniteStartOffset > 0) {
+    el.textContent = `Reached end (${rangeStart.toLocaleString()}–${rangeEnd.toLocaleString()} of ${state.total.toLocaleString()})`;
+    el.classList.remove("hidden");
+  } else if (state.total > INFINITE_BATCH_SIZE) {
+    el.textContent = `Showing all ${state.loadedItems.length.toLocaleString()} results`;
+    el.classList.remove("hidden");
+  } else {
+    el.classList.add("hidden");
+  }
+}
+
+function scheduleInfiniteCheck() {
+  requestAnimationFrame(() => {
+    if (
+      state.pagingMode !== "infinite" ||
+      state.seriesId !== null ||
+      !state.hasMore ||
+      state.isLoadingMore
+    ) {
+      return;
+    }
+    const rootEl = $("main-scroll");
+    const sentinel = $("infinite-status");
+    if (!rootEl || !sentinel || sentinel.classList.contains("hidden")) return;
+    const rootRect = rootEl.getBoundingClientRect();
+    const sentRect = sentinel.getBoundingClientRect();
+    if (sentRect.top <= rootRect.bottom + 400) {
+      loadMore();
+    }
+  });
+}
+
+async function fetchViewBatch(limit, offset) {
+  if (state.nav === "continue") {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    const data = await apiFetch(`/api/items/continue?${params}`);
+    const total = data.total ?? (data.items || []).length;
+    return {
+      kind: "items",
+      title: "Continue Reading",
+      countText: `${total.toLocaleString()} item(s)`,
+      total,
+      rows: data.items || [],
+    };
+  }
+
+  if (isSeriesModeActive()) {
+    const lib = state.libraries.find((l) => l.id === state.libraryId);
+    const params = new URLSearchParams({
+      library_id: String(state.libraryId),
+      sort: state.sort,
+      limit: String(limit),
+      offset: String(offset),
+    });
+    if (state.q) params.set("q", state.q);
+    if (state.includeTags.length === 1) params.set("tag", state.includeTags[0]);
+    const data = await apiFetch(`/api/series?${params}`);
+    const total = data.total || 0;
+    return {
+      kind: "series",
+      title: lib ? `${lib.name}` : "Series",
+      countText: `${total.toLocaleString()} series`,
+      total,
+      rows: data.series || [],
+    };
+  }
+
+  const params = new URLSearchParams({
+    sort: state.sort,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  if (state.nav === "library" && state.libraryId) {
+    params.set("library_id", String(state.libraryId));
+  }
+  if (state.nav === "favorites") {
+    params.set("fav_only", "true");
+  }
+  if (state.includeHidden) {
+    params.set("include_hidden", "true");
+  }
+  if (state.q) params.set("q", state.q);
+  if (state.category) params.set("category", state.category);
+  if (state.mediaType) params.set("media_type", state.mediaType);
+  for (const t of state.includeTags) params.append("include_tag", t);
+  for (const t of state.excludeTags) params.append("exclude_tag", t);
+
+  const data = await apiFetch(`/api/items?${params}`);
+  const total = data.total || 0;
+  let title = "Recently Added";
+  if (state.nav === "favorites") {
+    title = "Favorites";
+  } else if (state.nav === "library") {
+    const lib = state.libraries.find((l) => l.id === state.libraryId);
+    title = lib ? lib.name : "Library";
+  }
+  return {
+    kind: "items",
+    title,
+    countText: `${total.toLocaleString()} items`,
+    total,
+    rows: data.items || [],
+  };
+}
+
 async function loadView() {
+  const reqSeq = ++state.viewRequestSeq;
+  state.isLoadingMore = false;
+  state.hasMore = false;
+  state.infiniteStartOffset = 0;
   syncToolbarControls();
+
   const grid = $("grid-container");
   const banner = $("series-banner");
   const empty = $("empty-state");
   const pager = $("pagination");
+  const infEl = $("infinite-status");
 
   banner.classList.add("hidden");
   empty.classList.add("hidden");
+  infEl.classList.add("hidden");
+  $("infinite-resume-bar")?.classList.add("hidden");
   grid.innerHTML = `<div class="muted">Loading...</div>`;
 
   try {
     if (state.seriesId !== null) {
       const detail = await apiFetch(`/api/series/${state.seriesId}`);
+      if (reqSeq !== state.viewRequestSeq) return;
       state.seriesDetail = detail;
       state.total = detail.items.length;
+      state.loadedItems = [...detail.items];
+      state.loadedIds = new Set(detail.items.map((x) => x.id));
+      state.loadedKind = "items";
       $("view-title").textContent = detail.title;
       $("view-count").textContent = `${detail.items.length.toLocaleString()} volume(s)`;
 
@@ -613,110 +1051,192 @@ async function loadView() {
         </div>
       `;
       banner.classList.remove("hidden");
-      renderItemCards(detail.items);
+      renderItemCards(detail.items, "replace", 0);
       pager.classList.add("hidden");
       loadTags();
       syncInfoPaneSelection(detail.items);
       return;
     }
 
-    if (state.nav === "continue") {
-      const data = await apiFetch("/api/items/continue?limit=48");
-      const items = data.items || [];
-      state.total = items.length;
-      $("view-title").textContent = "Continue Reading";
-      $("view-count").textContent = `${items.length.toLocaleString()} item(s)`;
-      renderItemCards(items);
-      pager.classList.add("hidden");
-      loadTags();
-      syncInfoPaneSelection(items);
-      return;
+    const limit = getActiveLimit();
+    if (state.pagingMode === "infinite") {
+      state.offset = 0;
     }
 
-    if (isSeriesModeActive()) {
-      const lib = state.libraries.find((l) => l.id === state.libraryId);
-      const params = new URLSearchParams({
-        library_id: String(state.libraryId),
-        sort: state.sort,
-        limit: String(state.limit),
-        offset: String(state.offset),
-      });
-      if (state.q) params.set("q", state.q);
-      if (state.includeTags.length === 1) params.set("tag", state.includeTags[0]);
+    let batch = await fetchViewBatch(limit, state.offset);
+    if (reqSeq !== state.viewRequestSeq) return;
 
-      const data = await apiFetch(`/api/series?${params}`);
-      state.total = data.total || 0;
-      $("view-title").textContent = lib ? `${lib.name}` : "Series";
-      $("view-count").textContent = `${state.total.toLocaleString()} series`;
-      renderSeriesCards(data.series || []);
-      renderPagination();
-      loadTags();
-      return;
+    if (state.pagingMode === "paged" && batch.total > 0 && state.offset >= batch.total) {
+      state.offset = Math.floor((batch.total - 1) / limit) * limit;
+      batch = await fetchViewBatch(limit, state.offset);
+      if (reqSeq !== state.viewRequestSeq) return;
     }
 
-    // Items query (Recent, Favorites, or Library in Items mode)
-    const params = new URLSearchParams({
-      sort: state.sort,
-      limit: String(state.limit),
-      offset: String(state.offset),
-    });
-    if (state.nav === "library" && state.libraryId) {
-      params.set("library_id", String(state.libraryId));
-    }
-    if (state.nav === "favorites") {
-      params.set("fav_only", "true");
-    }
-    if (state.includeHidden) {
-      params.set("include_hidden", "true");
-    }
-    if (state.q) params.set("q", state.q);
-    if (state.category) params.set("category", state.category);
-    if (state.mediaType) params.set("media_type", state.mediaType);
-    for (const t of state.includeTags) params.append("include_tag", t);
-    for (const t of state.excludeTags) params.append("exclude_tag", t);
+    state.total = batch.total;
+    state.loadedKind = batch.kind;
+    state.loadedItems = [...batch.rows];
+    state.loadedIds = new Set(batch.rows.map((r) => r.id));
 
-    const data = await apiFetch(`/api/items?${params}`);
-    state.total = data.total || 0;
+    $("view-title").textContent = batch.title;
+    $("view-count").textContent = batch.countText;
 
-    if (state.nav === "favorites") {
-      $("view-title").textContent = "Favorites";
-    } else if (state.nav === "library") {
-      const lib = state.libraries.find((l) => l.id === state.libraryId);
-      $("view-title").textContent = lib ? lib.name : "Library";
+    const startIdx = state.pagingMode === "paged" ? state.offset : state.infiniteStartOffset;
+    if (batch.kind === "series") {
+      renderSeriesCards(batch.rows, "replace", startIdx);
     } else {
-      $("view-title").textContent = "Recently Added";
+      renderItemCards(batch.rows, "replace", startIdx);
     }
-    $("view-count").textContent = `${state.total.toLocaleString()} items`;
 
-    const items = data.items || [];
-    renderItemCards(items);
-    renderPagination();
+    if (state.pagingMode === "infinite") {
+      state.offset = state.infiniteStartOffset + batch.rows.length;
+      state.hasMore = state.offset < state.total && batch.rows.length > 0;
+      pager.classList.add("hidden");
+      updateInfiniteResumeBar();
+      updateInfiniteStatus();
+      updateScrollTopButton();
+      if (state.hasMore) scheduleInfiniteCheck();
+    } else {
+      infEl.classList.add("hidden");
+      updateInfiniteResumeBar();
+      updateScrollTopButton();
+      renderPagination();
+    }
+
     loadTags();
-    syncInfoPaneSelection(items);
+    if (batch.kind === "items") {
+      syncInfoPaneSelection(batch.rows);
+    }
   } catch (err) {
+    if (reqSeq !== state.viewRequestSeq) return;
     grid.innerHTML = "";
     showToast(err.message, 3500);
   }
 }
 
-function renderSeriesCards(seriesList) {
-  const grid = $("grid-container");
-  const empty = $("empty-state");
-  grid.classList.remove("list-mode");
-  if (!seriesList.length) {
-    grid.innerHTML = "";
-    empty.classList.remove("hidden");
+async function loadMore() {
+  if (
+    state.pagingMode !== "infinite" ||
+    state.seriesId !== null ||
+    state.isLoadingMore ||
+    !state.hasMore
+  ) {
     return;
   }
-  empty.classList.add("hidden");
-  grid.innerHTML = seriesList
-    .map((ser) => {
+  const reqSeq = state.viewRequestSeq;
+  state.isLoadingMore = true;
+  updateInfiniteStatus();
+
+  try {
+    const limit = getActiveLimit();
+    const batch = await fetchViewBatch(limit, state.offset);
+    if (reqSeq !== state.viewRequestSeq) return;
+
+    state.total = batch.total;
+    state.offset += batch.rows.length;
+
+    const baseIdx = state.infiniteStartOffset + state.loadedItems.length;
+    const fresh = [];
+    for (const row of batch.rows) {
+      if (!state.loadedIds.has(row.id)) {
+        state.loadedIds.add(row.id);
+        state.loadedItems.push(row);
+        fresh.push(row);
+      }
+    }
+
+    if (fresh.length) {
+      if (batch.kind === "series") {
+        renderSeriesCards(fresh, "append", baseIdx);
+      } else {
+        renderItemCards(fresh, "append", baseIdx);
+      }
+    }
+
+    state.hasMore = state.offset < state.total && batch.rows.length > 0;
+  } catch (err) {
+    if (reqSeq === state.viewRequestSeq) {
+      showToast(err.message, 3500);
+    }
+  } finally {
+    if (reqSeq === state.viewRequestSeq) {
+      state.isLoadingMore = false;
+      updateInfiniteResumeBar();
+      updateInfiniteStatus();
+      if (state.hasMore) scheduleInfiniteCheck();
+    }
+  }
+}
+
+async function loadPrevious() {
+  if (
+    state.pagingMode !== "infinite" ||
+    state.seriesId !== null ||
+    state.isLoadingMore ||
+    state.infiniteStartOffset <= 0
+  ) {
+    return;
+  }
+  const reqSeq = state.viewRequestSeq;
+  state.isLoadingMore = true;
+  updateInfiniteResumeBar();
+
+  try {
+    const batchLimit = Math.min(INFINITE_BATCH_SIZE, state.infiniteStartOffset);
+    const prevStart = state.infiniteStartOffset - batchLimit;
+    const batch = await fetchViewBatch(batchLimit, prevStart);
+    if (reqSeq !== state.viewRequestSeq) return;
+
+    const fresh = [];
+    for (const row of batch.rows) {
+      if (!state.loadedIds.has(row.id)) {
+        state.loadedIds.add(row.id);
+        fresh.push(row);
+      }
+    }
+
+    const scroller = $("main-scroll");
+    const prevScrollHeight = scroller ? scroller.scrollHeight : 0;
+    const prevScrollTop = scroller ? scroller.scrollTop : 0;
+
+    state.infiniteStartOffset = prevStart;
+    if (fresh.length) {
+      state.loadedItems = [...fresh, ...state.loadedItems];
+      if (batch.kind === "series") {
+        renderSeriesCards(fresh, "prepend", prevStart);
+      } else {
+        renderItemCards(fresh, "prepend", prevStart);
+      }
+    }
+    updateInfiniteResumeBar();
+    if (scroller) {
+      const nextTop = Math.max(0, prevScrollTop + (scroller.scrollHeight - prevScrollHeight));
+      scroller.scrollTop = nextTop;
+      state.lastScrollTop = nextTop;
+    }
+    state.autoPrevCooldownUntil = Date.now() + 300;
+    updateScrollTopButton();
+  } catch (err) {
+    if (reqSeq === state.viewRequestSeq) {
+      showToast(err.message, 3500);
+    }
+  } finally {
+    if (reqSeq === state.viewRequestSeq) {
+      state.isLoadingMore = false;
+      updateInfiniteResumeBar();
+      updateInfiniteStatus();
+    }
+  }
+}
+
+function buildSeriesCardsHtml(seriesList, startIdx = 0) {
+  return seriesList
+    .map((ser, idx) => {
       const cover = ser.cover_item_id
-        ? `<img src="${BASE}/api/items/${ser.cover_item_id}/cover" alt="" loading="lazy" onerror="this.remove()">`
+        ? `<img data-cover-src="${BASE}/api/items/${ser.cover_item_id}/cover" data-cover-kind="series" alt="" decoding="async">`
         : `<div class="cover-placeholder">${esc(ser.title)}</div>`;
       const meta = [`${ser.item_count} vol`, ser.publisher].filter(Boolean).join(" • ");
       return `
-        <article class="card" data-series-id="${ser.id}">
+        <article class="card" data-series-id="${ser.id}" data-global-idx="${startIdx + idx}">
           <div class="card-cover">
             ${cover}
             <span class="badge series">Series</span>
@@ -731,66 +1251,59 @@ function renderSeriesCards(seriesList) {
     .join("");
 }
 
-function renderItemCards(items) {
+function renderSeriesCards(seriesList, mode = "replace", startIdx = 0) {
   const grid = $("grid-container");
   const empty = $("empty-state");
-  if (!items.length) {
-    grid.classList.remove("list-mode");
+  grid.classList.remove("list-mode");
+  if (mode === "replace") {
+    resetCoverQueue();
+  }
+  if (mode === "replace" && !seriesList.length) {
     grid.innerHTML = "";
     empty.classList.remove("hidden");
     return;
   }
   empty.classList.add("hidden");
-
-  if (state.viewLayout === "list") {
-    grid.classList.add("list-mode");
-    grid.innerHTML = `
-      <table class="list-table">
-        <thead>
-          <tr>
-            <th>Flags</th>
-            <th>Title</th>
-            <th>Category</th>
-            <th>Artist / Author</th>
-            <th style="text-align:right">Rating</th>
-            <th style="text-align:right">Pages</th>
-            <th style="text-align:right">Size</th>
-            <th style="text-align:right">Posted</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${items
-            .map((it) => {
-              const flags = (it.favorite ? "★" : "") + (it.hidden ? "⊘" : "");
-              const rowCls = [
-                it.hidden ? "hidden-row" : "",
-                it.id === state.infoItemId ? "selected-row" : "",
-              ]
-                .filter(Boolean)
-                .join(" ");
-              return `
-                <tr class="${rowCls}" data-item-id="${it.id}">
-                  <td class="flags-cell">${flags}</td>
-                  <td class="title-cell">${esc(it.title || it.name)}</td>
-                  <td>${esc(it.category || (it.media_type || "").toUpperCase())}</td>
-                  <td>${esc(it.artists_text || it.publisher || "")}</td>
-                  <td class="num-cell">${it.rating ? it.rating.toFixed(2) : ""}</td>
-                  <td class="num-cell">${it.page_count || ""}</td>
-                  <td class="num-cell">${esc(fmtSize(it.size_bytes))}</td>
-                  <td class="num-cell">${esc(fmtDate(it.posted))}</td>
-                </tr>
-              `;
-            })
-            .join("")}
-        </tbody>
-      </table>
-    `;
-    return;
+  const html = buildSeriesCardsHtml(seriesList, startIdx);
+  if (mode === "append") {
+    grid.insertAdjacentHTML("beforeend", html);
+  } else if (mode === "prepend") {
+    grid.insertAdjacentHTML("afterbegin", html);
+  } else {
+    grid.innerHTML = html;
   }
+  observePendingCovers();
+}
 
-  grid.classList.remove("list-mode");
-  grid.innerHTML = items
-    .map((it) => {
+function buildItemListRowsHtml(items, startIdx = 0) {
+  return items
+    .map((it, idx) => {
+      const flags = (it.favorite ? "★" : "") + (it.hidden ? "⊘" : "");
+      const rowCls = [
+        it.hidden ? "hidden-row" : "",
+        it.id === state.infoItemId ? "selected-row" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return `
+        <tr class="${rowCls}" data-item-id="${it.id}" data-global-idx="${startIdx + idx}">
+          <td class="flags-cell">${flags}</td>
+          <td class="title-cell">${esc(it.title || it.name)}</td>
+          <td>${esc(it.category || (it.media_type || "").toUpperCase())}</td>
+          <td>${esc(it.artists_text || it.publisher || "")}</td>
+          <td class="num-cell">${it.rating ? it.rating.toFixed(2) : ""}</td>
+          <td class="num-cell">${it.page_count || ""}</td>
+          <td class="num-cell">${esc(fmtSize(it.size_bytes))}</td>
+          <td class="num-cell">${esc(fmtDate(it.posted))}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function buildItemGridCardsHtml(items, startIdx = 0) {
+  return items
+    .map((it, idx) => {
       const mtype = it.media_type || "comic";
       const badgeCls = mtype === "epub" ? "epub" : mtype === "pdf" ? "pdf" : "";
       const pct = it.completed ? 100 : Math.min(100, Math.max(0, Number(it.progress_pct || 0)));
@@ -809,9 +1322,9 @@ function renderItemCards(items) {
         .join(" ");
 
       return `
-        <article class="${cardCls}" data-item-id="${it.id}">
+        <article class="${cardCls}" data-item-id="${it.id}" data-global-idx="${startIdx + idx}">
           <div class="card-cover">
-            <img src="${BASE}/api/items/${it.id}/cover" alt="" loading="lazy" onerror="this.outerHTML='<div class=\\'cover-placeholder\\'>No Cover</div>'">
+            <img data-cover-src="${BASE}/api/items/${it.id}/cover" data-cover-kind="item" alt="" decoding="async">
             <span class="badge ${badgeCls}">${esc(mtype)}</span>
             ${
               it.favorite || it.hidden
@@ -832,6 +1345,62 @@ function renderItemCards(items) {
       `;
     })
     .join("");
+}
+
+function renderItemCards(items, mode = "replace", startIdx = 0) {
+  const grid = $("grid-container");
+  const empty = $("empty-state");
+  if (mode === "replace") {
+    resetCoverQueue();
+  }
+  if (mode === "replace" && !items.length) {
+    grid.classList.remove("list-mode");
+    grid.innerHTML = "";
+    empty.classList.remove("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+
+  if (state.viewLayout === "list") {
+    grid.classList.add("list-mode");
+    const rowsHtml = buildItemListRowsHtml(items, startIdx);
+    if (mode === "append" || mode === "prepend") {
+      const tbody = grid.querySelector(".list-table tbody");
+      if (tbody) {
+        tbody.insertAdjacentHTML(mode === "append" ? "beforeend" : "afterbegin", rowsHtml);
+        return;
+      }
+    }
+    grid.innerHTML = `
+      <table class="list-table">
+        <thead>
+          <tr>
+            <th>Flags</th>
+            <th>Title</th>
+            <th>Category</th>
+            <th>Artist / Author</th>
+            <th style="text-align:right">Rating</th>
+            <th style="text-align:right">Pages</th>
+            <th style="text-align:right">Size</th>
+            <th style="text-align:right">Posted</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+    return;
+  }
+
+  grid.classList.remove("list-mode");
+  const cardsHtml = buildItemGridCardsHtml(items, startIdx);
+  if (mode === "append") {
+    grid.insertAdjacentHTML("beforeend", cardsHtml);
+  } else if (mode === "prepend") {
+    grid.insertAdjacentHTML("afterbegin", cardsHtml);
+  } else {
+    grid.innerHTML = cardsHtml;
+  }
+  observePendingCovers();
 }
 
 async function fetchItemDetailCached(itemId, force = false) {
@@ -897,18 +1466,56 @@ async function populateInfoPane(itemId, force = false) {
   }
 }
 
+function getTotalPages() {
+  return Math.max(1, Math.ceil(state.total / getActiveLimit()));
+}
+
+function getCurrentPage() {
+  return Math.min(getTotalPages(), Math.floor(state.offset / getActiveLimit()) + 1);
+}
+
 function renderPagination() {
   const pager = $("pagination");
-  if (state.total <= state.limit && state.offset === 0) {
+  if (state.pagingMode !== "paged" || state.seriesId !== null || state.total <= 0) {
+    pager.classList.add("hidden");
+    return;
+  }
+  const totalPages = getTotalPages();
+  const currentPage = getCurrentPage();
+  if (totalPages <= 1 && state.offset === 0) {
     pager.classList.add("hidden");
     return;
   }
   pager.classList.remove("hidden");
-  const start = state.offset + 1;
-  const end = Math.min(state.total, state.offset + state.limit);
-  $("page-info").textContent = `${start.toLocaleString()}-${end.toLocaleString()} of ${state.total.toLocaleString()}`;
-  $("btn-prev-page").disabled = state.offset <= 0;
-  $("btn-next-page").disabled = state.offset + state.limit >= state.total;
+  const jumpInput = $("page-jump-input");
+  jumpInput.max = String(totalPages);
+  jumpInput.value = String(currentPage);
+  $("page-total").textContent = totalPages.toLocaleString();
+  $("btn-prev-page").disabled = currentPage <= 1;
+  $("btn-next-page").disabled = currentPage >= totalPages;
+}
+
+function goToPage(pageNum) {
+  const totalPages = getTotalPages();
+  const target = Math.max(1, Math.min(totalPages, Math.floor(pageNum)));
+  const limit = getActiveLimit();
+  const nextOffset = (target - 1) * limit;
+  const jumpInput = $("page-jump-input");
+  if (jumpInput) jumpInput.value = String(target);
+  if (nextOffset === state.offset) return;
+  state.offset = nextOffset;
+  scrollMainToTop();
+  loadView();
+}
+
+function handlePageJumpSubmit() {
+  const jumpInput = $("page-jump-input");
+  const parsed = Number.parseInt(jumpInput.value.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    jumpInput.value = String(getCurrentPage());
+    return;
+  }
+  goToPage(parsed);
 }
 
 // ------------------------------------------------------------------
@@ -1509,10 +2116,102 @@ $("chk-show-hidden").addEventListener("change", (e) => {
 
 $("layout-switch").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-layout]");
-  if (!btn) return;
+  if (!btn || btn.dataset.layout === state.viewLayout) return;
   state.viewLayout = btn.dataset.layout;
   saveUiPrefs();
+  syncToolbarControls();
+  if (state.loadedKind === "items" && state.loadedItems.length) {
+    const startIdx = state.pagingMode === "paged" ? state.offset : state.infiniteStartOffset;
+    renderItemCards(state.loadedItems, "replace", startIdx);
+    if (state.pagingMode === "infinite" && state.hasMore) scheduleInfiniteCheck();
+  } else {
+    loadView();
+  }
+});
+
+$("paging-switch").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-paging]");
+  if (!btn || btn.dataset.paging === state.pagingMode) return;
+  const nextMode = btn.dataset.paging === "infinite" ? "infinite" : "paged";
+
+  if (nextMode === "infinite") {
+    // Resume in-place from the current page instead of restarting at #1
+    const resumeOffset = state.offset;
+    const resumedPage = Math.floor(resumeOffset / state.pageSize) + 1;
+    state.pagingMode = "infinite";
+    state.infiniteStartOffset = resumeOffset;
+    state.infiniteResumePage = resumedPage;
+    state.offset = resumeOffset + state.loadedItems.length;
+    state.hasMore = state.offset < state.total && state.loadedItems.length > 0;
+    state.isLoadingMore = false;
+    saveUiPrefs();
+    syncToolbarControls();
+    $("pagination").classList.add("hidden");
+
+    const scroller = $("main-scroll");
+    const hadScroll = scroller && scroller.scrollTop > 0;
+    const prevHeight = scroller ? scroller.scrollHeight : 0;
+    const prevTop = scroller ? scroller.scrollTop : 0;
+    updateInfiniteResumeBar();
+    if (hadScroll && scroller) {
+      const nextTop = prevTop + (scroller.scrollHeight - prevHeight);
+      scroller.scrollTop = nextTop;
+      state.lastScrollTop = nextTop;
+    }
+    updateInfiniteStatus();
+    updateScrollTopButton();
+    if (state.hasMore) scheduleInfiniteCheck();
+    return;
+  }
+
+  // Switching Infinite -> Pages: land on the page containing the currently visible top item
+  const anchorIdx = getFirstVisibleGlobalIndex();
+  state.pagingMode = "paged";
+  state.infiniteStartOffset = 0;
+  state.offset = Math.floor(anchorIdx / state.pageSize) * state.pageSize;
+  saveUiPrefs();
+  scrollMainToTop();
   loadView();
+});
+
+$("infinite-resume-bar").addEventListener("click", (e) => {
+  if (e.target.closest("[data-inf-prev]")) {
+    loadPrevious();
+    return;
+  }
+  if (e.target.closest("[data-inf-top]")) {
+    state.offset = 0;
+    state.infiniteStartOffset = 0;
+    scrollMainToTop();
+    loadView();
+  }
+});
+
+$("btn-scroll-top").addEventListener("click", () => {
+  const scroller = $("main-scroll");
+  if (!scroller) return;
+  if (scroller.scrollTop <= 120 && state.infiniteStartOffset > 0) {
+    state.offset = 0;
+    state.infiniteStartOffset = 0;
+    scrollMainToTop();
+    loadView();
+    return;
+  }
+  state.suppressAutoPrevUntil = Date.now() + 1000;
+  scroller.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+$("page-size-select").addEventListener("change", (e) => {
+  const nextSize = Number(e.target.value);
+  if (!VALID_PAGE_SIZES.includes(nextSize) || nextSize === state.pageSize) return;
+  const anchorIdx = state.pagingMode === "paged" ? getFirstVisibleGlobalIndex() : state.offset;
+  state.pageSize = nextSize;
+  state.offset = Math.floor(anchorIdx / nextSize) * nextSize;
+  saveUiPrefs();
+  if (state.pagingMode === "paged") {
+    scrollMainToTop();
+    loadView();
+  }
 });
 
 $("thumb-size-slider").addEventListener("input", (e) => {
@@ -1661,15 +2360,31 @@ $("info-pane-body").addEventListener("contextmenu", (e) => {
 });
 
 $("btn-prev-page").addEventListener("click", () => {
-  state.offset = Math.max(0, state.offset - state.limit);
-  loadView();
+  if (getCurrentPage() > 1) {
+    goToPage(getCurrentPage() - 1);
+  }
 });
 
 $("btn-next-page").addEventListener("click", () => {
-  if (state.offset + state.limit < state.total) {
-    state.offset += state.limit;
-    loadView();
+  if (getCurrentPage() < getTotalPages()) {
+    goToPage(getCurrentPage() + 1);
   }
+});
+
+$("page-jump-input").addEventListener("focus", (e) => {
+  e.target.select();
+});
+
+$("page-jump-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    handlePageJumpSubmit();
+    e.target.blur();
+  }
+});
+
+$("page-jump-input").addEventListener("change", () => {
+  handlePageJumpSubmit();
 });
 
 $("btn-scan").addEventListener("click", async () => {
@@ -1720,7 +2435,9 @@ document.addEventListener("click", (e) => {
 window.addEventListener("pandashelf:reader-closed", (e) => {
   const closedId = e.detail?.itemId ? Number(e.detail.itemId) : null;
   invalidateDetailCache(closedId);
-  loadView();
+  if (state.pagingMode !== "infinite" || state.nav === "continue") {
+    loadView();
+  }
 });
 
 window.addEventListener("pandashelf:item-flags-changed", (e) => {

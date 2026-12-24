@@ -174,6 +174,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "thumb_size": 180,
         "show_info_pane": True,
         "show_hover_thumb": True,
+        "browse_paging": "infinite",
+        "page_size": 48,
         "remember_sort": True,
         "remember_filters": True,
         "remember_search_history": False,

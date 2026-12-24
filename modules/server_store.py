@@ -739,12 +739,16 @@ def ensure_item_thumb(
     libraries: tuple[LibraryConfig, ...],
     item_id: int,
 ) -> str | None:
-    info, abs_path = resolve_item_abs_path(conn, paths, libraries, item_id)
-    if not info or not abs_path or not os.path.exists(abs_path):
+    row = conn.execute("SELECT rel_path FROM items WHERE id = ?;", (item_id,)).fetchone()
+    if not row:
         return None
-    cpath = get_thumb_cache_path(paths.thumb_cache_dir, info["rel_path"])
+    rel_path = str(row[0])
+    cpath = get_thumb_cache_path(paths.thumb_cache_dir, rel_path)
     if os.path.isfile(cpath):
         return cpath
+    abs_path = resolve_library_path(paths, rel_path, libraries)
+    if not abs_path or not os.path.exists(abs_path):
+        return None
     if generate_cover_thumbnail(abs_path, cpath, force=False) and os.path.isfile(cpath):
         return cpath
     return None
