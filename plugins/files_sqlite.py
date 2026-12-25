@@ -7,8 +7,8 @@ import os
 import sqlite3
 from typing import Any
 
-from modules.database import open_master_ro
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+from core.database import open_master_ro
+from core.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 
 def _safe_int(val: Any, default: int = 0) -> int:

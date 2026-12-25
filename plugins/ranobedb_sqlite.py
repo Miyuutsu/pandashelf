@@ -3,9 +3,9 @@
 import os
 from datetime import UTC, datetime
 
-from modules.config import BOOK_EXTS, resolve_paths
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
-from modules.ranobedb import RanobeDBReader, norm_title, strip_volume_suffix
+from core.config import BOOK_EXTS, resolve_paths
+from core.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+from metadata.ranobedb import RanobeDBReader, norm_title, strip_volume_suffix
 
 
 def _year_to_epoch(year: int) -> int:

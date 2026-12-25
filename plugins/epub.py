@@ -2,9 +2,9 @@
 
 import os
 
-from modules.config import EPUB_EXTS
-from modules.ebooks import infer_book_hierarchy, read_epub_metadata
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+from core.config import EPUB_EXTS
+from core.ebooks import infer_book_hierarchy, read_epub_metadata
+from core.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 _PLACEHOLDER_TITLES = {"unknown", "untitled", "no title", "none", "document"}
 

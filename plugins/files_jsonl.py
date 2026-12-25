@@ -8,7 +8,7 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+from core.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 
 def _safe_int(val: Any, default: int = 0) -> int:

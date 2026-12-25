@@ -7,10 +7,10 @@ import os
 from collections import defaultdict
 from typing import Any
 
-from modules.config import TAG_COLS
-from modules.database import open_master_ro
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord
-from modules.utils import parse_tag_col
+from core.config import TAG_COLS
+from core.database import open_master_ro
+from core.providers import DiskItem, MetadataProvider, MetadataRecord
+from core.utils import parse_tag_col
 
 LANG_ISO_MAP = {
     "english": "en",

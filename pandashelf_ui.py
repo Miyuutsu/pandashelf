@@ -5,8 +5,8 @@ import argparse
 import os
 import sys
 
-from modules.config import find_config_path, load_config, resolve_libraries, resolve_paths
-from modules.thumb_core import run_cli_pregen
+from core.config import find_config_path, load_config, resolve_libraries, resolve_paths
+from core.thumb_core import run_cli_pregen
 
 
 def parse_args() -> argparse.Namespace:
@@ -58,8 +58,8 @@ def main() -> None:
         )
         return
 
-    from modules.main_window import MainWindow
-    from modules.qt_compat import QtWidgets
+    from core.qt_compat import QtWidgets
+    from ui.main_window import MainWindow
 
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("pandashelf")

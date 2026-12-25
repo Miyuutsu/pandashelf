@@ -8,8 +8,8 @@ import zipfile
 from datetime import UTC, datetime
 from typing import Any
 
-from modules.config import BOOK_EXTS, ZIP_EXTS
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+from core.config import BOOK_EXTS, ZIP_EXTS
+from core.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 EH_UPLOAD_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?")
 EH_URL_RE = re.compile(

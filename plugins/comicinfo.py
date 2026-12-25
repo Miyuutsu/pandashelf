@@ -10,10 +10,10 @@ import zipfile
 from datetime import UTC, datetime
 from typing import Any
 
-from modules.archives import _list_cli_archive_with_fallback, _read_cli_archive_entry
-from modules.config import ARCHIVE_EXTS, BOOK_EXTS, ZIP_EXTS
-from modules.ebooks import _extract_isbn
-from modules.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
+from core.archives import _list_cli_archive_with_fallback, _read_cli_archive_entry
+from core.config import ARCHIVE_EXTS, BOOK_EXTS, ZIP_EXTS
+from core.ebooks import _extract_isbn
+from core.providers import DiskItem, MetadataProvider, MetadataRecord, normalize_tag_list
 
 EH_URL_RE = re.compile(
     r"https?://(?:e-hentai|exhentai)\.org/g/(\d+)/([0-9a-fA-F]+)/?",
@@ -173,11 +173,13 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
     isbn = _extract_isbn(fields.get("GTIN", ""))
 
     urls = [u for u in fields.get("Web", "").split() if u.startswith(("http://", "https://"))]
+    source = "comicinfo"
     source_id = ""
     extra: dict[str, Any] = {}
     for u in urls:
         m = EH_URL_RE.search(u)
         if m:
+            source = "ehentai"
             source_id = m.group(1)
             extra["gid"] = int(m.group(1))
             extra["token"] = m.group(2).lower()
@@ -187,7 +189,7 @@ def parse_comicinfo_xml(raw_xml: bytes) -> MetadataRecord | None:
             extra[k] = fields[k]
 
     rec = MetadataRecord(
-        source="comicinfo",
+        source=source,
         source_id=source_id,
         title=title,
         alt_title=alt_title,

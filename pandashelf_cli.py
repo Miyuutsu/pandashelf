@@ -7,7 +7,7 @@ import re
 import sys
 from typing import Any
 
-from modules.config import find_config_path, load_config, resolve_libraries, resolve_paths
+from core.config import find_config_path, load_config, resolve_libraries, resolve_paths
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -710,57 +710,57 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
     paths = resolve_paths(config, base_override=args.base)
 
     if args.command == "status":
-        from tools.status import run_status
+        from pipeline.status import run_status
 
         run_status(paths, config, args)
     elif args.command == "ledger":
-        from tools.ledger import run_ledger
+        from pipeline.ledger import run_ledger
 
         run_ledger(paths, config, args)
     elif args.command == "torrents":
-        from tools.torrents import run_torrents
+        from pipeline.torrents import run_torrents
 
         run_torrents(paths, config, args)
     elif args.command == "queue":
-        from tools.queue import run_queue
+        from pipeline.queue import run_queue
 
         run_queue(paths, config, args)
     elif args.command == "download":
-        from tools.download import run_download
+        from pipeline.download import run_download
 
         run_download(paths, config, args)
     elif args.command == "promote":
-        from tools.promote import run_promote
+        from pipeline.promote import run_promote
 
         run_promote(paths, config, args)
     elif args.command == "cleanup":
-        from tools.cleanup import run_cleanup
+        from pipeline.cleanup import run_cleanup
 
         run_cleanup(paths, config, args)
     elif args.command == "check-alive":
-        from tools.check_alive import run_check_alive
+        from pipeline.check_alive import run_check_alive
 
         run_check_alive(paths, config, args)
     elif args.command == "discover":
-        from tools.discover import run_discover
+        from pipeline.discover import run_discover
 
         run_discover(paths, config, args)
     elif args.command == "db-merge":
-        from tools.db_merge import run_db_merge
+        from pipeline.db_merge import run_db_merge
 
         run_db_merge(paths, config, args)
     elif args.command == "package":
-        from tools.package import run_package
+        from pipeline.package import run_package
 
         run_package(paths, config, args)
     elif args.command == "export-manifest":
-        from tools.export_manifest import run_export_manifest
+        from metadata.export_manifest import run_export_manifest
 
         run_export_manifest(paths, config, args)
     elif args.command == "scan":
         import time
 
-        from modules.library_indexer import index_libraries
+        from metadata.library_indexer import index_libraries
 
         t0 = time.monotonic()
         slugs = {s.strip().lower() for s in (args.library or []) if s.strip()} or None
@@ -782,11 +782,11 @@ def _dispatch(args: argparse.Namespace, config: dict[str, Any]) -> None:
         )
         print(f"[✓] {res.summary_line()} ({time.monotonic() - t0:.2f}s)")
     elif args.command == "enrich":
-        from tools.enrich import run_enrich_cli
+        from metadata.enrich import run_enrich_cli
 
         run_enrich_cli(paths, config, args)
     elif args.command == "pregen-thumbs":
-        from modules.thumb_core import run_cli_pregen
+        from core.thumb_core import run_cli_pregen
 
         run_cli_pregen(
             paths,
