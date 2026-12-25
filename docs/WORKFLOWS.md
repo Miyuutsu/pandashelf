@@ -31,8 +31,9 @@ uv run python pandashelf_cli.py pregen-thumbs --workers 4
 Libraries must opt in by setting `external_providers = [...]` on their `[[libraries]]` block in `pandashelf.toml`.
 
 ```bash
-# Import or refresh local offline RanobeDB SQLite dump
-uv run python -m metadata.ranobedb import /path/to/ranobedb-dump.sql.gz -o data/ranobedb.sqlite
+# Download & import (or import a local) offline RanobeDB dump
+uv run python -m metadata.ranobedb_import --download
+uv run python -m metadata.ranobedb_import /path/to/rndb-db-public-latest.dump.gz -o data/ranobedb.sqlite
 
 # Test a lookup without writing to DB
 uv run python pandashelf_cli.py enrich --library light_novels --search "No Game No Life"

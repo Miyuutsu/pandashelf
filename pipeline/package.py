@@ -2,25 +2,17 @@
 
 import contextlib
 import os
-import shutil
 import signal
 import sqlite3
-import subprocess
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
-from datetime import UTC, datetime
 from typing import Any
 
-from core.archives import _FastZipHandle, inspect_media_payload
+from core.archives import inspect_media_payload
 from core.config import (
-    ARCHIVE_EXTS,
     BOOK_EXTS,
-    IMAGE_EXTS,
-    VIDEO_EXTS,
-    ZIP_EXTS,
     AppPaths,
     LibraryConfig,
     make_library_rel_path,
@@ -33,8 +25,20 @@ from core.providers import (
     load_providers,
     merge_records,
 )
-from core.utils import COLLISION_GID_RE, fmt_bytes, get_path_size, natural_path_key
+from core.utils import COLLISION_GID_RE, fmt_bytes, get_path_size
 from metadata.library_indexer import quarantine_invalid_payload
+from pipeline.cbz_builder import (
+    build_comicinfo_xml,
+    classify_item,
+    count_dir_media,
+    count_zip_media,
+    extract_archive_to_dir,
+    finalize_atomic_replace,
+    has_comicinfo,
+    pack_dir_to_cbz,
+    package_zip_file,
+    verify_cbz,
+)
 from pipeline.state_db import (
     disk_order_key,
     init_ledger_db,
@@ -42,7 +46,7 @@ from pipeline.state_db import (
     upsert_ledger_record,
 )
 
-ALL_ARCHIVE_EXTS = ZIP_EXTS | ARCHIVE_EXTS
+__all__ = ["build_comicinfo_xml", "run_package"]
 
 
 def _find_completed_library(paths: AppPaths, config: dict[str, Any]) -> LibraryConfig | None:
@@ -58,6 +62,7 @@ def _open_local_db_rw(local_db: str) -> sqlite3.Connection | None:
         return None
     with contextlib.suppress(sqlite3.Error):
         conn = sqlite3.connect(local_db, timeout=30.0)
+        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
     return None
@@ -67,7 +72,7 @@ def _delete_local_item_cascade(local_conn: sqlite3.Connection, rel_path: str) ->
     row = local_conn.execute("SELECT id FROM items WHERE rel_path = ?;", (rel_path,)).fetchone()
     if not row:
         return
-    iid = int(row[0])
+    iid = int(row["id"])
     local_conn.execute("DELETE FROM item_tags WHERE item_id = ?;", (iid,))
     local_conn.execute("DELETE FROM reading_progress WHERE item_id = ?;", (iid,))
     local_conn.execute("DELETE FROM user_favorites WHERE item_id = ?;", (iid,))
@@ -92,7 +97,7 @@ def _sync_local_db_packaged_file(
     with contextlib.suppress(sqlite3.Error):
         row = local_conn.execute("SELECT id FROM items WHERE rel_path = ?;", (old_rel,)).fetchone()
         if row:
-            item_id = int(row[0])
+            item_id = int(row["id"])
             if new_rel != old_rel:
                 _delete_local_item_cascade(local_conn, new_rel)
             # Set mtime_ns = 0 so the next incremental scan refreshes ComicInfo.xml on this same ID
@@ -126,7 +131,7 @@ def _sync_local_db_packaged_file(
                     (rel_path, favorite, hidden, last_page, fingerprint)
                 VALUES (?, ?, ?, ?, ?);
                 """,
-                (new_rel, frow[0], frow[1], frow[2], new_fp),
+                (new_rel, frow["favorite"], frow["hidden"], frow["last_page"], new_fp),
             )
             if new_rel != old_rel:
                 local_conn.execute("DELETE FROM user_flags WHERE rel_path = ?;", (old_rel,))
@@ -166,14 +171,14 @@ def _find_ledger_row_id(
 ) -> int | None:
     row = lconn.execute("SELECT id FROM acquired WHERE final_path = ?;", (rel,)).fetchone()
     if row:
-        return int(row[0])
+        return int(row["id"])
     if info_hash:
         row = lconn.execute(
             "SELECT id FROM acquired WHERE source = ? AND source_id = ? AND info_hash = ?;",
             (source, source_id, info_hash.lower()),
         ).fetchone()
         if row:
-            return int(row[0])
+            return int(row["id"])
     return None
 
 
@@ -214,342 +219,6 @@ def _mark_ledger_packaged(
             (new_rel, new_fp, package_format, now, old_rel),
         )
     lconn.commit()
-
-
-def build_comicinfo_xml(
-    rec: MetadataRecord,
-    *,
-    fallback_title: str,
-    volume: str = "",
-    number: str = "",
-    count: int = 0,
-    page_count_override: int | None = None,
-) -> bytes:
-    """Builds a Kavita / Anansi v2.1 compatible ComicInfo.xml document."""
-    root = ET.Element(
-        "ComicInfo",
-        {
-            "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
-            "xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
-        },
-    )
-
-    def add(tag: str, val: Any) -> None:
-        s = str(val or "").strip()
-        if s:
-            el = ET.SubElement(root, tag)
-            el.text = s
-
-    title = rec.title or fallback_title
-    series = rec.series or title
-    add("Title", title)
-    add("Series", series)
-    if rec.alt_title and rec.alt_title != series:
-        add("LocalizedSeries", rec.alt_title)
-    add("Volume", volume or rec.volume)
-    add("Number", number or rec.number)
-    if count > 0:
-        add("Count", count)
-    add("Summary", rec.summary)
-
-    if rec.posted and rec.posted > 0:
-        with contextlib.suppress(OSError, OverflowError, ValueError):
-            dt = datetime.fromtimestamp(int(rec.posted), tz=UTC)
-            add("Year", dt.year)
-            add("Month", dt.month)
-            add("Day", dt.day)
-
-    artists = sorted({val for ns, val in rec.tags if ns == "artist"})
-    groups = sorted({val for ns, val in rec.tags if ns == "group"})
-    translators = sorted({val for ns, val in rec.tags if ns == "translator"})
-    characters = sorted({val for ns, val in rec.tags if ns == "character"})
-    parodies = sorted({val for ns, val in rec.tags if ns == "parody"})
-
-    if artists:
-        a_str = ", ".join(artists)
-        add("Writer", a_str)
-        add("Penciller", a_str)
-    if groups:
-        add("Publisher", ", ".join(groups))
-    if translators:
-        add("Translator", ", ".join(translators))
-    if characters:
-        add("Characters", ", ".join(characters))
-    if parodies:
-        add("StoryArc", ", ".join(parodies))
-    if rec.category:
-        add("Genre", rec.category)
-
-    # Include all remaining namespaced tags in <Tags>
-    mapped_ns = {"artist", "group", "translator", "character", "parody"}
-    other_tags = sorted({f"{ns}:{val}" for ns, val in rec.tags if ns not in mapped_ns})
-    if other_tags:
-        add("Tags", ", ".join(other_tags))
-
-    if rec.urls:
-        add("Web", " ".join(rec.urls))
-
-    pages = rec.page_count if page_count_override is None else page_count_override
-    if pages > 0:
-        add("PageCount", pages)
-
-    add("LanguageISO", rec.language_iso)
-    add("AgeRating", rec.age_rating)
-    if rec.rating and rec.rating > 0:
-        add("CommunityRating", f"{rec.rating:.2f}")
-
-    if rec.rtl is True or (rec.rtl is None and rec.category in ("Manga", "Doujinshi")):
-        add("Manga", "YesAndRightToLeft")
-    elif rec.rtl is False:
-        add("Manga", "No")
-
-    ET.indent(root, space="  ")
-    return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8") + b"\n"
-
-
-def _has_comicinfo(zip_path: str) -> bool:
-    with contextlib.suppress(Exception), zipfile.ZipFile(zip_path, "r") as zf:
-        for nm in zf.namelist():
-            if nm.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml":
-                return True
-    return False
-
-
-def _count_zip_media(zip_path: str) -> int:
-    count = 0
-    with contextlib.suppress(Exception), zipfile.ZipFile(zip_path, "r") as zf:
-        for zi in zf.infolist():
-            if zi.is_dir() or "__MACOSX" in zi.filename:
-                continue
-            bn = zi.filename.replace("\\", "/").rsplit("/", 1)[-1]
-            if not bn or bn.startswith("."):
-                continue
-            if os.path.splitext(bn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
-                count += 1
-    return count
-
-
-def _count_dir_media(src_dir: str) -> int:
-    count = 0
-    for _, _, files in os.walk(src_dir):
-        for fn in files:
-            if fn.startswith(".") or fn.lower() == "comicinfo.xml":
-                continue
-            if os.path.splitext(fn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
-                count += 1
-    return count
-
-
-def _safe_zip_dt(dt: tuple[int, int, int, int, int, int]) -> tuple[int, int, int, int, int, int]:
-    return dt if dt and dt[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
-
-
-def _has_legacy_non_ascii_names(zip_path: str) -> bool:
-    """True if any ZIP entry has non-ASCII characters without the UTF-8 flag (0x800)."""
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        return any(
-            (zi.flag_bits & 0x800) == 0 and not zi.filename.isascii() for zi in zf.infolist()
-        )
-
-
-def _repack_zip(
-    src_real: str,
-    tmp_cbz: str,
-    xml_bytes: bytes,
-    *,
-    compression: int = zipfile.ZIP_STORED,
-) -> int:
-    """Rebuilds src_real into tmp_cbz using target compression in natural page order."""
-    media_count = 0
-    fast_handle: _FastZipHandle | None = None
-    try:
-        with zipfile.ZipFile(src_real, "r") as zin:
-            infos = zin.infolist()
-            members = [
-                zi
-                for zi in infos
-                if not zi.is_dir()
-                and "__MACOSX" not in zi.filename
-                and zi.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() != "comicinfo.xml"
-            ]
-            members.sort(key=lambda zi: natural_path_key(zi.filename))
-            with zipfile.ZipFile(tmp_cbz, "w", compression=compression, allowZip64=True) as zout:
-                for zi in members:
-                    try:
-                        data = zin.read(zi.filename)
-                    except zipfile.BadZipFile:
-                        if fast_handle is None:
-                            fast_handle = _FastZipHandle(src_real, infos=infos)
-                        data = fast_handle.read(zi.filename)
-                        if not data and zi.file_size > 0:
-                            raise
-                    clean_zi = zipfile.ZipInfo(
-                        filename=zi.filename, date_time=_safe_zip_dt(zi.date_time)
-                    )
-                    clean_zi.compress_type = compression
-                    clean_zi.external_attr = zi.external_attr
-                    clean_zi.comment = zi.comment
-                    zout.writestr(clean_zi, data)
-                    bn = zi.filename.replace("\\", "/").rsplit("/", 1)[-1]
-                    if os.path.splitext(bn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
-                        media_count += 1
-                zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
-    finally:
-        if fast_handle is not None:
-            fast_handle.close()
-    return media_count
-
-
-def _verify_cbz(cbz_path: str, *, check_crc: bool = True) -> tuple[bool, str]:
-    """Verifies ZIP structure, optional CRCs, and valid ComicInfo.xml parse."""
-    try:
-        with zipfile.ZipFile(cbz_path, "r") as zf:
-            if check_crc:
-                bad = zf.testzip()
-                if bad is not None:
-                    return False, f"CRC check failed on member: {bad}"
-            xml_names = [
-                nm
-                for nm in zf.namelist()
-                if nm.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml"
-            ]
-            if not xml_names:
-                return False, "ComicInfo.xml missing after write"
-            ET.fromstring(zf.read(xml_names[0]))
-        return True, "ok"
-    except Exception as exc:
-        return False, str(exc)
-
-
-def _is_rar_magic(path: str) -> bool:
-    with contextlib.suppress(OSError), open(path, "rb") as f:
-        return f.read(4) == b"Rar!"
-    return False
-
-
-def _extract_archive_to_dir(archive_path: str, dest_dir: str) -> tuple[bool, str]:
-    ext = os.path.splitext(archive_path)[1].lower()
-    if zipfile.is_zipfile(archive_path):
-        try:
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                zf.extractall(dest_dir)
-            return True, ""
-        except Exception as exc:
-            return False, str(exc)
-
-    order = (
-        ("unrar", "7z", "7zz", "bsdtar")
-        if (ext in (".rar", ".cbr") or _is_rar_magic(archive_path))
-        else ("7z", "7zz", "bsdtar", "unrar")
-    )
-    tools = [t for t in order if shutil.which(t)]
-    if not tools:
-        return False, f"No extractor found for {ext}"
-
-    errors: list[str] = []
-    for tool in tools:
-        # Clean dest_dir between fallback attempts
-        for entry in list(os.scandir(dest_dir)):
-            if entry.is_dir():
-                shutil.rmtree(entry.path, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    os.remove(entry.path)
-        if tool in ("7z", "7zz"):
-            cmd = [tool, "x", "-y", "-bd", "-p-", f"-o{dest_dir}", archive_path]
-        elif tool == "unrar":
-            cmd = ["unrar", "x", "-y", "-idq", "-p-", archive_path, dest_dir + os.sep]
-        else:
-            cmd = ["bsdtar", "-xf", archive_path, "-C", dest_dir]
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=600,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            errors.append(f"{tool}: timed out after 600s")
-            continue
-        if proc.returncode == 0:
-            return True, ""
-        err = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-        errors.append(f"{tool}: {err[-1] if err else f'exit {proc.returncode}'}")
-
-    return False, "; ".join(errors)
-
-
-def _pack_dir_to_cbz(
-    src_dir: str,
-    tmp_cbz: str,
-    xml_bytes: bytes,
-    *,
-    compression: int = zipfile.ZIP_STORED,
-) -> int:
-    """Packs all files in src_dir verbatim into tmp_cbz with ComicInfo.xml at root. Returns media count."""
-    file_entries: list[tuple[str, str]] = []
-    media_count = 0
-    for root, _, files in os.walk(src_dir):
-        for fn in files:
-            if fn.lower() == "comicinfo.xml":
-                continue
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, src_dir).replace("\\", "/")
-            file_entries.append((full, rel))
-            if os.path.splitext(fn)[1].lower() in (IMAGE_EXTS | VIDEO_EXTS):
-                media_count += 1
-
-    file_entries.sort(key=lambda pair: natural_path_key(pair[1]))
-    with zipfile.ZipFile(tmp_cbz, "w", compression=compression, allowZip64=True) as zf:
-        for full, rel in file_entries:
-            zf.write(full, arcname=rel)
-        zf.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
-    return media_count
-
-
-def _stage_zip_replace_xml(src_real: str, tmp_cbz: str, xml_bytes: bytes) -> None:
-    """Rewrites src_real to tmp_cbz replacing any existing ComicInfo.xml."""
-    with (
-        zipfile.ZipFile(src_real, "r") as zin,
-        zipfile.ZipFile(tmp_cbz, "w", allowZip64=True) as zout,
-    ):
-        for zi in zin.infolist():
-            if zi.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() == "comicinfo.xml":
-                continue
-            clean_zi = zipfile.ZipInfo(filename=zi.filename, date_time=_safe_zip_dt(zi.date_time))
-            clean_zi.compress_type = zi.compress_type
-            clean_zi.external_attr = zi.external_attr
-            clean_zi.comment = zi.comment
-            zout.writestr(clean_zi, zin.read(zi.filename))
-        zout.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
-
-
-def _append_comicinfo_inplace(src_real: str, xml_bytes: bytes) -> None:
-    """Appends ComicInfo.xml directly to the ZIP tail with central-directory rollback on error."""
-    orig_size = os.path.getsize(src_real)
-    with zipfile.ZipFile(src_real, "r") as zf:
-        start_dir = getattr(zf, "start_dir", None)
-    if not isinstance(start_dir, int) or not (0 <= start_dir <= orig_size):
-        raise RuntimeError("Could not determine ZIP central-directory offset")
-
-    with open(src_real, "rb") as f:
-        f.seek(start_dir)
-        saved_tail = f.read()
-
-    try:
-        with zipfile.ZipFile(src_real, "a", allowZip64=True) as zf:
-            zf.writestr("ComicInfo.xml", xml_bytes, compress_type=zipfile.ZIP_DEFLATED)
-        ok_v, err_v = _verify_cbz(src_real, check_crc=False)
-        if not ok_v:
-            raise RuntimeError(f"verify failed: {err_v}")
-    except Exception:
-        with contextlib.suppress(OSError), open(src_real, "r+b") as f:
-            f.seek(start_dir)
-            f.write(saved_tail)
-            f.truncate(orig_size)
-        raise
 
 
 def _discover_completed(
@@ -610,35 +279,6 @@ def _discover_completed(
     return items
 
 
-def _classify_item(abs_path: str, is_dir: bool) -> tuple[str, list[str]]:
-    """
-    Returns (kind, sub_archives):
-      - 'zip'          : single .zip / .cbz
-      - 'archive'      : single .7z / .cb7 / .rar / .cbr
-      - 'dir_flat'     : loose folder without sub-archives
-      - 'dir_multi'    : folder containing 1+ sub-archives (split into multi-volume .cbz series)
-      - 'unsupported'  : single non-archive file
-    """
-    if not is_dir:
-        ext = os.path.splitext(abs_path)[1].lower()
-        if ext in ZIP_EXTS or ext in ARCHIVE_EXTS:
-            return ("zip", []) if zipfile.is_zipfile(abs_path) else ("archive", [])
-        return "unsupported", []
-
-    sub_archives: list[str] = []
-    for root, _, files in os.walk(abs_path):
-        for fn in files:
-            if fn.startswith(".") or fn.endswith((".aria2", ".tmp")):
-                continue
-            ext = os.path.splitext(fn)[1].lower()
-            if ext in ALL_ARCHIVE_EXTS:
-                sub_archives.append(os.path.join(root, fn))
-    sub_archives.sort(key=natural_path_key)
-    if sub_archives:
-        return "dir_multi", sub_archives
-    return "dir_flat", []
-
-
 def _resolve_metadata_batch(
     providers: list[Any], config: dict[str, Any], disk_items: list[DiskItem]
 ) -> dict[str, MetadataRecord]:
@@ -684,101 +324,125 @@ def _resolve_metadata_batch(
     return records
 
 
-def _check_replace_target(orig_path: str, real_src: str, real_dst: str) -> tuple[bool, str]:
-    """Validates that replacing/renaming to real_dst will not overwrite an unrelated file or symlink."""
-    same_target = os.path.abspath(real_src) == os.path.abspath(real_dst)
-    if not same_target and os.path.lexists(real_dst):
-        raise FileExistsError(f"Refusing to overwrite existing destination: {real_dst}")
-
-    new_link = ""
-    if os.path.islink(orig_path):
-        new_link = os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
-        if new_link != orig_path and os.path.lexists(new_link):
-            raise FileExistsError(f"Refusing to overwrite existing symlink: {new_link}")
-    return same_target, new_link
-
-
-def _finalize_inplace_rename(orig_path: str, real_src: str, real_dst: str) -> str:
-    """Renames real_src -> real_dst in place and updates symlink if orig_path was a symlink."""
-    same_target, new_link = _check_replace_target(orig_path, real_src, real_dst)
-    if not same_target:
-        os.rename(real_src, real_dst)
-
-    if os.path.islink(orig_path):
-        if new_link != orig_path:
-            os.symlink(real_dst, new_link)
-            os.remove(orig_path)
-            return new_link
-        return orig_path
-
-    return os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
-
-
-def _finalize_atomic_replace(
-    orig_path: str, real_src: str, tmp_cbz: str, real_dst: str, *, is_orig_dir: bool
-) -> str:
-    """
-    Atomically moves tmp_cbz -> real_dst, removes original if path changed,
-    and updates individual file symlink if orig_path itself was a symlink.
-    Returns the new logical path.
-    """
-    same_target, new_link = _check_replace_target(orig_path, real_src, real_dst)
-    os.replace(tmp_cbz, real_dst)
-    if not same_target:
-        if is_orig_dir:
-            shutil.rmtree(real_src)
-        else:
-            with contextlib.suppress(OSError):
-                os.remove(real_src)
-
-    if os.path.islink(orig_path):
-        if new_link != orig_path:
-            os.symlink(real_dst, new_link)
-            os.remove(orig_path)
-            return new_link
-        return orig_path
-
-    return os.path.join(os.path.dirname(orig_path), os.path.basename(real_dst))
-
-
-def _package_zip_file(
-    orig_path: str,
-    real_src: str,
-    real_dst: str,
-    tmp_cbz: str,
-    xml_bytes: bytes,
+def _package_dir_multi(
+    sub_arcs: list[str],
+    rec: MetadataRecord,
+    stem: str,
     *,
     zip_mode: str,
     repack_comp: int,
     verify_crc: bool,
     force: bool,
+    scratch_root: str | None,
+) -> None:
+    """Converts every sub-archive inside a multi-volume folder into a numbered .cbz."""
+    vol_count = len(sub_arcs)
+    for v_idx, sub_p in enumerate(sub_arcs, 1):
+        sub_real = os.path.realpath(sub_p)
+        sub_stem = os.path.splitext(os.path.basename(sub_real))[0]
+        sub_dst = os.path.join(os.path.dirname(sub_real), f"{sub_stem}.cbz")
+        if not force and sub_real.lower().endswith(".cbz") and has_comicinfo(sub_real):
+            continue
+        tmp_cbz = f"{sub_dst}.pandashelf.{os.getpid()}.tmp"
+        try:
+            if zipfile.is_zipfile(sub_real):
+                vol_pages = count_zip_media(sub_real)
+                xml_b = build_comicinfo_xml(
+                    rec,
+                    fallback_title=stem,
+                    volume=str(v_idx),
+                    number=str(v_idx),
+                    count=vol_count,
+                    page_count_override=vol_pages,
+                )
+                package_zip_file(
+                    sub_p,
+                    sub_real,
+                    sub_dst,
+                    tmp_cbz,
+                    xml_b,
+                    zip_mode=zip_mode,
+                    repack_comp=repack_comp,
+                    verify_crc=verify_crc,
+                    force=force,
+                )
+            else:
+                with tempfile.TemporaryDirectory(prefix="ps_pkg_", dir=scratch_root) as td:
+                    ok_ex, err_ex = extract_archive_to_dir(sub_real, td)
+                    if not ok_ex:
+                        raise RuntimeError(f"extract failed: {err_ex}")
+                    vol_pages = count_dir_media(td)
+                    xml_b = build_comicinfo_xml(
+                        rec,
+                        fallback_title=stem,
+                        volume=str(v_idx),
+                        number=str(v_idx),
+                        count=vol_count,
+                        page_count_override=vol_pages,
+                    )
+                    pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
+                ok_v, err_v = verify_cbz(tmp_cbz, check_crc=verify_crc)
+                if not ok_v:
+                    raise RuntimeError(f"verify failed: {err_v}")
+                finalize_atomic_replace(sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_cbz)
+
+
+def _package_single_payload(
+    kind: str,
+    abs_p: str,
+    real_src: str,
+    is_dir: bool,
+    rec: MetadataRecord,
+    stem: str,
+    *,
+    zip_mode: str,
+    repack_comp: int,
+    verify_crc: bool,
+    force: bool,
+    scratch_root: str | None,
 ) -> str:
-    """Packages a .zip/.cbz via fast in-place tail append (default) or full repack."""
-    _check_replace_target(orig_path, real_src, real_dst)
+    """Packages a single zip, archive, or flat folder into one .cbz and returns its logical path."""
+    real_dst = os.path.join(os.path.dirname(real_src), f"{stem}.cbz")
+    tmp_cbz = f"{real_dst}.pandashelf.{os.getpid()}.tmp"
+    try:
+        if kind == "zip":
+            pg = count_zip_media(real_src) or rec.page_count
+            xml_b = build_comicinfo_xml(rec, fallback_title=stem, page_count_override=pg)
+            return package_zip_file(
+                abs_p,
+                real_src,
+                real_dst,
+                tmp_cbz,
+                xml_b,
+                zip_mode=zip_mode,
+                repack_comp=repack_comp,
+                verify_crc=verify_crc,
+                force=force,
+            )
 
-    if zip_mode == "repack" or _has_legacy_non_ascii_names(real_src):
-        _repack_zip(real_src, tmp_cbz, xml_bytes, compression=repack_comp)
-        ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
+        if kind == "archive":
+            with tempfile.TemporaryDirectory(prefix="ps_pkg_", dir=scratch_root) as td:
+                ok_ex, err_ex = extract_archive_to_dir(real_src, td)
+                if not ok_ex:
+                    raise RuntimeError(f"extract failed: {err_ex}")
+                pg = count_dir_media(td) or rec.page_count
+                xml_b = build_comicinfo_xml(rec, fallback_title=stem, page_count_override=pg)
+                pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
+        elif kind == "dir_flat":
+            pg = count_dir_media(real_src) or rec.page_count
+            xml_b = build_comicinfo_xml(rec, fallback_title=stem, page_count_override=pg)
+            pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
+
+        ok_v, err_v = verify_cbz(tmp_cbz, check_crc=verify_crc)
         if not ok_v:
             raise RuntimeError(f"verify failed: {err_v}")
-        return _finalize_atomic_replace(orig_path, real_src, tmp_cbz, real_dst, is_orig_dir=False)
-
-    has_xml = _has_comicinfo(real_src)
-    if not has_xml:
-        _append_comicinfo_inplace(real_src, xml_bytes)
-        return _finalize_inplace_rename(orig_path, real_src, real_dst)
-    if not force:
-        ok_v, err_v = _verify_cbz(real_src, check_crc=False)
-        if not ok_v:
-            raise RuntimeError(f"verify failed: {err_v}")
-        return _finalize_inplace_rename(orig_path, real_src, real_dst)
-
-    # Force-replace existing ComicInfo.xml via staged rewrite
-    _stage_zip_replace_xml(real_src, tmp_cbz, xml_bytes)
-    ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-    if not ok_v:
-        raise RuntimeError(f"verify failed: {err_v}")
-    return _finalize_atomic_replace(orig_path, real_src, tmp_cbz, real_dst, is_orig_dir=False)
+        return finalize_atomic_replace(abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=is_dir)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_cbz)
 
 
 def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
@@ -802,12 +466,14 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
     )
 
     lconn = init_ledger_db(paths.ledger_db)
+    lconn.row_factory = sqlite3.Row
     pconn = init_pipeline_db(paths.pipeline_db)
+    pconn.row_factory = sqlite3.Row
     local_conn: sqlite3.Connection | None = None
 
     try:
         already_packaged = {
-            str(r[0]).replace("\\", "/")
+            str(r["final_path"]).replace("\\", "/")
             for r in lconn.execute("SELECT final_path FROM acquired WHERE packaged = 1;")
         }
 
@@ -821,7 +487,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             if not args.force and it["rel_path"] in already_packaged:
                 skipped_pkg += 1
                 continue
-            kind, sub_arcs = _classify_item(it["abs_path"], it["is_dir"])
+            kind, sub_arcs = classify_item(it["abs_path"], it["is_dir"])
             if kind == "unsupported":
                 ext = os.path.splitext(it["abs_path"])[1].lower()
                 if ext not in BOOK_EXTS and invalid_action == "quarantine":
@@ -833,7 +499,7 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 not args.force
                 and kind == "zip"
                 and it["name"].lower().endswith(".cbz")
-                and _has_comicinfo(it["abs_path"])
+                and has_comicinfo(it["abs_path"])
             ):
                 skipped_pkg += 1
                 continue
@@ -1014,70 +680,16 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
 
                 try:
                     if kind == "dir_multi":
-                        # Convert each sub-archive into a volume .cbz inside the same series folder
-                        vol_count = len(sub_arcs)
-                        for v_idx, sub_p in enumerate(sub_arcs, 1):
-                            sub_real = os.path.realpath(sub_p)
-                            sub_stem = os.path.splitext(os.path.basename(sub_real))[0]
-                            sub_dst = os.path.join(os.path.dirname(sub_real), f"{sub_stem}.cbz")
-                            if (
-                                not args.force
-                                and sub_real.lower().endswith(".cbz")
-                                and _has_comicinfo(sub_real)
-                            ):
-                                continue
-                            tmp_cbz = f"{sub_dst}.pandashelf.{os.getpid()}.tmp"
-                            try:
-                                if zipfile.is_zipfile(sub_real):
-                                    vol_pages = _count_zip_media(sub_real)
-                                    xml_b = build_comicinfo_xml(
-                                        rec,
-                                        fallback_title=stem,
-                                        volume=str(v_idx),
-                                        number=str(v_idx),
-                                        count=vol_count,
-                                        page_count_override=vol_pages,
-                                    )
-                                    _package_zip_file(
-                                        sub_p,
-                                        sub_real,
-                                        sub_dst,
-                                        tmp_cbz,
-                                        xml_b,
-                                        zip_mode=zip_mode,
-                                        repack_comp=repack_comp,
-                                        verify_crc=verify_crc,
-                                        force=args.force,
-                                    )
-                                else:
-                                    with tempfile.TemporaryDirectory(
-                                        prefix="ps_pkg_", dir=scratch_root
-                                    ) as td:
-                                        ok_ex, err_ex = _extract_archive_to_dir(sub_real, td)
-                                        if not ok_ex:
-                                            raise RuntimeError(f"extract failed: {err_ex}")
-                                        vol_pages = _count_dir_media(td)
-                                        xml_b = build_comicinfo_xml(
-                                            rec,
-                                            fallback_title=stem,
-                                            volume=str(v_idx),
-                                            number=str(v_idx),
-                                            count=vol_count,
-                                            page_count_override=vol_pages,
-                                        )
-                                        _pack_dir_to_cbz(
-                                            td, tmp_cbz, xml_b, compression=repack_comp
-                                        )
-                                    ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-                                    if not ok_v:
-                                        raise RuntimeError(f"verify failed: {err_v}")
-                                    _finalize_atomic_replace(
-                                        sub_p, sub_real, tmp_cbz, sub_dst, is_orig_dir=False
-                                    )
-                            finally:
-                                with contextlib.suppress(OSError):
-                                    os.remove(tmp_cbz)
-
+                        _package_dir_multi(
+                            sub_arcs,
+                            rec,
+                            stem,
+                            zip_mode=zip_mode,
+                            repack_comp=repack_comp,
+                            verify_crc=verify_crc,
+                            force=args.force,
+                            scratch_root=scratch_root,
+                        )
                         new_fp, _ = compute_fingerprint(abs_p, True)
                         _mark_ledger_packaged(
                             lconn,
@@ -1093,75 +705,37 @@ def run_package(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         stats["dir_multi"] += 1
                         continue
 
-                    # Single-archive or flat-folder -> single .cbz
-                    real_dst = os.path.join(os.path.dirname(real_src), f"{stem}.cbz")
-                    tmp_cbz = f"{real_dst}.pandashelf.{os.getpid()}.tmp"
-
-                    try:
-                        if kind == "zip":
-                            pg = _count_zip_media(real_src) or rec.page_count
-                            xml_b = build_comicinfo_xml(
-                                rec, fallback_title=stem, page_count_override=pg
-                            )
-                            new_logical = _package_zip_file(
-                                abs_p,
-                                real_src,
-                                real_dst,
-                                tmp_cbz,
-                                xml_b,
-                                zip_mode=zip_mode,
-                                repack_comp=repack_comp,
-                                verify_crc=verify_crc,
-                                force=args.force,
-                            )
-                        else:
-                            if kind == "archive":
-                                with tempfile.TemporaryDirectory(
-                                    prefix="ps_pkg_", dir=scratch_root
-                                ) as td:
-                                    ok_ex, err_ex = _extract_archive_to_dir(real_src, td)
-                                    if not ok_ex:
-                                        raise RuntimeError(f"extract failed: {err_ex}")
-                                    pg = _count_dir_media(td) or rec.page_count
-                                    xml_b = build_comicinfo_xml(
-                                        rec, fallback_title=stem, page_count_override=pg
-                                    )
-                                    _pack_dir_to_cbz(td, tmp_cbz, xml_b, compression=repack_comp)
-                            elif kind == "dir_flat":
-                                pg = _count_dir_media(real_src) or rec.page_count
-                                xml_b = build_comicinfo_xml(
-                                    rec, fallback_title=stem, page_count_override=pg
-                                )
-                                _pack_dir_to_cbz(real_src, tmp_cbz, xml_b, compression=repack_comp)
-
-                            ok_v, err_v = _verify_cbz(tmp_cbz, check_crc=verify_crc)
-                            if not ok_v:
-                                raise RuntimeError(f"verify failed: {err_v}")
-
-                            new_logical = _finalize_atomic_replace(
-                                abs_p, real_src, tmp_cbz, real_dst, is_orig_dir=it["is_dir"]
-                            )
-                        new_rel = make_library_rel_path(new_logical, paths, comp_lib)
-                        new_fp, new_sz = compute_fingerprint(new_logical, False)
-                        _mark_ledger_packaged(
-                            lconn,
-                            row_id=ledger_row_id,
-                            old_rel=rel,
-                            new_rel=new_rel,
-                            new_fp=new_fp,
-                            package_format="cbz",
-                        )
-                        _sync_local_db_packaged_file(
-                            local_conn, rel, new_rel, new_logical, new_fp, new_sz
-                        )
-                        pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
-                        pconn.commit()
-                        stats[kind] += 1
-                        if args.verbose:
-                            print(f"    -> {new_rel} ({fmt_bytes(new_sz)})")
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.remove(tmp_cbz)
+                    new_logical = _package_single_payload(
+                        kind,
+                        abs_p,
+                        real_src,
+                        it["is_dir"],
+                        rec,
+                        stem,
+                        zip_mode=zip_mode,
+                        repack_comp=repack_comp,
+                        verify_crc=verify_crc,
+                        force=args.force,
+                        scratch_root=scratch_root,
+                    )
+                    new_rel = make_library_rel_path(new_logical, paths, comp_lib)
+                    new_fp, new_sz = compute_fingerprint(new_logical, False)
+                    _mark_ledger_packaged(
+                        lconn,
+                        row_id=ledger_row_id,
+                        old_rel=rel,
+                        new_rel=new_rel,
+                        new_fp=new_fp,
+                        package_format="cbz",
+                    )
+                    _sync_local_db_packaged_file(
+                        local_conn, rel, new_rel, new_logical, new_fp, new_sz
+                    )
+                    pconn.execute("DELETE FROM package_jobs WHERE rel_path = ?;", (rel,))
+                    pconn.commit()
+                    stats[kind] += 1
+                    if args.verbose:
+                        print(f"    -> {new_rel} ({fmt_bytes(new_sz)})")
 
                 except Exception as exc:
                     stats["failed"] += 1

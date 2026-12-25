@@ -1,71 +1,35 @@
-"""Resumable, rate-limited E-Hentai / ExHentai search discovery into a standalone SQLite DB."""
+"""Resumable, rate-limited E-Hentai / ExHentai discovery runner and gdata enrichment."""
 
 import contextlib
-import hashlib
 import html
 import json
 import os
 import random
-import re
 import signal
 import sqlite3
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections import defaultdict
 from typing import Any
 
 from core.config import TAG_COLS, AppPaths
 from core.database import open_master_ro
+from pipeline.discover_parse import (
+    USER_AGENT,
+    DiscoverAbortError,
+    build_cookie_header,
+    build_search_url,
+    compile_filter_jobs,
+    compute_f_cats,
+    fetch_search_page,
+    make_query_key,
+    parse_search_html,
+)
 from pipeline.state_db import open_wal_db
 
 API_URL = "https://api.e-hentai.org/api.php"
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
-
-# E-Hentai f_cats bitmask excludes categories whose bit is set
-EH_CATEGORY_BITS: dict[str, int] = {
-    "misc": 1,
-    "doujinshi": 2,
-    "manga": 4,
-    "artist cg": 8,
-    "game cg": 16,
-    "image set": 32,
-    "cosplay": 64,
-    "asian porn": 128,
-    "non-h": 256,
-    "western": 512,
-}
-ALL_CATS_MASK = sum(EH_CATEGORY_BITS.values())  # 1023
-
-GALLERY_LINK_RE = re.compile(
-    r"https?://(?:e-hentai|exhentai)\.org/g/(\d+)/([0-9a-fA-F]{10})/?",
-    re.IGNORECASE,
-)
-NEXT_LINK_RE_1 = re.compile(
-    r"""<a\b[^>]*\bid=["'](?:u|d)next["'][^>]*\bhref=["']([^"']+)["']""",
-    re.IGNORECASE,
-)
-NEXT_LINK_RE_2 = re.compile(
-    r"""<a\b[^>]*\bhref=["']([^"']+)["'][^>]*\bid=["'](?:u|d)next["']""",
-    re.IGNORECASE,
-)
-
-BAN_MARKERS = (
-    "your ip address has been temporarily banned",
-    "ip address has been temporarily banned",
-    "excessive pageloads",
-    "you are opening pages too fast",
-    "ban expires in",
-    "this ip address has been banned",
-)
-
 TAG_COL_SET = set(TAG_COLS)
-MAX_EH_SEARCH_LEN = 190
-
-
-class DiscoverAbortError(RuntimeError):
-    """Raised when the remote site signals a ban, Sad Panda, or auth failure."""
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -93,6 +57,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 def _init_discover_db(db_path: str) -> sqlite3.Connection:
     """Initializes a db-merge-compatible discovery DB with resumable query cursors."""
     conn = open_wal_db(db_path)
+    conn.row_factory = sqlite3.Row
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS gallery (
             gid INTEGER PRIMARY KEY NOT NULL, token TEXT, archiver_key TEXT, title TEXT,
@@ -161,342 +126,6 @@ def _init_discover_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def _compute_f_cats(config: dict[str, Any], dcfg: dict[str, Any], args: Any) -> int:
-    if args.all_categories:
-        return 0
-    if args.f_cats is not None:
-        return max(0, min(ALL_CATS_MASK, int(args.f_cats)))
-    cfg_fcats = dcfg.get("f_cats")
-    if isinstance(cfg_fcats, int) and cfg_fcats > 0:
-        return min(ALL_CATS_MASK, cfg_fcats)
-    if not bool(dcfg.get("use_filter_categories", True)):
-        return 0
-
-    inc = config.get("filters", {}).get("include_categories") or []
-    if not inc:
-        return 0
-    keep_mask = 0
-    for cat in inc:
-        bit = EH_CATEGORY_BITS.get(str(cat).strip().lower())
-        if bit:
-            keep_mask |= bit
-    if keep_mask == 0:
-        return 0
-    return ALL_CATS_MASK ^ keep_mask
-
-
-def _build_cookie_header(dcfg: dict[str, Any]) -> str:
-    env_raw = (
-        os.environ.get("PANDASHELF_EH_COOKIE")
-        or os.environ.get("EXH_COOKIE")
-        or os.environ.get("EH_COOKIE")
-        or ""
-    ).strip()
-    if env_raw:
-        return env_raw
-
-    cfg_raw = str(dcfg.get("cookie") or "").strip()
-    if cfg_raw:
-        return cfg_raw
-
-    parts: list[str] = []
-    for key, env_key in (
-        ("ipb_member_id", "EH_IPB_MEMBER_ID"),
-        ("ipb_pass_hash", "EH_IPB_PASS_HASH"),
-        ("igneous", "EH_IGNEOUS"),
-        ("sk", "EH_SK"),
-    ):
-        val = (os.environ.get(env_key) or str(dcfg.get(key) or "")).strip()
-        if val:
-            parts.append(f"{key}={val}")
-    return "; ".join(parts)
-
-
-def _norm_ordered_list(raw: Any) -> list[str]:
-    if not raw:
-        return []
-    items = [raw] if isinstance(raw, str) else list(raw)
-    seen: set[str] = set()
-    out: list[str] = []
-    for x in items:
-        s = str(x).strip().lower()
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
-    return out
-
-
-def _norm_ordered_langs(raw: Any) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for tok in _norm_ordered_list(raw):
-        full = tok if tok.startswith("language:") else f"language:{tok}"
-        if full not in seen:
-            seen.add(full)
-            out.append(full)
-    return out
-
-
-def _format_eh_tag(token: str, prefix: str = "") -> str:
-    s = token.strip().lower()
-    if ":" in s:
-        ns, val = s.split(":", 1)
-        ns = ns.strip()
-        val = val.strip().replace('"', "")
-        if any(ch.isspace() for ch in val):
-            return f'{prefix}{ns}:"{val}$"'
-        return f"{prefix}{ns}:{val}$"
-    val = s.replace('"', "")
-    if any(ch.isspace() for ch in val):
-        return f'{prefix}"{val}$"'
-    return f"{prefix}{val}$"
-
-
-def _cats_to_fcats(keep_cats: set[str]) -> int:
-    if not keep_cats or keep_cats >= set(EH_CATEGORY_BITS):
-        return 0
-    keep_mask = 0
-    for cat in keep_cats:
-        keep_mask |= EH_CATEGORY_BITS.get(cat, 0)
-    return ALL_CATS_MASK ^ keep_mask if keep_mask else 0
-
-
-def _build_queries_from_rule(
-    req_all: list[str],
-    req_any: list[str],
-    req_lang: list[str],
-    exc_any: list[str],
-    max_len: int = MAX_EH_SEARCH_LEN,
-) -> list[tuple[str, int]]:
-    """Compiles one filter rule into (f_search_string, omitted_exclude_count) tuples."""
-    base_req = [_format_eh_tag(t) for t in sorted(req_all)]
-    variants: list[list[str]] = []
-
-    if len(req_any) > 1 and len(req_lang) > 1:
-        # E-Hentai supports only one '~' OR-group per query; expand the smaller list
-        if len(req_lang) <= len(req_any):
-            or_terms = [_format_eh_tag(t, "~") for t in sorted(req_any)]
-            for lg in sorted(req_lang):
-                variants.append([*base_req, _format_eh_tag(lg), *or_terms])
-        else:
-            or_terms = [_format_eh_tag(lg, "~") for lg in sorted(req_lang)]
-            for t in sorted(req_any):
-                variants.append([*base_req, _format_eh_tag(t), *or_terms])
-    else:
-        terms = list(base_req)
-        if len(req_lang) == 1:
-            terms.append(_format_eh_tag(req_lang[0]))
-        elif len(req_lang) > 1:
-            terms.extend(_format_eh_tag(lg, "~") for lg in sorted(req_lang))
-
-        if len(req_any) == 1:
-            terms.append(_format_eh_tag(req_any[0]))
-        elif len(req_any) > 1:
-            terms.extend(_format_eh_tag(t, "~") for t in sorted(req_any))
-        variants.append(terms)
-
-    compiled: list[tuple[str, int]] = []
-    for raw_terms in variants:
-        dedup_terms: list[str] = []
-        seen_t: set[str] = set()
-        for t in raw_terms:
-            if t not in seen_t:
-                seen_t.add(t)
-                dedup_terms.append(t)
-
-        q = " ".join(dedup_terms)
-        omitted = 0
-        for exc in exc_any:
-            if ":" not in exc and len(exc) < 3:
-                omitted += 1
-                continue
-            neg_tok = _format_eh_tag(exc, "-")
-            cand = f"{q} {neg_tok}" if q else neg_tok
-            if len(cand) <= max_len:
-                q = cand
-            else:
-                omitted += 1
-        compiled.append((q, omitted))
-
-    return compiled
-
-
-def _compile_filter_jobs(
-    config: dict[str, Any], dcfg: dict[str, Any], args: Any
-) -> list[tuple[str, str, int, int]]:
-    """
-    Compiles [filters] + [filters.categories.*] into deterministic
-    (label, query_text, f_cats, omitted_excludes) jobs.
-    """
-    fcfg = config.get("filters") or {}
-    if not isinstance(fcfg, dict):
-        return []
-
-    raw_inc = _norm_ordered_list(fcfg.get("include_categories"))
-    raw_cats_cfg = fcfg.get("categories") if isinstance(fcfg.get("categories"), dict) else {}
-    cat_overrides = {
-        str(k).strip().lower(): v for k, v in raw_cats_cfg.items() if isinstance(v, dict)
-    }
-
-    def _extract_rule(raw: dict[str, Any]) -> tuple[list[str], list[str], list[str], list[str]]:
-        return (
-            _norm_ordered_list(raw.get("required_all_tags")),
-            _norm_ordered_list(raw.get("required_any_tags")),
-            _norm_ordered_langs(raw.get("require_any_language")),
-            _norm_ordered_list(raw.get("exclude_any_tags", raw.get("exclude_tags"))),
-        )
-
-    global_rule = _extract_rule(fcfg)
-    has_any_rule = bool(raw_inc or cat_overrides or any(global_rule))
-    if not has_any_rule:
-        return []
-
-    # Explicit --f-cats / --all-categories overrides category splitting
-    if args.f_cats is not None or args.all_categories:
-        forced_fcats = _compute_f_cats(config, dcfg, args)
-        return [
-            ("filters", q, forced_fcats, omitted)
-            for q, omitted in _build_queries_from_rule(*global_rule)
-        ]
-
-    target_cats = (
-        {c for c in raw_inc if c in EH_CATEGORY_BITS} if raw_inc else set(EH_CATEGORY_BITS)
-    )
-    if not target_cats:
-        target_cats = set(EH_CATEGORY_BITS)
-
-    grouped: dict[
-        tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]],
-        tuple[set[str], tuple[list[str], list[str], list[str], list[str]]],
-    ] = {}
-
-    for cat in sorted(target_cats):
-        merged = dict(fcfg)
-        ov = cat_overrides.get(cat)
-        if ov:
-            for k, v in ov.items():
-                if k == "exclude_tags" and "exclude_any_tags" not in ov:
-                    merged["exclude_any_tags"] = v
-                else:
-                    merged[k] = v
-        rule = _extract_rule(merged)
-        sig = (
-            tuple(sorted(rule[0])),
-            tuple(sorted(rule[1])),
-            tuple(sorted(rule[2])),
-            tuple(rule[3]),
-        )
-        if sig not in grouped:
-            grouped[sig] = (set(), rule)
-        grouped[sig][0].add(cat)
-
-    jobs: list[tuple[str, str, int, int]] = []
-    for cats_in_group, rule in grouped.values():
-        g_fcats = _cats_to_fcats(cats_in_group)
-        if cats_in_group >= set(EH_CATEGORY_BITS):
-            label = "filters:all"
-        else:
-            label = "filters:" + ",".join(sorted(cats_in_group))
-        for q, omitted in _build_queries_from_rule(*rule):
-            jobs.append((label, q, g_fcats, omitted))
-    return jobs
-
-
-def _make_query_key(site: str, query_text: str, f_cats: int, only_torrents: bool) -> str:
-    raw = f"{site}|{query_text.strip()}|{f_cats}|{int(only_torrents)}"
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
-
-
-def _build_search_url(
-    site: str,
-    query_text: str,
-    *,
-    f_cats: int,
-    only_torrents: bool,
-    next_cursor: str = "",
-) -> str:
-    host = "exhentai.org" if site == "exhentai" else "e-hentai.org"
-    params: list[tuple[str, str]] = []
-    if next_cursor:
-        params.append(("next", next_cursor))
-    if f_cats > 0:
-        params.append(("f_cats", str(f_cats)))
-    if query_text.strip():
-        params.append(("f_search", query_text.strip()))
-    if only_torrents:
-        params.append(("advsearch", "1"))
-        params.append(("f_sto", "on"))
-    qs = urllib.parse.urlencode(params)
-    return f"https://{host}/?{qs}" if qs else f"https://{host}/"
-
-
-def _fetch_search_page(url: str, cookie_header: str, site: str) -> str:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.8",
-    }
-    if cookie_header:
-        headers["Cookie"] = cookie_header
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
-            ctype = str(resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429, 503, 509):
-            raise DiscoverAbortError(
-                f"Site returned HTTP {exc.code} ({exc.reason}) — aborting to protect IP."
-            ) from exc
-        raise RuntimeError(f"HTTP {exc.code}: {exc.reason}") from exc
-
-    if not raw or (ctype and "html" not in ctype and "text" not in ctype):
-        if site == "exhentai":
-            raise DiscoverAbortError(
-                "ExHentai returned Sad Panda or non-HTML content — verify ipb_member_id, "
-                "ipb_pass_hash, and igneous cookies."
-            )
-        raise DiscoverAbortError(
-            f"Unexpected non-HTML response (Content-Type: {ctype or 'empty'})."
-        )
-
-    text = raw.decode("utf-8", errors="replace")
-    low = text.lower()
-    for marker in BAN_MARKERS:
-        if marker in low:
-            raise DiscoverAbortError(
-                f"Detected rate-limit/ban notice ('{marker}') — aborting cleanly."
-            )
-    if site == "exhentai" and len(text) < 500 and "<html" not in low:
-        raise DiscoverAbortError(
-            "ExHentai returned empty/minimal page — check authentication cookies."
-        )
-    return text
-
-
-def _parse_search_html(page_html: str) -> tuple[list[tuple[int, str]], str]:
-    """Returns (ordered unique [(gid, token), ...], next_cursor_or_empty)."""
-    found: list[tuple[int, str]] = []
-    seen: set[int] = set()
-    for m in GALLERY_LINK_RE.finditer(page_html):
-        gid = int(m.group(1))
-        tok = m.group(2).lower()
-        if gid not in seen:
-            seen.add(gid)
-            found.append((gid, tok))
-
-    next_cursor = ""
-    m_next = NEXT_LINK_RE_1.search(page_html) or NEXT_LINK_RE_2.search(page_html)
-    if m_next:
-        href = html.unescape(m_next.group(1))
-        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
-        vals = qs.get("next") or []
-        if vals:
-            next_cursor = vals[0].strip()
-
-    return found, next_cursor
-
-
 def _existing_gids(conn: sqlite3.Connection | None, gids: list[int]) -> set[int]:
     if conn is None or not gids:
         return set()
@@ -504,8 +133,8 @@ def _existing_gids(conn: sqlite3.Connection | None, gids: list[int]) -> set[int]
     for i in range(0, len(gids), 900):
         chunk = gids[i : i + 900]
         qm = ",".join("?" for _ in chunk)
-        for (g,) in conn.execute(f"SELECT gid FROM gallery WHERE gid IN ({qm});", chunk):
-            out.add(int(g))
+        for row in conn.execute(f"SELECT gid FROM gallery WHERE gid IN ({qm});", chunk):
+            out.add(int(row["gid"]))
     return out
 
 
@@ -651,7 +280,7 @@ def _upsert_gdata_gallery(cur: sqlite3.Cursor, g: dict[str, Any]) -> int:
         if trow:
             cur.execute(
                 "INSERT OR IGNORE INTO gid_tid (gid, tid) VALUES (?, ?);",
-                (gid, int(trow[0])),
+                (gid, int(trow["id"])),
             )
 
     tor_added = 0
@@ -706,7 +335,7 @@ def _enrich_pending_candidates(
     for i in range(0, len(rows), 25):
         if stop_check():
             break
-        chunk = [(int(r[0]), str(r[1])) for r in rows[i : i + 25]]
+        chunk = [(int(r["gid"]), str(r["token"])) for r in rows[i : i + 25]]
         payload = json.dumps(
             {"method": "gdata", "gidlist": [[g, t] for g, t in chunk], "namespace": 1}
         ).encode("utf-8")
@@ -779,17 +408,17 @@ def _print_discover_status(db_path: str) -> None:
         return
     conn = open_master_ro(db_path)
     try:
-        g_cnt = int(conn.execute("SELECT COUNT(*) FROM gallery;").fetchone()[0])
-        t_cnt = int(conn.execute("SELECT COUNT(*) FROM torrent;").fetchone()[0])
+        g_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM gallery;").fetchone()["cnt"])
+        t_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM torrent;").fetchone()["cnt"])
         pend = int(
-            conn.execute("SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;").fetchone()[
-                0
-            ]
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM discover_candidates WHERE fetched = 0;"
+            ).fetchone()["cnt"]
         )
         errs = int(
-            conn.execute("SELECT COUNT(*) FROM discover_candidates WHERE fetched < 0;").fetchone()[
-                0
-            ]
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM discover_candidates WHERE fetched < 0;"
+            ).fetchone()["cnt"]
         )
         q_rows = conn.execute(
             """
@@ -812,23 +441,37 @@ def _print_discover_status(db_path: str) -> None:
         print("No saved query cursors yet.")
         return
     print("\nSaved query states:")
-    for site, qtxt, fcats, only_t, bdone, ncur, hw, low, pages, gfound in q_rows:
-        state = "caught-up" if bdone else (f"backfill next={ncur}" if ncur else "not-started")
+    for r in q_rows:
+        ncur = str(r["next_cursor"] or "")
+        state = (
+            "caught-up"
+            if r["backfill_done"]
+            else (f"backfill next={ncur}" if ncur else "not-started")
+        )
         extra = []
-        if fcats:
-            extra.append(f"f_cats={fcats}")
-        if only_t:
+        if r["f_cats"]:
+            extra.append(f"f_cats={r['f_cats']}")
+        if r["only_torrents"]:
             extra.append("torrents-only")
         tag = f" ({', '.join(extra)})" if extra else ""
-        print(f"  [{site}] {qtxt or '(all)'}{tag}")
-        print(f"      state={state} | pages={pages:,} | gids={gfound:,} | high={hw} | low={low}")
+        print(f"  [{r['site']}] {r['query_text'] or '(all)'}{tag}")
+        print(
+            f"      state={state} | pages={int(r['pages_fetched']):,} | "
+            f"gids={int(r['gids_found']):,} | high={r['high_water_gid']} | low={r['lowest_gid']}"
+        )
 
 
-def _read_query_state(
-    conn: sqlite3.Connection | None, qkey: str
-) -> tuple[str, int, int, bool, int, int]:
+def _read_query_state(conn: sqlite3.Connection | None, qkey: str) -> dict[str, Any]:
+    default: dict[str, Any] = {
+        "next_cursor": "",
+        "high_water_gid": 0,
+        "lowest_gid": 0,
+        "backfill_done": False,
+        "pages_fetched": 0,
+        "gids_found": 0,
+    }
     if conn is None:
-        return "", 0, 0, False, 0, 0
+        return default
     with contextlib.suppress(sqlite3.Error):
         qrow = conn.execute(
             """
@@ -839,15 +482,15 @@ def _read_query_state(
             (qkey,),
         ).fetchone()
         if qrow:
-            return (
-                str(qrow[0]),
-                int(qrow[1]),
-                int(qrow[2]),
-                bool(qrow[3]),
-                int(qrow[4]),
-                int(qrow[5]),
-            )
-    return "", 0, 0, False, 0, 0
+            return {
+                "next_cursor": str(qrow["next_cursor"] or ""),
+                "high_water_gid": int(qrow["high_water_gid"] or 0),
+                "lowest_gid": int(qrow["lowest_gid"] or 0),
+                "backfill_done": bool(qrow["backfill_done"]),
+                "pages_fetched": int(qrow["pages_fetched"] or 0),
+                "gids_found": int(qrow["gids_found"] or 0),
+            }
+    return default
 
 
 def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
@@ -865,11 +508,11 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         print(f"[ERROR] Invalid site '{site}'. Must be 'e-hentai' or 'exhentai'.")
         return
 
-    f_cats = _compute_f_cats(config, dcfg, args)
+    f_cats = compute_f_cats(config, dcfg, args)
     query_jobs: list[tuple[str, str, int, int]] = []  # (label, query_text, f_cats, omitted_exc)
 
     if args.from_filters:
-        query_jobs = _compile_filter_jobs(config, dcfg, args)
+        query_jobs = compile_filter_jobs(config, dcfg, args)
     elif args.query:
         query_jobs = [("cli", q.strip(), f_cats, 0) for q in args.query]
     else:
@@ -880,7 +523,7 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         if cfg_queries:
             query_jobs = [("config", q, f_cats, 0) for q in cfg_queries]
         elif not args.gdata_only:
-            query_jobs = _compile_filter_jobs(config, dcfg, args)
+            query_jobs = compile_filter_jobs(config, dcfg, args)
 
     if not query_jobs and not args.gdata_only:
         print(
@@ -889,13 +532,14 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         )
         return
 
-    cookie_header = _build_cookie_header(dcfg)
+    cookie_header = build_cookie_header(dcfg)
     if site == "exhentai" and not cookie_header and not args.gdata_only and not args.dry_run:
         print(
             "[ERROR] ExHentai requires cookies (ipb_member_id, ipb_pass_hash, igneous) "
             "in [discover] or env vars (EH_IPB_MEMBER_ID / EH_IPB_PASS_HASH / EH_IGNEOUS)."
         )
         return
+
     only_torrents = bool(args.only_torrents or dcfg.get("only_with_torrents", False))
     max_pages = (
         int(args.max_pages) if args.max_pages is not None else int(dcfg.get("max_pages", 25))
@@ -916,19 +560,19 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         ro_disc = open_master_ro(out_db) if os.path.isfile(out_db) else None
         try:
             for q_label, q_text, q_fcats, omitted_exc in query_jobs:
-                qkey = _make_query_key(site, q_text, q_fcats, only_torrents)
-                saved_cursor, _hw, _low, backfill_done, _pf, _gf = (
-                    ("", 0, 0, False, 0, 0)
+                qkey = make_query_key(site, q_text, q_fcats, only_torrents)
+                state = (
+                    _read_query_state(None, qkey)
                     if args.reset_cursor
                     else _read_query_state(ro_disc, qkey)
                 )
                 if args.from_top:
                     mode, cursor = "top_refresh", ""
-                elif backfill_done:
+                elif state["backfill_done"]:
                     mode, cursor = "incremental", ""
                 else:
-                    mode, cursor = "backfill", saved_cursor
-                first_url = _build_search_url(
+                    mode, cursor = "backfill", state["next_cursor"]
+                first_url = build_search_url(
                     site, q_text, f_cats=q_fcats, only_torrents=only_torrents, next_cursor=cursor
                 )
                 omit_note = (
@@ -982,8 +626,8 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         if not args.no_gdata:
             leftover = int(
                 dconn.execute(
-                    "SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;"
-                ).fetchone()[0]
+                    "SELECT COUNT(*) AS cnt FROM discover_candidates WHERE fetched = 0;"
+                ).fetchone()["cnt"]
             )
             if leftover > 0:
                 print(f"[*] Resuming {leftover:,} pending gdata candidates from previous run...")
@@ -999,25 +643,25 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
             if stop_requested:
                 break
 
-            qkey = _make_query_key(site, q_text, q_fcats, only_torrents)
+            qkey = make_query_key(site, q_text, q_fcats, only_torrents)
             if args.reset_cursor:
                 dconn.execute("DELETE FROM discover_queries WHERE query_key = ?;", (qkey,))
                 dconn.commit()
 
-            saved_cursor, high_water, lowest_gid, backfill_done, pages_fetched, gids_found = (
-                _read_query_state(dconn, qkey)
-            )
+            state = _read_query_state(dconn, qkey)
+            saved_cursor: str = state["next_cursor"]
+            high_water: int = state["high_water_gid"]
+            lowest_gid: int = state["lowest_gid"]
+            backfill_done: bool = state["backfill_done"]
+            pages_fetched: int = state["pages_fetched"]
+            gids_found: int = state["gids_found"]
 
-            # Decide starting cursor & mode
             if args.from_top:
-                mode = "top_refresh"
-                cursor = ""
+                mode, cursor = "top_refresh", ""
             elif backfill_done:
-                mode = "incremental"
-                cursor = ""
+                mode, cursor = "incremental", ""
             else:
-                mode = "backfill"
-                cursor = saved_cursor
+                mode, cursor = "backfill", saved_cursor
 
             omit_note = (
                 f" | {omitted_exc} exclude(s) deferred to local [filters]" if omitted_exc else ""
@@ -1040,15 +684,15 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                     )
                     break
 
-                url = _build_search_url(
+                url = build_search_url(
                     site,
                     q_text,
                     f_cats=q_fcats,
                     only_torrents=only_torrents,
                     next_cursor=cursor,
                 )
-                page_html = _fetch_search_page(url, cookie_header, site)
-                entries, next_cursor = _parse_search_html(page_html)
+                page_html = fetch_search_page(url, cookie_header, site)
+                entries, next_cursor = parse_search_html(page_html)
                 pages_this_q += 1
                 total_pages += 1
                 pages_fetched += 1
@@ -1070,7 +714,7 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                 in_eh = _existing_gids(eh_conn, page_gids)
                 in_disc = _existing_gids(dconn, page_gids)
                 existing_cand = {
-                    int(r[0])
+                    int(r["gid"])
                     for r in dconn.execute(
                         f"SELECT gid FROM discover_candidates WHERE gid IN ({','.join('?' for _ in page_gids)});",
                         page_gids,
@@ -1095,11 +739,11 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                         hit_boundary = True
                         break
 
-                    if mode == "backfill":
-                        is_known = gid in in_eh
-                    else:
-                        is_known = (gid in in_eh) or (gid in in_disc)
-
+                    is_known = (
+                        (gid in in_eh)
+                        if mode == "backfill"
+                        else ((gid in in_eh) or (gid in in_disc))
+                    )
                     if is_known and not args.ignore_known:
                         consec_known += 1
                         if stop_after_known > 0 and consec_known >= stop_after_known:
@@ -1181,12 +825,11 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
                     f"next={next_cursor or 'END'}"
                 )
 
-                # Enrich via gdata once we have a full 25-item batch queued
                 if not args.no_gdata and not stop_requested:
                     pend_now = int(
                         dconn.execute(
-                            "SELECT COUNT(*) FROM discover_candidates WHERE fetched = 0;"
-                        ).fetchone()[0]
+                            "SELECT COUNT(*) AS cnt FROM discover_candidates WHERE fetched = 0;"
+                        ).fetchone()["cnt"]
                     )
                     if pend_now >= 25:
                         ok_c, tor_c, _ = _enrich_pending_candidates(
@@ -1209,8 +852,7 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
 
                 cursor = next_cursor
                 if not stop_requested:
-                    sleep_s = max(1.0, page_delay) + random.uniform(0.5, 2.0)
-                    time.sleep(sleep_s)
+                    time.sleep(max(1.0, page_delay) + random.uniform(0.5, 2.0))
 
         # Flush any remaining <25 pending candidates at end of session
         if not args.no_gdata and not stop_requested:
@@ -1236,5 +878,5 @@ def run_discover(paths: AppPaths, config: dict[str, Any], args: Any) -> None:
         f"    pages={total_pages:,} | new_candidates={total_new_cands:,} | "
         f"enriched={total_enriched:,} | torrents={total_tors:,}\n"
         f"    Merge into eh_database.sqlite when ready:\n"
-        f'      uv run pandashelf_cli.py db-merge --sqlite "{out_db}"'
+        f'      uv run python pandashelf_cli.py db-merge --sqlite "{out_db}"'
     )

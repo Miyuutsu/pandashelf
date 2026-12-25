@@ -1,6 +1,6 @@
 # SQLite Schema Reference
 
-All database helpers in `modules/database.py` open connections with `WAL` mode, `busy_timeout = 5000`, and `row_factory = sqlite3.Row`.
+All database helpers in `core/database.py` open connections with `WAL` mode, `busy_timeout = 5000`, and `row_factory = sqlite3.Row`.
 
 ---
 
@@ -34,7 +34,7 @@ Grouped series records per library (`UNIQUE(library_id, slug)`).
 * **`favorite_folders`:** `id`, `user_id`, `name` (`UNIQUE(user_id, name COLLATE NOCASE)`), `sort_order`, `created_at`.
 * **`reading_progress` (authoritative for progress/Continue Reading):** `user_id`, `item_id`, `rel_path`, `page` (**1-based**), `total_pages`, `location`, `progress_pct`, `completed`, `updated_at`.
 * **`user_flags` (authoritative for `hidden`; mirrors `favorite` & 0-based `last_page`):** `rel_path` (PK), `favorite`, `hidden`, `last_page` (**0-based**), `fingerprint`.
-  * *Note:* Always mutate via `set_user_flag()` in `modules/database.py` and `save_last_pages_batch()` in `modules/library_queries.py` so `user_flags`, `user_favorites`, and `reading_progress` stay synchronized.
+  * *Note:* Always mutate via `set_user_flag()` in `core/database.py` and `save_last_pages_batch()` in `ui/library_queries.py` so `user_flags`, `user_favorites`, and `reading_progress` stay synchronized.
 
 ### Metadata Support Tables
 
