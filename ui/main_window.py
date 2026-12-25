@@ -99,6 +99,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._viewer_tabs: dict[str, ViewerWidget] = {}
         self._viewer_windows: dict[str, ViewerWindow] = {}
         self._tab_fullscreen_active = False
+        self._pre_fs_size = None
+        self._pre_fs_maximized = False
         self._state_restored = False
 
         ui_cfg = self.config["ui"]
@@ -975,9 +977,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._save_current_config()
 
         for v in list(self._viewer_tabs.values()):
-            v.settings = self.config
+            v.apply_settings(self.config)
         for w in list(self._viewer_windows.values()):
-            w.viewer.settings = self.config
+            w.viewer.apply_settings(self.config)
 
         new_paging = (
             "paged"
@@ -1418,7 +1420,15 @@ class MainWindow(QtWidgets.QMainWindow):
             for v in self._viewer_tabs.values():
                 v.set_fullscreen_state(False)
             self.showNormal()
+            if self._pre_fs_maximized:
+                self.setWindowState(
+                    (self.windowState() & ~QtCore.Qt.WindowState.WindowFullScreen)
+                    | QtCore.Qt.WindowState.WindowMaximized
+                )
+            else:
+                self.showNormal()
         else:
+            self._pre_fs_maximized = self.isMaximized()
             self._tab_fullscreen_active = True
             self.tabs.tabBar().setVisible(False)
             self.status_bar.setVisible(False)

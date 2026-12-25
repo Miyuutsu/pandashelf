@@ -203,6 +203,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_rtl": False,
         "default_solo_cover": True,
         "remember_last_page": True,
+        "show_gallery_pane": True,
     },
     "libraries": [],
     "keys": {

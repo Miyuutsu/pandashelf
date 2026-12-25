@@ -9,6 +9,7 @@ from core.archives import GallerySource
 from core.config import DEFAULT_CONFIG, key_event_matches
 from core.qt_compat import QtCore, QtGui, QtWidgets, Signal
 from core.utils import clean_archive_basename, open_with_system, reveal_in_folder
+from ui.gallery_pane import GalleryPaneWidget
 from ui.viewer_canvases import (
     PageRenderSignals,
     PageRenderTask,
@@ -68,6 +69,8 @@ class ViewerWidget(QtWidgets.QWidget):
         item_rtl = self.item.get("rtl")
         self.rtl = bool(vcfg.get("default_rtl", False)) if item_rtl is None else bool(item_rtl)
         self.solo_cover = bool(vcfg.get("default_solo_cover", True))
+        self._is_fullscreen = False
+        self._show_gallery_pane = bool(vcfg.get("show_gallery_pane", True))
 
         total = self.source.page_count()
         saved_p = (
@@ -187,6 +190,16 @@ class ViewerWidget(QtWidgets.QWidget):
         self.btn_hide.clicked.connect(self.toggle_hidden)
         bl.addWidget(self.btn_hide)
 
+        self.btn_gallery = QtWidgets.QPushButton("Gallery")
+        self.btn_gallery.setToolTip(
+            "Toggle bottom Gallery Pane (Ctrl+Wheel inside pane to resize thumbnails)"
+        )
+        self.btn_gallery.setCheckable(True)
+        self.btn_gallery.setChecked(self._show_gallery_pane)
+        self.btn_gallery.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.btn_gallery.toggled.connect(self._on_gallery_pane_toggled)
+        bl.addWidget(self.btn_gallery)
+
         if self.is_tab:
             self.btn_pop = QtWidgets.QPushButton("Pop Out")
             self.btn_pop.setToolTip("Move this viewer into a separate window")
@@ -241,7 +254,21 @@ class ViewerWidget(QtWidgets.QWidget):
 
         self.stack.addWidget(self.page_canvas)
         self.stack.addWidget(self.vert_canvas)
-        root.addWidget(self.stack, stretch=1)
+
+        self.content_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.content_split.setChildrenCollapsible(False)
+        self.content_split.setHandleWidth(4)
+        self.content_split.addWidget(self.stack)
+
+        self.gallery_pane = GalleryPaneWidget(self.source, self._pool, parent=self)
+        self.gallery_pane.page_selected.connect(self.go_to_page)
+        self.content_split.addWidget(self.gallery_pane)
+
+        self.content_split.setStretchFactor(0, 1)
+        self.content_split.setStretchFactor(1, 0)
+        self.content_split.setSizes([640, 240])
+        self.content_split.splitterMoved.connect(self._on_splitter_moved)
+        root.addWidget(self.content_split, stretch=1)
 
         bot = QtWidgets.QFrame()
         bot.setStyleSheet(
@@ -266,8 +293,54 @@ class ViewerWidget(QtWidgets.QWidget):
         self.bot_bar = bot
         root.addWidget(bot)
 
+        self._update_gallery_pane_visibility()
+
     def set_fullscreen_state(self, is_fullscreen: bool) -> None:
+        self._is_fullscreen = is_fullscreen
         self.top_bar.setVisible(not is_fullscreen)
+        self._update_gallery_pane_visibility()
+
+    def _on_gallery_pane_toggled(self, checked: bool) -> None:
+        self._show_gallery_pane = checked
+        self._update_gallery_pane_visibility()
+
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        self._schedule_refit()
+
+    def _schedule_refit(self) -> None:
+        if self.layout_mode != "vertical" and self.fit_mode in (
+            "fit_window",
+            "fit_width",
+            "fit_height",
+        ):
+            self._resize_timer.start()
+
+    def _update_gallery_pane_visibility(self) -> None:
+        visible = (
+            self._show_gallery_pane
+            and not self._is_fullscreen
+            and not self.source.error
+            and self.source.page_count() > 0
+        )
+        self.gallery_pane.setVisible(visible)
+        if visible and self.isVisible():
+            sizes = self.content_split.sizes()
+            if len(sizes) == 2 and sizes[1] < 120:
+                total_h = max(400, sum(sizes) or self.height())
+                pane_h = min(250, max(200, total_h // 3))
+                self.content_split.setSizes([max(150, total_h - pane_h), pane_h])
+        if self.isVisible():
+            self._schedule_refit()
+
+    def apply_settings(self, settings: dict[str, Any]) -> None:
+        self.settings = settings
+        show = bool(settings.get("viewer", {}).get("show_gallery_pane", True))
+        if show != self._show_gallery_pane:
+            self._show_gallery_pane = show
+            self.btn_gallery.blockSignals(True)
+            self.btn_gallery.setChecked(show)
+            self.btn_gallery.blockSignals(False)
+            self._update_gallery_pane_visibility()
 
     def _is_render_stale(self, gen: int) -> bool:
         return self._closed or gen != self._render_gen
@@ -523,6 +596,8 @@ class ViewerWidget(QtWidgets.QWidget):
                     f"{clean_archive_basename(disp)}"
                 )
             self.lbl_page_name.setText(disp)
+        active = self._shown_indices if self._shown_indices else [self.current_index]
+        self.gallery_pane.set_active_pages(active, self.current_index)
         self._syncing_controls = False
 
     def _update_zoom_label(self) -> None:
@@ -727,6 +802,9 @@ class ViewerWidget(QtWidgets.QWidget):
         act_fav_folder = menu.addAction("Favorite Folder...")
         act_hide = menu.addAction("Unhide" if self.item.get("hidden") else "Hide")
         menu.addSeparator()
+        act_gallery = menu.addAction(
+            "Hide Gallery Pane" if self._show_gallery_pane else "Show Gallery Pane"
+        )
         act_fs = menu.addAction("Toggle Fullscreen")
 
         chosen = menu.exec(sender.mapToGlobal(pos))
@@ -744,6 +822,8 @@ class ViewerWidget(QtWidgets.QWidget):
             self.fav_folder_menu_requested.emit(self.item["rel_path"], sender.mapToGlobal(pos))
         elif chosen == act_hide:
             self.toggle_hidden()
+        elif chosen == act_gallery:
+            self.btn_gallery.setChecked(not self._show_gallery_pane)
         elif chosen == act_fs:
             self.fullscreen_requested.emit()
 
@@ -818,18 +898,14 @@ class ViewerWidget(QtWidgets.QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self.layout_mode != "vertical" and self.fit_mode in (
-            "fit_window",
-            "fit_width",
-            "fit_height",
-        ):
-            self._resize_timer.start()
+        self._schedule_refit()
 
     def cleanup(self) -> None:
         self._closed = True
         self._render_gen += 1
         self._resize_timer.stop()
         self.vert_canvas.cancel_pending()
+        self.gallery_pane.cleanup()
         self._pool.clear()
         self._pool.waitForDone(2000)
         self.source.close()

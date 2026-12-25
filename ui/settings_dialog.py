@@ -124,6 +124,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_remember.setChecked(bool(view_cfg["remember_last_page"]))
         form_b.addRow(self.chk_remember)
 
+        self.chk_gallery_pane = QtWidgets.QCheckBox("Show bottom Gallery Pane (page thumbnails)")
+        self.chk_gallery_pane.setChecked(bool(view_cfg.get("show_gallery_pane", True)))
+        form_b.addRow(self.chk_gallery_pane)
+
         self.chk_remember_sort = QtWidgets.QCheckBox("Remember last sort order")
         self.chk_remember_sort.setChecked(bool(ui_cfg.get("remember_sort", True)))
         form_b.addRow(self.chk_remember_sort)
@@ -279,6 +283,7 @@ class SettingsDialog(QtWidgets.QDialog):
         out["viewer"]["default_rtl"] = self.chk_rtl.isChecked()
         out["viewer"]["default_solo_cover"] = self.chk_cover.isChecked()
         out["viewer"]["remember_last_page"] = self.chk_remember.isChecked()
+        out["viewer"]["show_gallery_pane"] = self.chk_gallery_pane.isChecked()
 
         out.setdefault("providers", {})
         out["providers"]["enabled"] = [
